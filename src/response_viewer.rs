@@ -106,13 +106,17 @@ fn highlight_cached<'c>(
 }
 
 /// A view of `line` that borrows its text, so drawing a frame copies no response text.
+/// Built field by field so nothing of the line is lost, alignment included.
 fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
-    let spans: Vec<Span<'a>> = line
-        .spans
-        .iter()
-        .map(|span| Span::styled(span.content.as_ref(), span.style))
-        .collect();
-    Line::from(spans).style(line.style)
+    Line {
+        style: line.style,
+        alignment: line.alignment,
+        spans: line
+            .spans
+            .iter()
+            .map(|span| Span::styled(span.content.as_ref(), span.style))
+            .collect(),
+    }
 }
 
 /// The lines above the body: the state while there is no response, or Status and Time and
@@ -419,6 +423,21 @@ mod tests {
         let (shown, top) = window(head(), 2, Some((&text, &rows)), 1, 5);
         assert_eq!(shown.lines.len(), 4);
         assert_eq!(top, 1);
+    }
+
+    #[test]
+    fn a_borrowed_line_equals_the_line() {
+        let line = Line::from(vec![
+            Span::raw("a"),
+            Span::styled(
+                "b",
+                ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD),
+            ),
+        ])
+        .style(ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::ITALIC))
+        .alignment(ratatui::layout::Alignment::Right);
+
+        assert_eq!(borrow_line(&line), line);
     }
 
     #[test]
