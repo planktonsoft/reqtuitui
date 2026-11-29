@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use ratatui::{
     Frame,
     layout::Rect,
@@ -12,35 +14,95 @@ pub struct ResponseViewer {
     /// The first wrapped row shown. Key handlers move it freely; `render` clamps it to the
     /// last row that still fills the pane, because only `render` knows the pane's size.
     pub scroll: u16,
-    /// The last body highlighted, kept so a frame re-highlights only when the body changes.
+    /// The last body shown, kept so frames neither re-highlight nor re-wrap it.
     highlighted: Option<Highlighted>,
 }
 
-/// A response body and its syntax-highlighted text.
+/// A response body, its syntax-highlighted text, and where each of its lines starts once
+/// wrapped to the pane's width.
 struct Highlighted {
     body: String,
     text: Text<'static>,
+    rows: RowIndex,
 }
 
-/// `body` highlighted, from `cache` when it holds this same body, else freshly with
-/// [`format_json_response`] and stored in `cache`.
+/// The wrapped row each line of a text starts on, at one width. Wrapping is per line, so
+/// these are the row counts of the lines one after another.
+struct RowIndex {
+    width: u16,
+    /// `starts[i]` is the first row of line `i`; the last entry is the total row count.
+    starts: Vec<usize>,
+}
+
+impl RowIndex {
+    fn new(text: &Text<'static>, width: u16) -> Self {
+        let mut starts = Vec::with_capacity(text.lines.len() + 1);
+        let mut row = 0;
+        starts.push(row);
+        for line in &text.lines {
+            row += wrapped_rows(borrow_line(line), width);
+            starts.push(row);
+        }
+        Self { width, starts }
+    }
+
+    fn rows(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    /// The lines that cover rows `from..to`, and how many rows of the first one come before
+    /// `from`.
+    fn window(&self, from: usize, to: usize) -> (Range<usize>, usize) {
+        let lines = self.starts.len() - 1;
+        let first = self
+            .starts
+            .partition_point(|&s| s <= from)
+            .saturating_sub(1)
+            .min(lines);
+        let end = self.starts.partition_point(|&s| s < to).min(lines);
+        let skip = from.saturating_sub(self.starts[first]);
+        (first..end.max(first), skip)
+    }
+}
+
+/// The rows `line` takes when wrapped the way the pane wraps it.
+fn wrapped_rows(line: Line<'_>, width: u16) -> usize {
+    Paragraph::new(line)
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+}
+
+/// `body` highlighted and indexed at `width`, from `cache` when it holds this same body,
+/// else freshly with [`format_json_response`]; the index is rebuilt when the width changes.
 ///
-/// The pane is drawn every tick, and highlighting was half of each frame: benchmark
-/// `bench_response_frame` (release, 80 kB JSON body, 120x40 pane, 4-core 2.1 GHz Xeon,
-/// 2026-11-29) measured 15-21 ms per frame highlighting every frame and 7.7-9 ms with this
-/// cache; the rest is word wrapping. Comparing the body costs microseconds.
-/// `format_json_response` is the spec; a property test checks the cached text always
-/// equals it.
-fn highlight_cached<'c>(cache: &'c mut Option<Highlighted>, body: &str) -> &'c Text<'static> {
+/// The pane is drawn every tick. Highlighting the whole body, then wrapping all of it to
+/// count rows and again up to the scroll position, made a frame's cost grow with the body.
+/// Benchmark `bench_response_frame` (release, 80 kB JSON body, 120x40 pane, 4-core 2.1 GHz
+/// Xeon, 2026-11-29), per frame: 15-21 ms highlighting every frame; with the highlighting
+/// cached, 7-9 ms scrolled to the top and 14-16 ms scrolled to the end; with this index and
+/// [`window`], 0.17-0.22 ms at either. Comparing the body costs microseconds. The version before both caches is kept in the tests as the spec, and a
+/// property test checks frames drawn now equal its frames.
+fn highlight_cached<'c>(
+    cache: &'c mut Option<Highlighted>,
+    body: &str,
+    width: u16,
+) -> (&'c Text<'static>, &'c RowIndex) {
     if cache.as_ref().is_some_and(|cached| cached.body != body) {
         *cache = None;
     }
-    &cache
-        .get_or_insert_with(|| Highlighted {
+    let cached = cache.get_or_insert_with(|| {
+        let text = format_json_response(body);
+        let rows = RowIndex::new(&text, width);
+        Highlighted {
             body: body.to_string(),
-            text: format_json_response(body),
-        })
-        .text
+            text,
+            rows,
+        }
+    });
+    if cached.rows.width != width {
+        cached.rows = RowIndex::new(&cached.text, width);
+    }
+    (&cached.text, &cached.rows)
 }
 
 /// A view of `line` that borrows its text, so drawing a frame copies no response text.
@@ -51,6 +113,44 @@ fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
         .map(|span| Span::styled(span.content.as_ref(), span.style))
         .collect();
     Line::from(spans).style(line.style)
+}
+
+/// The lines above the body: the state while there is no response, or Status and Time and
+/// a blank line. Each is its own `Line`: a `\n` inside one `Line` does not break it.
+fn head_lines(is_loading: bool, response: Option<&ApiResponse>) -> Vec<Line<'static>> {
+    match (is_loading, response) {
+        (true, _) => vec![Line::raw("Sending request...")],
+        (false, None) => vec![Line::raw("Awaiting request...")],
+        (false, Some(resp)) => vec![
+            Line::from(format!("Status: {}", resp.status_code)),
+            Line::from(format!("Time: {}ms", resp.duration_ms)),
+            Line::raw(""),
+        ],
+    }
+}
+
+/// The lines to draw for the rows from `scroll` down `height` rows, and the paragraph
+/// scroll that puts row `scroll` at the top. Only lines in view are passed on, so a frame
+/// costs the same however long the body is.
+fn window<'a>(
+    head: Vec<Line<'a>>,
+    head_rows: usize,
+    body: Option<(&'a Text<'static>, &RowIndex)>,
+    scroll: u16,
+    height: u16,
+) -> (Text<'a>, u16) {
+    let Some((text, rows)) = body else {
+        return (Text::from(head), scroll);
+    };
+    let scroll = usize::from(scroll);
+    let body_from = scroll.saturating_sub(head_rows);
+    let (range, skip) = rows.window(body_from, body_from + usize::from(height));
+    let (mut lines, top) = match scroll < head_rows {
+        true => (head, scroll),
+        false => (Vec::new(), skip),
+    };
+    lines.extend(text.lines[range].iter().map(borrow_line));
+    (Text::from(lines), u16::try_from(top).unwrap_or(u16::MAX))
 }
 
 /// The largest useful scroll offset: the one that shows the last row at the bottom of a
@@ -86,35 +186,30 @@ impl ResponseViewer {
         is_loading: bool,
         active_response: Option<&ApiResponse>,
     ) {
-        let response_content = if is_loading {
-            Text::raw("Sending request...")
-        } else if let Some(resp) = active_response {
-            // Status and time above the body, then a blank line. Each is its own `Line`: a
-            // `\n` inside one `Line` does not break it.
-            let mut lines = vec![
-                Line::from(format!("Status: {}", resp.status_code)),
-                Line::from(format!("Time: {}ms", resp.duration_ms)),
-                Line::raw(""),
-            ];
-            let body = highlight_cached(&mut self.highlighted, &resp.body);
-            lines.extend(body.lines.iter().map(borrow_line));
-            Text::from(lines)
-        } else {
-            Text::raw("Awaiting request...")
-        };
-
         let block = Block::default()
             .title(" Response (PgUp/PgDn to scroll | Ctrl+C to copy) ")
             .borders(Borders::ALL);
         let inner = block.inner(area);
-        let paragraph = Paragraph::new(response_content).wrap(Wrap { trim: false });
 
-        // Measured without the block: `line_count` adds a block's borders to the height but
-        // wraps at the full width it is given, so the inner width is passed instead.
-        let max = max_scroll(paragraph.line_count(inner.width), inner.height);
+        let head = head_lines(is_loading, active_response);
+        let head_rows: usize = head
+            .iter()
+            .map(|l| wrapped_rows(l.clone(), inner.width))
+            .sum();
+        let body = active_response
+            .filter(|_| !is_loading)
+            .map(|resp| highlight_cached(&mut self.highlighted, &resp.body, inner.width));
+        let body_rows = body.map_or(0, |(_, rows)| rows.rows());
+
+        let max = max_scroll(head_rows + body_rows, inner.height);
         self.scroll = self.scroll.min(max);
 
-        f.render_widget(paragraph.block(block).scroll((self.scroll, 0)), area);
+        let (text, top) = window(head, head_rows, body, self.scroll, inner.height);
+        let paragraph = Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .scroll((top, 0))
+            .block(block);
+        f.render_widget(paragraph, area);
 
         // One scrollbar position per scroll offset, so the thumb reaches the end exactly when
         // the last row is shown.
@@ -395,7 +490,7 @@ mod tests {
         ) {
             let mut cache = None;
             for body in &bodies {
-                let cached = highlight_cached(&mut cache, body).clone();
+                let cached = highlight_cached(&mut cache, body, 40).0.clone();
                 prop_assert_eq!(cached, format_json_response(body));
             }
         }
@@ -412,9 +507,9 @@ mod tests {
         assert_eq!(draw(&mut ResponseViewer::new(), body, 40, 12), first);
     }
 
-    /// Benchmark for highlighting once per response instead of once per frame: the time to
-    /// draw one frame of the pane showing an 80 kB JSON response, as the event loop does
-    /// every tick. Run with
+    /// Benchmark behind the highlight cache and the row index: the time to draw one frame of
+    /// the pane showing an 80 kB JSON response, as the event loop does every tick, scrolled
+    /// to the top and to the end. Run with
     /// `cargo test --release bench_response_frame -- --ignored --nocapture`.
     #[test]
     #[ignore = "benchmark: run explicitly in release mode"]
@@ -429,22 +524,142 @@ mod tests {
         .unwrap();
         let resp = response(&body);
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        let mut viewer = ResponseViewer::new();
         let frames = 50;
 
-        terminal
-            .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
-            .unwrap(); // warm up
-        let start = Instant::now();
-        for _ in 0..frames {
+        for (place, scroll) in [("top", 0), ("end", u16::MAX)] {
+            let mut viewer = ResponseViewer::new();
+            viewer.scroll_down(scroll);
             terminal
                 .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
-                .unwrap();
+                .unwrap(); // warm up
+            let start = Instant::now();
+            for _ in 0..frames {
+                terminal
+                    .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+                    .unwrap();
+            }
+            eprintln!(
+                "{} bytes, scrolled to the {place}: {:?} per frame",
+                body.len(),
+                start.elapsed() / frames
+            );
         }
-        eprintln!(
-            "{} bytes: {:?} per frame",
-            body.len(),
-            start.elapsed() / frames
-        );
+    }
+
+    /// The pane as it was before the highlight cache and the row index (commit 8eaf7e1): it
+    /// highlights and wraps the whole body every frame. Its `render` is the original word
+    /// for word, on a struct holding only the scroll offset. It is the spec the cached,
+    /// windowed `render` must draw the same as.
+    struct SpecViewer {
+        scroll: u16,
+    }
+
+    impl SpecViewer {
+        pub fn render(
+            &mut self,
+            f: &mut Frame,
+            area: Rect,
+            is_loading: bool,
+            active_response: Option<&ApiResponse>,
+        ) {
+            let response_content = if is_loading {
+                Text::raw("Sending request...")
+            } else if let Some(resp) = active_response {
+                // Run the body through our syntax highlighter
+                let mut text = format_json_response(&resp.body);
+
+                // Status and time above the body, then a blank line. Each is its own `Line`: a
+                // `\n` inside one `Line` does not break it.
+                let meta = [
+                    Line::from(format!("Status: {}", resp.status_code)),
+                    Line::from(format!("Time: {}ms", resp.duration_ms)),
+                    Line::raw(""),
+                ];
+                text.lines.splice(0..0, meta);
+
+                text
+            } else {
+                Text::raw("Awaiting request...")
+            };
+
+            let block = Block::default()
+                .title(" Response (PgUp/PgDn to scroll | Ctrl+C to copy) ")
+                .borders(Borders::ALL);
+            let inner = block.inner(area);
+            let paragraph = Paragraph::new(response_content).wrap(Wrap { trim: false });
+
+            // Measured without the block: `line_count` adds a block's borders to the height but
+            // wraps at the full width it is given, so the inner width is passed instead.
+            let max = max_scroll(paragraph.line_count(inner.width), inner.height);
+            self.scroll = self.scroll.min(max);
+
+            f.render_widget(paragraph.block(block).scroll((self.scroll, 0)), area);
+
+            // One scrollbar position per scroll offset, so the thumb reaches the end exactly when
+            // the last row is shown.
+            let mut scrollbar_state = ScrollbarState::new(usize::from(max) + 1)
+                .viewport_content_length(usize::from(inner.height))
+                .position(usize::from(self.scroll));
+
+            f.render_stateful_widget(
+                Scrollbar::default()
+                    .orientation(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(Some("▲"))
+                    .end_symbol(Some("▼")),
+                area,
+                &mut scrollbar_state,
+            );
+        }
+    }
+
+    /// Draws one frame of `resp` with `render` in a `width` x `height` terminal and returns
+    /// its rows.
+    fn frames(
+        render: &mut dyn FnMut(&mut Frame, &ApiResponse),
+        resp: &ApiResponse,
+        width: u16,
+        height: u16,
+    ) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| render(f, resp)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    proptest! {
+        /// For any body, pane size and scrolling, including a width change between frames
+        /// that the row index must notice, the windowed pane draws exactly the spec's frames.
+        #[test]
+        fn windowed_frames_equal_the_spec(
+            lines in prop::collection::vec("[a-z]{0,6}( [a-z]{1,9}){0,6}", 0..40),
+            json in any::<bool>(),
+            sizes in prop::collection::vec((12u16..50, 5u16..16), 1..4),
+            scrolls in prop::collection::vec(-30i32..60, 1..4),
+        ) {
+            let body = if json {
+                serde_json::to_string(&lines).unwrap()
+            } else {
+                lines.join("\n")
+            };
+            let resp = response(&body);
+            let mut viewer = ResponseViewer::new();
+            let mut spec = SpecViewer { scroll: 0 };
+            for ((width, height), scroll) in sizes.iter().zip(scrolls.iter().cycle()) {
+                let amount = scroll.unsigned_abs() as u16;
+                if *scroll < 0 {
+                    viewer.scroll_up(amount);
+                    spec.scroll = spec.scroll.saturating_sub(amount);
+                } else {
+                    viewer.scroll_down(amount);
+                    spec.scroll = spec.scroll.saturating_add(amount);
+                }
+                let got = frames(&mut |f, r| viewer.render(f, f.area(), false, Some(r)), &resp, *width, *height);
+                let want = frames(&mut |f, r| spec.render(f, f.area(), false, Some(r)), &resp, *width, *height);
+                prop_assert_eq!(got, want);
+                prop_assert_eq!(viewer.scroll, spec.scroll);
+            }
+        }
     }
 }

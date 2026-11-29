@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A request with a header that is not valid HTTP (after `{{variable}}` substitution) now fails with an error naming the header, instead of being sent without it. The header's value is never shown.
-- Response pane: a large response is highlighted once instead of on every frame, about halving the time to draw each frame for an 80 kB body.
+- Response pane: a large response is highlighted and wrapped once instead of on every frame, and each frame draws only the lines in view. For an 80 kB body a frame takes about 0.2 ms, down from 15-21 ms, wherever the pane is scrolled.
 - Response pane: scrolling stops at the last wrapped row instead of running past the end, and the scrollbar follows wrapped rows, reaching each end with the content.
 - Response pane: Status and Time show on separate rows.
 - cURL import reads the command the way a shell does, so text inside a quoted body or URL (such as ` -s ` or `-b `) is no longer rewritten or stripped.
