@@ -559,6 +559,37 @@ Suggested order: (1) plain-text files; (2) correctness: cookies, response header
 
 Open decision for step 1: `.http` files (JetBrains-compatible, works with editors) or an interactive TUI for `.hurl` files built on the `hurl` crate (captures, asserts and reports come free).
 
+### TUI and shortcuts
+
+Not a separate research pass: competitor findings come from the trackers sampled in section 4, and reqtuitui findings from reading `src/main.rs`, `src/vim.rs` and `README.md` on 2026-11-29.
+
+**What users ask competitors for**
+- Pasting: Posting's most-commented open issue ([#126](https://github.com/darrenburns/posting/issues/126)).
+- Configurable keybindings: shipped in Posting ([#95](https://github.com/darrenburns/posting/issues/95)); a leader key is open ([#184](https://github.com/darrenburns/posting/issues/184)).
+- Vim mode is baseline: ATAC's most-discussed closed issue ([#10](https://github.com/Julien-cpsn/ATAC/issues/10), 30 comments); open in Bruno ([#2373](https://github.com/usebruno/bruno/issues/2373)) and Postman ([#12820](https://github.com/postmanlabs/postman-app-support/issues/12820)). Yanking is open in ATAC ([#186](https://github.com/Julien-cpsn/ATAC/issues/186)).
+- External editor: ATAC ([#208](https://github.com/Julien-cpsn/ATAC/issues/208)).
+- Query-param editor: shipped in Posting ([#164](https://github.com/darrenburns/posting/issues/164)).
+- Collection search/sort and saving responses: among Posting's most-upvoted Discussions ([#74](https://github.com/darrenburns/posting/discussions/74), [#168](https://github.com/darrenburns/posting/discussions/168)).
+- Terminal quirks are a recurring bug source: Windows Terminal duplicate keys (Slumber [#226](https://github.com/LucasPickering/slumber/issues/226)), Shift bindings (Slumber [#401](https://github.com/LucasPickering/slumber/issues/401)), AltGr and GNU Screen (ATAC [#204](https://github.com/Julien-cpsn/ATAC/issues/204), [#140](https://github.com/Julien-cpsn/ATAC/issues/140)), mouse-focus junk and redraw after the editor (Posting [#236](https://github.com/darrenburns/posting/issues/236), [#127](https://github.com/darrenburns/posting/issues/127)).
+
+**Problems in reqtuitui today**
+1. No bracketed paste: nothing enables it or handles `Event::Paste`, so pasted text arrives as keystrokes. A pasted newline acts as Enter, and in Vim normal mode pasted letters run as commands.
+2. Shortcuts are an if-chain in `src/main.rs` (about lines 150–900), against the project's "data over logic" rule. There are no configurable keys and no in-app help; shortcuts are listed only in the README.
+3. Sidebar `Delete`/`Backspace` deletes a request or a whole folder with no confirmation or undo, and saves immediately (`src/main.rs:769`).
+4. `Ctrl+Y` cycles 5 of 7 methods; OPTIONS and HEAD can't be chosen, and cycling from them jumps to GET.
+5. Requests are sent only with Enter in the sidebar; there is no send key from the URL, headers or body.
+6. `Ctrl+C` copies rather than quits, and `q` works only in the sidebar.
+7. `query_params` exists in the model but is never filled or sent.
+8. Vim mode covers motions, insert entry, `x` and undo/redo only: no yank/paste, `dd`, visual mode or search.
+
+**Suggested order**
+- Soon (cheap; data loss or broken input): bracketed paste, delete confirmation or undo, all seven methods, send from any pane.
+- Next: one keymap table that drives a `?` help overlay, then user-configurable keys.
+- Later: query-param editor, `$EDITOR` editing, collection search, fuller Vim mode, save response to file.
+- Test key handling on Windows Terminal, tmux and GNU Screen.
+
+These sit beside bet 2 (correctness) and don't depend on the storage decision.
+
 ## 8. Could not verify
 
 - Resterm: whether a JetBrains-style trailing `> {% %}` handler with no `@script` runs; whether undocumented `http-client.env.json` support exists; its contributor count (the graph did not load). These come from docs, not from running it, so a hands-on test with real IntelliJ files is the cheapest next step.
