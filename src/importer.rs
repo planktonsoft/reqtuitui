@@ -67,8 +67,6 @@ pub fn parse_curl(curl_string: &str) -> Result<ApiRequest, ImportError> {
         headers: headers_from(&parsed.headers),
         query_params: HashMap::new(),
         body: body_from(&parsed.body),
-        pre_script: None,
-        post_script: None,
     })
 }
 
@@ -324,8 +322,6 @@ mod tests {
             headers,
             query_params: HashMap::new(),
             body: req_body,
-            pre_script: None,
-            post_script: None,
         })
     }
 

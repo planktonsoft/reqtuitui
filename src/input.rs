@@ -471,8 +471,6 @@ fn new_request(app: &mut App) -> Vec<Effect> {
             body_type: BodyType::None,
             content: None,
         },
-        pre_script: None,
-        post_script: None,
     });
     vec![Effect::new(
         Io::SaveCollection,
@@ -897,8 +895,6 @@ mod tests {
                 body_type,
                 content: Some("{}".to_string()),
             },
-            pre_script: None,
-            post_script: None,
         }
     }
 

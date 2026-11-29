@@ -88,8 +88,6 @@ fn sample_workspace() -> Collection {
                     body_type: BodyType::None,
                     content: None,
                 },
-                pre_script: None,
-                post_script: None,
             })],
         })],
     }

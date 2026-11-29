@@ -273,8 +273,6 @@ mod tests {
                 body_type: BodyType::None,
                 content: None,
             },
-            pre_script: None,
-            post_script: None,
         }
     }
 
@@ -418,5 +416,28 @@ mod tests {
             err.to_string()
                 .starts_with(&format!("open database {path:?}: "))
         );
+    }
+
+    #[test]
+    fn a_collection_saved_with_the_old_script_fields_still_loads() {
+        let store = temp_storage();
+        // As saved by a version that still had `pre_script`/`post_script`.
+        let old = br#"{"id":"root_workspace","name":"My Workspace","description":null,
+            "items":[{"Request":{"id":"1","name":"Get","url":"http://a","method":"GET",
+            "headers":{},"query_params":{},"body":{"body_type":"None","content":null},
+            "pre_script":"print(1)","post_script":null}}]}"#;
+        store
+            .storage
+            .collections_tree
+            .insert("root_workspace", old.to_vec())
+            .unwrap();
+
+        let collection = store
+            .storage
+            .get_collection("root_workspace")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(collection.items.len(), 1);
     }
 }

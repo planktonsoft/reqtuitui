@@ -323,8 +323,6 @@ mod tests {
                 body_type: BodyType::RawText,
                 content: Some("ping".to_string()),
             },
-            pre_script: None,
-            post_script: None,
         };
 
         let result = manager.execute(req, None).await;
@@ -347,8 +345,6 @@ mod tests {
                 body_type: BodyType::None,
                 content: None,
             },
-            pre_script: None,
-            post_script: None,
         }
     }
 

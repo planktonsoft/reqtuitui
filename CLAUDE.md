@@ -41,7 +41,7 @@ When reviewing a change, apply the project's `CODING_STANDARDS.md` if it has one
 
 ## Project stack
 
-- Rust (edition 2024), a single crate: a terminal UI for HTTP requests (ratatui, crossterm, tokio, reqwest, sled, rhai).
+- Rust (edition 2024), a single crate: a terminal UI for HTTP requests (ratatui, crossterm, tokio, reqwest, sled).
 - Format: `cargo fmt --all`. `make fmt` checks formatting without changing files.
 - Lint: `cargo clippy --all-targets --all-features -- -D warnings` (`make lint`); every warning fails.
 - Complexity gate: `cargo crap` at threshold 8 over `cargo llvm-cov` coverage (`make crap`).
