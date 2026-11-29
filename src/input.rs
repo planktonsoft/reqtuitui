@@ -1,0 +1,1744 @@
+//! The pure core of the TUI: how a key press or a worker message changes the [`App`].
+//!
+//! Nothing here touches the terminal, the database, the clipboard or the network. Each handler
+//! updates the in-memory `App` and returns the I/O still to be done as [`Effect`]s. The shell
+//! (`shell.rs`) carries those out and hands each result back to [`after`], which records it.
+
+use std::collections::HashMap;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use tui_input::backend::crossterm::EventHandler;
+use uuid::Uuid;
+
+use crate::app::{App, CurrentScreen, Focus, NodeType, UiMessage, VisibleNode};
+use crate::importer;
+use crate::models::{
+    ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
+};
+use crate::vim::{VimMode, apply_vim_style, handle_vim_key};
+
+// -----------------------------------------
+// Effects: I/O the shell performs for the core
+// -----------------------------------------
+
+/// One piece of I/O to perform, and what to do with its result.
+#[derive(Debug)]
+pub struct Effect {
+    pub io: Io,
+    pub then: Then,
+}
+
+/// The I/O itself.
+#[derive(Debug)]
+pub enum Io {
+    /// Persist `app.root_collection`.
+    SaveCollection,
+    SaveEnvironment(Environment),
+    /// Persist `app.global_cookies`.
+    SaveCookies,
+    CopyToClipboard(String),
+    /// Hand a request to the network worker. Failing to do so is fatal: the worker is gone.
+    SendRequest(Box<ApiRequest>, Option<Environment>),
+}
+
+/// How [`after`] records the result of an [`Io`].
+#[derive(Debug)]
+pub enum Then {
+    /// Ignore the result (the status line was already set).
+    Nothing,
+    /// Status `ok` on success, `failed` followed by the error otherwise.
+    Report { ok: String, failed: &'static str },
+    /// On success select the new tree node `id` and show it; report like `Report`.
+    SelectCreated {
+        id: String,
+        ok: &'static str,
+        failed: &'static str,
+    },
+    /// On success add the saved environment to the list and make it active.
+    AddEnvironment(Environment),
+}
+
+impl Effect {
+    fn new(io: Io, then: Then) -> Self {
+        Self { io, then }
+    }
+
+    fn report(io: Io, ok: impl Into<String>, failed: &'static str) -> Self {
+        Self::new(
+            io,
+            Then::Report {
+                ok: ok.into(),
+                failed,
+            },
+        )
+    }
+}
+
+/// Records the result of an effect's I/O in the app.
+pub fn after(app: &mut App, then: Then, result: Result<(), String>) {
+    match then {
+        Then::Nothing => {}
+        Then::Report { ok, failed } => report(app, &ok, failed, result),
+        Then::SelectCreated { id, ok, failed } => {
+            if result.is_ok() {
+                select_node(app, &id);
+            }
+            report(app, ok, failed, result);
+        }
+        Then::AddEnvironment(env) => add_environment(app, env, result),
+    }
+}
+
+fn report(app: &mut App, ok: &str, failed: &str, result: Result<(), String>) {
+    let message = match result {
+        Ok(()) => ok.to_string(),
+        Err(e) => format!("{failed}{e}"),
+    };
+    set_status(app, message);
+}
+
+fn select_node(app: &mut App, id: &str) {
+    if let Some(idx) = app.get_visible_nodes().iter().position(|n| n.id == id) {
+        app.selected_node_idx = idx;
+    }
+    app.sync_ui_to_selected_node();
+}
+
+fn add_environment(app: &mut App, env: Environment, result: Result<(), String>) {
+    if let Err(e) = result {
+        set_status(app, format!("❌ Failed to save environment: {e}"));
+        return;
+    }
+    set_status(app, "🌍 New environment created!");
+    app.environments.push(env);
+    app.active_env_idx = Some(app.environments.len() - 1);
+}
+
+// -----------------------------------------
+// Key presses
+// -----------------------------------------
+
+type KeyHandler = fn(&mut App, KeyEvent) -> Vec<Effect>;
+type Popup = (fn(&App) -> bool, KeyHandler);
+type Shortcut = (fn(KeyEvent) -> bool, fn(&mut App) -> Vec<Effect>);
+
+/// Open popups take every key. When several are open, the first in this list wins.
+const POPUPS: &[Popup] = &[
+    (|app| app.cookie_popup_open, cookie_popup_key),
+    (|app| app.import_popup_open, import_popup_key),
+    (|app| app.new_env_popup_open, new_env_popup_key),
+    (|app| app.env_var_popup_open, env_var_popup_key),
+    (|app| app.env_popup_open, env_popup_key),
+    (|app| app.rename_popup_open, rename_popup_key),
+];
+
+/// Shortcuts that work from any pane, checked in order. They win over the focused pane's keys.
+const SHORTCUTS: &[Shortcut] = &[
+    (is_scroll_up, |app| {
+        app.response_viewer.scroll_up(3);
+        vec![]
+    }),
+    (is_scroll_down, |app| {
+        app.response_viewer.scroll_down(3);
+        vec![]
+    }),
+    (|k| is_ctrl(k, 'c'), copy_response),
+    (|k| k.code == KeyCode::Tab, cycle_focus),
+    (|k| is_ctrl(k, 'e'), open_env_popup),
+    (|k| is_ctrl(k, 's'), save_selected),
+    (|k| is_ctrl(k, 'n'), new_request),
+    (|k| is_ctrl(k, 'y'), cycle_method),
+    (|k| is_ctrl(k, 'b'), cycle_body_type),
+    (|k| is_ctrl(k, 'r'), open_rename),
+    (|k| is_ctrl(k, 'f'), new_folder),
+    (|k| is_ctrl(k, 'o'), open_import),
+    (|k| is_ctrl(k, 'g'), open_cookies),
+    (|k| k.code == KeyCode::F(2), toggle_zoom),
+    (|k| k.code == KeyCode::F(3), format_body),
+    (|k| k.code == KeyCode::F(4), toggle_vim),
+];
+
+/// Applies one key press: the open popup gets it, else a global shortcut, else the focused pane.
+pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    if let Some((_, handle)) = POPUPS.iter().find(|(is_open, _)| is_open(app)) {
+        return handle(app, key);
+    }
+    if let Some((_, handle)) = SHORTCUTS.iter().find(|(matches, _)| matches(key)) {
+        return handle(app);
+    }
+    match app.focus {
+        Focus::Sidebar => sidebar_key(app, key),
+        Focus::UrlBar => url_bar_key(app, key),
+        Focus::HeadersEditor | Focus::BodyEditor => editor_key(app, key),
+    }
+}
+
+fn is_ctrl(key: KeyEvent, c: char) -> bool {
+    key.code == KeyCode::Char(c) && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn is_shift(key: KeyEvent, code: KeyCode) -> bool {
+    key.code == code && key.modifiers.contains(KeyModifiers::SHIFT)
+}
+
+fn is_scroll_up(key: KeyEvent) -> bool {
+    key.code == KeyCode::PageUp || is_ctrl(key, 'u') || is_shift(key, KeyCode::Up)
+}
+
+fn is_scroll_down(key: KeyEvent) -> bool {
+    key.code == KeyCode::PageDown || is_ctrl(key, 'd') || is_shift(key, KeyCode::Down)
+}
+
+fn set_status(app: &mut App, message: impl Into<String>) {
+    app.status_message = Some(message.into());
+}
+
+fn selected_node(app: &App) -> Option<VisibleNode> {
+    app.get_visible_nodes()
+        .into_iter()
+        .nth(app.selected_node_idx)
+}
+
+/// The selected request as stored in the tree; `None` when nothing or a folder is selected.
+fn selected_request(app: &App) -> Option<ApiRequest> {
+    match selected_node(app)?.node_type {
+        NodeType::Request(req) => Some(*req),
+        NodeType::Folder { .. } => None,
+    }
+}
+
+/// `req` with its URL, headers and body text taken from the editors.
+fn with_editor_text(app: &App, mut req: ApiRequest) -> ApiRequest {
+    req.url = app.url_input.value().to_string();
+    req.headers = parse_headers_from_ui(app.headers_input.lines());
+    req.body.content = Some(app.body_input.lines().join("\n"));
+    req
+}
+
+fn leave_editor(app: &mut App) {
+    app.zoom_editor_open = false;
+    app.focus = Focus::Sidebar;
+}
+
+// --- Popups ---
+
+fn cookie_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    if key.code == KeyCode::Esc {
+        app.cookie_popup_open = false;
+        return vec![];
+    }
+    if !is_ctrl(key, 's') {
+        app.cookie_input.input(key);
+        return vec![];
+    }
+    app.global_cookies = parse_cookies_from_ui(app.cookie_input.lines());
+    set_status(app, "🍪 Cookie Jar saved!");
+    app.cookie_popup_open = false;
+    vec![Effect::new(Io::SaveCookies, Then::Nothing)]
+}
+
+fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    if key.code == KeyCode::Esc {
+        app.import_popup_open = false;
+        return vec![];
+    }
+    if !is_ctrl(key, 's') {
+        app.import_input.input(key); // Typing and pasting go straight into the text area
+        return vec![];
+    }
+    app.import_popup_open = false;
+    match importer::parse_curl(&app.import_input.lines().join("\n")) {
+        Ok(request) => {
+            app.add_new_request(request);
+            app.sync_ui_to_selected_node();
+            set_status(app, "🚀 Successfully imported cURL command!");
+            vec![Effect::new(Io::SaveCollection, Then::Nothing)]
+        }
+        Err(e) => {
+            set_status(app, format!("❌ Import Failed: {e}"));
+            vec![]
+        }
+    }
+}
+
+fn new_env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Esc => app.new_env_popup_open = false,
+        KeyCode::Enter => {
+            app.new_env_popup_open = false;
+            let env = Environment {
+                id: Uuid::new_v4().to_string(),
+                name: app.new_env_input.value().to_string(),
+                variables: vec![],
+            };
+            // Only added to the list once it is saved; see `Then::AddEnvironment`.
+            return vec![Effect::new(
+                Io::SaveEnvironment(env.clone()),
+                Then::AddEnvironment(env),
+            )];
+        }
+        _ => {
+            app.new_env_input.handle_event(&Event::Key(key));
+        }
+    }
+    vec![]
+}
+
+fn env_var_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    if key.code == KeyCode::Esc {
+        app.env_var_popup_open = false;
+        return vec![];
+    }
+    if !is_ctrl(key, 's') {
+        app.env_var_input.input(key);
+        return vec![];
+    }
+    // Row 0 of the environment list is "No Environment", so row n is environment n - 1.
+    let env_idx = app.env_popup_selected_idx.saturating_sub(1);
+    app.environments[env_idx].variables = parse_env_vars_from_ui(app.env_var_input.lines());
+    app.env_var_popup_open = false;
+    let env = app.environments[env_idx].clone();
+    let ok = format!("✅ Variables saved for {}", env.name);
+    vec![Effect::report(
+        Io::SaveEnvironment(env),
+        ok,
+        "❌ Failed to save variables: ",
+    )]
+}
+
+fn env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Char('n') => open_new_env_popup(app),
+        KeyCode::Char('v') => open_env_var_popup(app),
+        KeyCode::Esc => app.env_popup_open = false,
+        // Row 0 is "No Environment", so the last row is `environments.len()`.
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.env_popup_selected_idx =
+                (app.env_popup_selected_idx + 1).min(app.environments.len())
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.env_popup_selected_idx = app.env_popup_selected_idx.saturating_sub(1)
+        }
+        KeyCode::Enter => choose_environment(app),
+        _ => {}
+    }
+    vec![]
+}
+
+fn open_new_env_popup(app: &mut App) {
+    app.env_popup_open = false;
+    app.new_env_popup_open = true;
+    app.new_env_input = tui_input::Input::default();
+}
+
+fn open_env_var_popup(app: &mut App) {
+    let Some(env_idx) = app.env_popup_selected_idx.checked_sub(1) else {
+        set_status(app, "⚠️ Cannot edit variables for 'No Environment'.");
+        return;
+    };
+    let lines = app.environments[env_idx]
+        .variables
+        .iter()
+        .map(|v| format!("{}={}", v.key, v.value))
+        .collect();
+    app.env_var_input = tui_textarea::TextArea::new(lines);
+    app.env_var_popup_open = true;
+}
+
+fn choose_environment(app: &mut App) {
+    app.env_popup_open = false;
+    app.active_env_idx = app.env_popup_selected_idx.checked_sub(1);
+    let message = match app.active_env_idx {
+        None => "🌍 Environment cleared.".to_string(),
+        Some(idx) => format!("🌍 Switched to environment: {}", app.environments[idx].name),
+    };
+    set_status(app, message);
+}
+
+fn rename_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Esc => {
+            app.rename_popup_open = false;
+            vec![]
+        }
+        KeyCode::Enter => {
+            app.rename_popup_open = false;
+            rename_selected(app)
+        }
+        _ => {
+            app.rename_input.handle_event(&Event::Key(key));
+            vec![]
+        }
+    }
+}
+
+fn rename_selected(app: &mut App) -> Vec<Effect> {
+    let Some(node) = selected_node(app) else {
+        return vec![];
+    };
+    let new_name = app.rename_input.value().to_string();
+    app.rename_node(&node.id, &new_name);
+    vec![Effect::report(
+        Io::SaveCollection,
+        "✅ Node renamed successfully.",
+        "❌ Save failed: ",
+    )]
+}
+
+// --- Global shortcuts ---
+
+fn copy_response(app: &mut App) -> Vec<Effect> {
+    let Some(response) = &app.active_response else {
+        set_status(app, "No response to copy.");
+        return vec![];
+    };
+    vec![Effect::report(
+        Io::CopyToClipboard(pretty_body(response)),
+        "Response body copied to clipboard!",
+        "Copy failed: ",
+    )]
+}
+
+/// The response body, pretty-printed when it is JSON and as received otherwise.
+fn pretty_body(response: &ApiResponse) -> String {
+    serde_json::from_str::<serde_json::Value>(&response.body)
+        .ok()
+        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        .unwrap_or_else(|| response.body.clone())
+}
+
+/// Tab order of the panes.
+fn next_focus(focus: &Focus) -> Focus {
+    match focus {
+        Focus::Sidebar => Focus::UrlBar,
+        Focus::UrlBar => Focus::HeadersEditor,
+        Focus::HeadersEditor => Focus::BodyEditor,
+        Focus::BodyEditor => Focus::Sidebar,
+    }
+}
+
+fn cycle_focus(app: &mut App) -> Vec<Effect> {
+    app.zoom_editor_open = false;
+    app.focus = next_focus(&app.focus);
+    vec![]
+}
+
+fn open_env_popup(app: &mut App) -> Vec<Effect> {
+    app.env_popup_open = true;
+    // Start on the active environment's row (row 0 is "No Environment").
+    app.env_popup_selected_idx = app.active_env_idx.map_or(0, |idx| idx + 1);
+    vec![]
+}
+
+fn save_selected(app: &mut App) -> Vec<Effect> {
+    let Some(req) = selected_request(app) else {
+        return vec![]; // Folders have nothing to save
+    };
+    let req = with_editor_text(app, req);
+    app.update_request_in_tree(&req);
+    vec![Effect::report(
+        Io::SaveCollection,
+        "💾 Collection saved!",
+        "❌ Failed to save: ",
+    )]
+}
+
+fn new_request(app: &mut App) -> Vec<Effect> {
+    let id = Uuid::new_v4().to_string();
+    app.add_new_request(ApiRequest {
+        id: id.clone(),
+        name: "New Request".to_string(),
+        url: "http://".to_string(),
+        method: HttpMethod::GET,
+        headers: HashMap::new(),
+        query_params: HashMap::new(),
+        body: RequestBody {
+            body_type: BodyType::None,
+            content: None,
+        },
+        pre_script: None,
+        post_script: None,
+    });
+    vec![Effect::new(
+        Io::SaveCollection,
+        Then::SelectCreated {
+            id,
+            ok: "✨ New request created!",
+            failed: "❌ Save failed: ",
+        },
+    )]
+}
+
+fn new_folder(app: &mut App) -> Vec<Effect> {
+    let id = Uuid::new_v4().to_string();
+    app.add_new_folder(Folder {
+        id: id.clone(),
+        name: "New Folder".to_string(),
+        items: vec![],
+    });
+    vec![Effect::new(
+        Io::SaveCollection,
+        Then::SelectCreated {
+            id,
+            ok: "📁 New folder created!",
+            failed: "❌ Save failed: ",
+        },
+    )]
+}
+
+/// Ctrl+Y order of methods. HEAD and OPTIONS, which can't be reached this way, go back to GET.
+fn next_method(method: &HttpMethod) -> HttpMethod {
+    match method {
+        HttpMethod::GET => HttpMethod::POST,
+        HttpMethod::POST => HttpMethod::PUT,
+        HttpMethod::PUT => HttpMethod::DELETE,
+        HttpMethod::DELETE => HttpMethod::PATCH,
+        _ => HttpMethod::GET,
+    }
+}
+
+/// The body type a request gets when its method changes: methods with a body keep theirs
+/// (starting as JSON if they had none), and methods without one lose it.
+fn body_type_for(method: &HttpMethod, current: BodyType) -> BodyType {
+    match (method, current) {
+        (HttpMethod::POST | HttpMethod::PUT | HttpMethod::PATCH, BodyType::None) => {
+            BodyType::RawJson
+        }
+        (HttpMethod::POST | HttpMethod::PUT | HttpMethod::PATCH, kept) => kept,
+        _ => BodyType::None,
+    }
+}
+
+/// Ctrl+B order of body types.
+fn next_body_type(body_type: &BodyType) -> BodyType {
+    match body_type {
+        BodyType::None => BodyType::RawJson,
+        BodyType::RawJson => BodyType::RawText,
+        BodyType::RawText => BodyType::FormData,
+        BodyType::FormData => BodyType::None,
+    }
+}
+
+fn cycle_method(app: &mut App) -> Vec<Effect> {
+    edit_selected(
+        app,
+        |req| {
+            req.method = next_method(&req.method);
+            req.body.body_type = body_type_for(&req.method, req.body.body_type.clone());
+            format!("🔄 Method changed to {:?}", req.method)
+        },
+        "⚠️ Cannot change HTTP method of a folder.",
+    )
+}
+
+fn cycle_body_type(app: &mut App) -> Vec<Effect> {
+    edit_selected(
+        app,
+        |req| {
+            req.body.body_type = next_body_type(&req.body.body_type);
+            format!("🔄 Body type changed to {:?}", req.body.body_type)
+        },
+        "⚠️ Cannot change body type of a folder.",
+    )
+}
+
+/// Applies `edit` to the selected request (with the editors' text) and saves the collection.
+/// `edit` returns the status message. With a folder selected, shows `folder_message` instead.
+fn edit_selected(
+    app: &mut App,
+    edit: fn(&mut ApiRequest) -> String,
+    folder_message: &str,
+) -> Vec<Effect> {
+    let Some(node) = selected_node(app) else {
+        return vec![];
+    };
+    let NodeType::Request(req) = node.node_type else {
+        set_status(app, folder_message);
+        return vec![];
+    };
+    let mut req = *req;
+    let message = edit(&mut req);
+    let req = with_editor_text(app, req);
+    app.update_request_in_tree(&req);
+    set_status(app, message);
+    vec![Effect::new(Io::SaveCollection, Then::Nothing)]
+}
+
+fn open_rename(app: &mut App) -> Vec<Effect> {
+    if let Some(node) = selected_node(app) {
+        app.rename_popup_open = true;
+        app.rename_input = tui_input::Input::default().with_value(node.name);
+    }
+    vec![]
+}
+
+fn open_import(app: &mut App) -> Vec<Effect> {
+    app.import_popup_open = true;
+    app.import_input = tui_textarea::TextArea::default();
+    vec![]
+}
+
+fn open_cookies(app: &mut App) -> Vec<Effect> {
+    app.cookie_popup_open = true;
+    let lines = app
+        .global_cookies
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    app.cookie_input = tui_textarea::TextArea::new(lines);
+    vec![]
+}
+
+fn toggle_zoom(app: &mut App) -> Vec<Effect> {
+    if matches!(app.focus, Focus::HeadersEditor | Focus::BodyEditor) {
+        app.zoom_editor_open = !app.zoom_editor_open;
+    } else {
+        set_status(app, "⚠️ You can only zoom the Headers or Body editors.");
+    }
+    vec![]
+}
+
+fn format_body(app: &mut App) -> Vec<Effect> {
+    if app.focus != Focus::BodyEditor {
+        set_status(app, "⚠️ You must be in the Body Editor to format JSON.");
+        return vec![];
+    }
+    let raw = app.body_input.lines().join("\n");
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        set_status(app, "❌ Invalid JSON! Cannot format.");
+        return vec![];
+    };
+    if let Ok(pretty) = serde_json::to_string_pretty(&value) {
+        app.body_input = tui_textarea::TextArea::new(pretty.lines().map(String::from).collect());
+        set_status(app, "✨ JSON perfectly formatted!");
+    }
+    vec![]
+}
+
+fn toggle_vim(app: &mut App) -> Vec<Effect> {
+    app.vim_emulation_active = !app.vim_emulation_active;
+    app.vim_mode = VimMode::Normal; // Every toggle starts in Normal mode
+    let status = if app.vim_emulation_active {
+        "🟢 Vim Mode Enabled"
+    } else {
+        "🔴 Vim Mode Disabled"
+    };
+    set_status(app, status);
+    vec![]
+}
+
+// --- Panes ---
+
+fn sidebar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Char('q') => app.current_screen = CurrentScreen::Exiting,
+        KeyCode::Down | KeyCode::Char('j') => select_next(app),
+        KeyCode::Up | KeyCode::Char('k') => select_previous(app),
+        KeyCode::Enter => return activate_selected(app),
+        KeyCode::Char('e') => app.focus = Focus::UrlBar,
+        KeyCode::Delete | KeyCode::Backspace => return delete_selected(app),
+        _ => {}
+    }
+    vec![]
+}
+
+fn select_next(app: &mut App) {
+    if app.selected_node_idx + 1 < app.get_visible_nodes().len() {
+        app.selected_node_idx += 1;
+        app.sync_ui_to_selected_node();
+    }
+}
+
+fn select_previous(app: &mut App) {
+    if app.selected_node_idx > 0 {
+        app.selected_node_idx -= 1;
+        app.sync_ui_to_selected_node();
+    }
+}
+
+/// Enter on a folder opens or closes it; on a request, sends it.
+fn activate_selected(app: &mut App) -> Vec<Effect> {
+    let Some(node) = selected_node(app) else {
+        return vec![];
+    };
+    match node.node_type {
+        NodeType::Folder { expended: true } => {
+            app.expanded_folders.remove(&node.id);
+            vec![]
+        }
+        NodeType::Folder { expended: false } => {
+            app.expanded_folders.insert(node.id);
+            vec![]
+        }
+        NodeType::Request(req) => vec![send_request(app, *req)],
+    }
+}
+
+/// Sends `req` as the editors show it, with the cookie jar as its `Cookie` header and the
+/// active environment for `{{variables}}`.
+fn send_request(app: &App, req: ApiRequest) -> Effect {
+    let mut req = with_editor_text(app, req);
+    if !app.global_cookies.is_empty() {
+        req.headers
+            .insert("Cookie".to_string(), cookie_header(&app.global_cookies));
+    }
+    let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
+    Effect::new(Io::SendRequest(Box::new(req), env), Then::Nothing)
+}
+
+fn cookie_header(cookies: &HashMap<String, String>) -> String {
+    cookies
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn delete_selected(app: &mut App) -> Vec<Effect> {
+    let Some(node) = selected_node(app) else {
+        return vec![];
+    };
+    app.delete_node(&node.id);
+    // Keep the cursor on a row that still exists.
+    let last = app.get_visible_nodes().len().saturating_sub(1);
+    app.selected_node_idx = app.selected_node_idx.min(last);
+    app.sync_ui_to_selected_node();
+    vec![Effect::report(
+        Io::SaveCollection,
+        "🗑️ Item deleted.",
+        "❌ Failed to save after delete: ",
+    )]
+}
+
+fn url_bar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Esc => leave_editor(app),
+        KeyCode::Enter => {
+            commit_url(app);
+            app.focus = Focus::Sidebar;
+        }
+        _ => {
+            app.url_input.handle_event(&Event::Key(key));
+        }
+    }
+    vec![]
+}
+
+/// Copies the editors into the selected request in memory, without saving.
+fn commit_url(app: &mut App) {
+    if let Some(req) = selected_request(app) {
+        let req = with_editor_text(app, req);
+        app.update_request_in_tree(&req);
+        set_status(app, "📝 URL updated in memory. (Ctrl+S to save)");
+    }
+}
+
+/// Keys in the headers and body editors.
+///
+/// Both foci edit `body_input`, as they did before this module existed; the headers editor
+/// never receives typing. Kept as-is here so this refactor doesn't change behaviour.
+fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    apply_vim_style(&mut app.body_input, app.vim_emulation_active, app.vim_mode);
+    if app.vim_emulation_active && handle_vim_key(&mut app.body_input, key, &mut app.vim_mode) {
+        // Esc leaves Insert mode, and also the editor.
+        if key.code == KeyCode::Esc && app.vim_mode == VimMode::Normal {
+            leave_editor(app);
+        }
+        return vec![];
+    }
+    if key.code == KeyCode::Esc {
+        leave_editor(app);
+    } else {
+        app.body_input.input(key);
+    }
+    vec![]
+}
+
+// -----------------------------------------
+// Worker messages
+// -----------------------------------------
+
+/// Applies a message from the network worker.
+pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
+    match message {
+        UiMessage::RequestStarted(id) => {
+            request_started(app, id);
+            vec![]
+        }
+        UiMessage::RequestCompleted(id, result) => request_completed(app, id, result),
+    }
+}
+
+fn request_started(app: &mut App, id: String) {
+    if app.active_request_id.as_ref() == Some(&id) {
+        app.is_loading = true;
+        app.response_viewer.reset_scroll();
+        app.active_response = None;
+    }
+    app.loading_requests.insert(id);
+}
+
+/// Stores a finished request's response (merging any new cookies into the jar) and, if it is
+/// the selected request, shows it.
+fn request_completed(
+    app: &mut App,
+    id: String,
+    result: Result<ApiResponse, String>,
+) -> Vec<Effect> {
+    app.loading_requests.remove(&id);
+    let effects = match &result {
+        Ok(response) => store_response(app, &id, response),
+        Err(_) => vec![],
+    };
+    if app.active_request_id.as_ref() == Some(&id) {
+        show_result(app, result);
+    }
+    effects
+}
+
+fn store_response(app: &mut App, id: &str, response: &ApiResponse) -> Vec<Effect> {
+    app.responses.insert(id.to_string(), response.clone());
+    if response.new_cookies.is_empty() {
+        return vec![];
+    }
+    app.global_cookies.extend(response.new_cookies.clone());
+    vec![Effect::new(Io::SaveCookies, Then::Nothing)]
+}
+
+fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
+    app.is_loading = false;
+    match result {
+        Ok(response) => {
+            app.active_response = Some(response);
+            set_status(app, "✅ Request completed.");
+        }
+        Err(e) => set_status(app, format!("❌ Network Error: {e}")),
+    }
+}
+
+// -----------------------------------------
+// Editor text parsers
+// -----------------------------------------
+
+/// `Key: Value` lines, split at the first colon; lines without a key are skipped.
+pub fn parse_headers_from_ui(lines: &[String]) -> HashMap<String, String> {
+    split_lines(lines, ':')
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+/// `KEY=VALUE` lines, split at the first `=`, all enabled; lines without a key are skipped.
+pub fn parse_env_vars_from_ui(lines: &[String]) -> Vec<EnvVariable> {
+    split_lines(lines, '=')
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(key, value)| EnvVariable {
+            key,
+            value,
+            enabled: true,
+        })
+        .collect()
+}
+
+/// `name=value` lines, split at the first `=`. Unlike variables, an empty name is kept.
+fn parse_cookies_from_ui(lines: &[String]) -> HashMap<String, String> {
+    split_lines(lines, '=').collect()
+}
+
+/// Each line containing `sep`, split at its first `sep` into trimmed halves.
+fn split_lines(lines: &[String], sep: char) -> impl Iterator<Item = (String, String)> + '_ {
+    lines.iter().filter_map(move |line| {
+        let (k, v) = line.split_once(sep)?;
+        Some((k.trim().to_string(), v.trim().to_string()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Collection, CollectionItem};
+
+    // --- Fixtures ---
+
+    fn request(id: &str, name: &str, method: HttpMethod, body_type: BodyType) -> ApiRequest {
+        ApiRequest {
+            id: id.to_string(),
+            name: name.to_string(),
+            url: format!("http://h/{id}"),
+            method,
+            headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type,
+                content: Some("{}".to_string()),
+            },
+            pre_script: None,
+            post_script: None,
+        }
+    }
+
+    fn env(name: &str) -> Environment {
+        Environment {
+            id: format!("e-{name}"),
+            name: name.to_string(),
+            variables: vec![EnvVariable {
+                key: "base".to_string(),
+                value: "http://h".to_string(),
+                enabled: true,
+            }],
+        }
+    }
+
+    /// Sidebar rows: 0 = request r1, 1 = folder f1 (collapsed, holds request r2).
+    fn app() -> App<'static> {
+        let root = Collection {
+            id: "root".to_string(),
+            name: "Root".to_string(),
+            description: None,
+            items: vec![
+                CollectionItem::Request(request("r1", "One", HttpMethod::GET, BodyType::None)),
+                CollectionItem::Folder(Folder {
+                    id: "f1".to_string(),
+                    name: "Folder".to_string(),
+                    items: vec![CollectionItem::Request(request(
+                        "r2",
+                        "Two",
+                        HttpMethod::POST,
+                        BodyType::RawJson,
+                    ))],
+                }),
+            ],
+        };
+        let mut app = App::new(root, vec![env("Dev"), env("Prod")]);
+        app.sync_ui_to_selected_node();
+        app.status_message = None;
+        app
+    }
+
+    fn empty_app() -> App<'static> {
+        let root = Collection {
+            id: "root".to_string(),
+            name: "Root".to_string(),
+            description: None,
+            items: vec![],
+        };
+        let mut app = App::new(root, vec![]);
+        app.status_message = None;
+        app
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ch(c: char) -> KeyEvent {
+        key(KeyCode::Char(c))
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn shift(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::SHIFT)
+    }
+
+    fn status<'a>(app: &'a App) -> &'a str {
+        app.status_message.as_deref().unwrap_or("")
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            assert!(step(app, ch(c)).is_empty());
+        }
+    }
+
+    fn tree_request(app: &App, id: &str) -> ApiRequest {
+        fn find(items: &[CollectionItem], id: &str) -> Option<ApiRequest> {
+            items.iter().find_map(|item| match item {
+                CollectionItem::Request(r) if r.id == id => Some(r.clone()),
+                CollectionItem::Request(_) => None,
+                CollectionItem::Folder(f) => find(&f.items, id),
+            })
+        }
+        find(&app.root_collection.items, id).expect("request in tree")
+    }
+
+    fn response(body: &str, cookies: &[(&str, &str)]) -> ApiResponse {
+        ApiResponse {
+            status_code: 200,
+            headers: HashMap::new(),
+            body: body.to_string(),
+            duration_ms: 1,
+            new_cookies: cookies
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    /// The single effect in `effects`.
+    fn only(mut effects: Vec<Effect>) -> Effect {
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        effects.remove(0)
+    }
+
+    fn assert_report(effect: &Effect, want_ok: &str, want_failed: &str) {
+        match &effect.then {
+            Then::Report { ok, failed } => {
+                assert_eq!(ok, want_ok);
+                assert_eq!(*failed, want_failed);
+            }
+            other => panic!("expected Report, got {other:?}"),
+        }
+    }
+
+    // --- after ---
+
+    #[test]
+    fn after_nothing_changes_nothing() {
+        let mut app = app();
+        after(&mut app, Then::Nothing, Err("boom".into()));
+        assert_eq!(app.status_message, None);
+    }
+
+    #[test]
+    fn after_report_shows_ok_or_prefixed_error() {
+        let mut app = app();
+        let then = || Then::Report {
+            ok: "done".into(),
+            failed: "bad: ",
+        };
+        after(&mut app, then(), Ok(()));
+        assert_eq!(status(&app), "done");
+        after(&mut app, then(), Err("disk".into()));
+        assert_eq!(status(&app), "bad: disk");
+    }
+
+    #[test]
+    fn after_select_created_selects_only_on_success() {
+        let mut app = app();
+        let then = || Then::SelectCreated {
+            id: "f1".into(),
+            ok: "made",
+            failed: "no: ",
+        };
+        after(&mut app, then(), Err("disk".into()));
+        assert_eq!((app.selected_node_idx, status(&app)), (0, "no: disk"));
+        after(&mut app, then(), Ok(()));
+        assert_eq!((app.selected_node_idx, status(&app)), (1, "made"));
+    }
+
+    #[test]
+    fn after_add_environment_adds_and_activates_only_on_success() {
+        let mut app = app();
+        after(
+            &mut app,
+            Then::AddEnvironment(env("New")),
+            Err("disk".into()),
+        );
+        assert_eq!(app.environments.len(), 2);
+        assert_eq!(status(&app), "❌ Failed to save environment: disk");
+
+        after(&mut app, Then::AddEnvironment(env("New")), Ok(()));
+        assert_eq!(app.environments.len(), 3);
+        assert_eq!(app.active_env_idx, Some(2));
+        assert_eq!(status(&app), "🌍 New environment created!");
+    }
+
+    // --- Popups ---
+
+    #[test]
+    fn open_popup_takes_keys_before_shortcuts_and_panes() {
+        let mut app = app();
+        app.cookie_popup_open = true;
+        app.env_popup_open = true;
+        // Tab would move focus, and 'q' would quit from the sidebar, if they weren't captured.
+        step(&mut app, key(KeyCode::Tab));
+        step(&mut app, ch('q'));
+        assert!(app.focus == Focus::Sidebar);
+        assert!(!matches!(app.current_screen, CurrentScreen::Exiting));
+        assert!(
+            app.env_popup_open,
+            "the cookie popup is first, so it got the keys"
+        );
+    }
+
+    #[test]
+    fn cookie_popup_saves_typed_cookies() {
+        let mut app = app();
+        step(&mut app, ctrl('g'));
+        assert!(app.cookie_popup_open);
+        type_text(&mut app, " sid = 1 ");
+        app.cookie_input.insert_newline();
+        type_text(&mut app, "=anon");
+        app.cookie_input.insert_newline();
+        type_text(&mut app, "junk");
+
+        let effect = only(step(&mut app, ctrl('s')));
+        assert!(matches!(
+            (effect.io, effect.then),
+            (Io::SaveCookies, Then::Nothing)
+        ));
+        assert!(!app.cookie_popup_open);
+        assert_eq!(status(&app), "🍪 Cookie Jar saved!");
+        assert_eq!(
+            app.global_cookies,
+            HashMap::from([("sid".into(), "1".into()), ("".into(), "anon".into())])
+        );
+    }
+
+    #[test]
+    fn cookie_popup_esc_closes_without_saving() {
+        let mut app = app();
+        app.global_cookies.insert("a".into(), "1".into());
+        step(&mut app, ctrl('g'));
+        assert_eq!(app.cookie_input.lines(), ["a=1"]);
+        type_text(&mut app, "x");
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(!app.cookie_popup_open);
+        assert_eq!(app.global_cookies.len(), 1);
+    }
+
+    #[test]
+    fn import_popup_adds_parsed_request() {
+        let mut app = app();
+        step(&mut app, ctrl('o'));
+        assert!(app.import_popup_open);
+        type_text(&mut app, "curl -X POST http://x/y");
+
+        let effect = only(step(&mut app, ctrl('s')));
+        assert!(matches!(
+            (effect.io, effect.then),
+            (Io::SaveCollection, Then::Nothing)
+        ));
+        assert!(!app.import_popup_open);
+        assert_eq!(status(&app), "🚀 Successfully imported cURL command!");
+        assert_eq!(app.get_visible_nodes().len(), 3);
+    }
+
+    #[test]
+    fn import_popup_reports_parse_errors() {
+        let mut app = app();
+        step(&mut app, ctrl('o'));
+        type_text(&mut app, "wget x");
+        assert!(step(&mut app, ctrl('s')).is_empty());
+        assert!(!app.import_popup_open);
+        assert!(
+            status(&app).starts_with("❌ Import Failed: "),
+            "{}",
+            status(&app)
+        );
+        assert_eq!(app.get_visible_nodes().len(), 2);
+    }
+
+    #[test]
+    fn import_popup_esc_cancels() {
+        let mut app = app();
+        step(&mut app, ctrl('o'));
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(!app.import_popup_open);
+    }
+
+    #[test]
+    fn env_popup_navigation_is_clamped_to_its_rows() {
+        let mut app = app();
+        step(&mut app, ctrl('e'));
+        assert!((app.env_popup_open, app.env_popup_selected_idx) == (true, 0));
+        for k in [key(KeyCode::Up), ch('k')] {
+            step(&mut app, k);
+            assert_eq!(app.env_popup_selected_idx, 0);
+        }
+        for (k, want) in [(key(KeyCode::Down), 1), (ch('j'), 2), (ch('j'), 2)] {
+            step(&mut app, k);
+            assert_eq!(app.env_popup_selected_idx, want);
+        }
+        step(&mut app, ch('k'));
+        assert_eq!(app.env_popup_selected_idx, 1);
+        step(&mut app, ch('z')); // ignored
+        assert_eq!(app.env_popup_selected_idx, 1);
+        step(&mut app, key(KeyCode::Esc));
+        assert!(!app.env_popup_open);
+    }
+
+    #[test]
+    fn env_popup_enter_switches_or_clears_environment() {
+        let mut app = app();
+        step(&mut app, ctrl('e'));
+        step(&mut app, ch('j'));
+        step(&mut app, ch('j'));
+        step(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.active_env_idx, Some(1));
+        assert_eq!(status(&app), "🌍 Switched to environment: Prod");
+        assert!(!app.env_popup_open);
+
+        step(&mut app, ctrl('e'));
+        assert_eq!(
+            app.env_popup_selected_idx, 2,
+            "starts on the active environment"
+        );
+        step(&mut app, ch('k'));
+        step(&mut app, ch('k'));
+        step(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.active_env_idx, None);
+        assert_eq!(status(&app), "🌍 Environment cleared.");
+    }
+
+    #[test]
+    fn new_environment_is_added_once_saved() {
+        let mut app = app();
+        step(&mut app, ctrl('e'));
+        step(&mut app, ch('n'));
+        assert!(!app.env_popup_open && app.new_env_popup_open);
+        type_text(&mut app, "Stage");
+
+        let effect = only(step(&mut app, key(KeyCode::Enter)));
+        assert!(!app.new_env_popup_open);
+        let (Io::SaveEnvironment(saved), Then::AddEnvironment(added)) = (effect.io, effect.then)
+        else {
+            panic!("expected SaveEnvironment + AddEnvironment");
+        };
+        assert_eq!((saved.name.as_str(), added.id), ("Stage", saved.id));
+        assert_eq!(
+            app.environments.len(),
+            2,
+            "not added before the save succeeds"
+        );
+    }
+
+    #[test]
+    fn new_environment_esc_cancels() {
+        let mut app = app();
+        app.new_env_popup_open = true;
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(!app.new_env_popup_open);
+    }
+
+    #[test]
+    fn env_vars_cannot_be_edited_for_no_environment() {
+        let mut app = app();
+        step(&mut app, ctrl('e'));
+        step(&mut app, ch('v'));
+        assert!(!app.env_var_popup_open);
+        assert_eq!(
+            status(&app),
+            "⚠️ Cannot edit variables for 'No Environment'."
+        );
+    }
+
+    #[test]
+    fn env_var_editor_saves_selected_environment() {
+        let mut app = app();
+        step(&mut app, ctrl('e'));
+        step(&mut app, ch('j'));
+        step(&mut app, ch('v'));
+        assert!(app.env_var_popup_open);
+        assert_eq!(app.env_var_input.lines(), ["base=http://h"]);
+        app.env_var_input = tui_textarea::TextArea::default();
+        type_text(&mut app, "token = abc");
+
+        let effect = only(step(&mut app, ctrl('s')));
+        assert_report(
+            &effect,
+            "✅ Variables saved for Dev",
+            "❌ Failed to save variables: ",
+        );
+        let Io::SaveEnvironment(saved) = effect.io else {
+            panic!("expected SaveEnvironment");
+        };
+        assert_eq!(saved.variables[0].key, "token");
+        assert_eq!(app.environments[0].variables[0].value, "abc");
+        assert!(!app.env_var_popup_open);
+    }
+
+    #[test]
+    fn env_var_editor_esc_discards() {
+        let mut app = app();
+        app.env_var_popup_open = true;
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(!app.env_var_popup_open);
+        assert_eq!(app.environments[0].variables[0].key, "base");
+    }
+
+    #[test]
+    fn rename_renames_selected_node() {
+        let mut app = app();
+        step(&mut app, ctrl('r'));
+        assert!(app.rename_popup_open);
+        assert_eq!(app.rename_input.value(), "One");
+        type_text(&mut app, "!");
+
+        let effect = only(step(&mut app, key(KeyCode::Enter)));
+        assert_report(&effect, "✅ Node renamed successfully.", "❌ Save failed: ");
+        assert!(!app.rename_popup_open);
+        assert_eq!(tree_request(&app, "r1").name, "One!");
+    }
+
+    #[test]
+    fn rename_esc_cancels_and_needs_a_node() {
+        let mut app = app();
+        step(&mut app, ctrl('r'));
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(!app.rename_popup_open);
+
+        let mut empty = empty_app();
+        step(&mut empty, ctrl('r'));
+        assert!(!empty.rename_popup_open);
+        empty.rename_popup_open = true;
+        assert!(step(&mut empty, key(KeyCode::Enter)).is_empty());
+    }
+
+    // --- Shortcuts ---
+
+    #[test]
+    fn scroll_keys_move_the_response() {
+        let mut app = app();
+        for k in [key(KeyCode::PageDown), ctrl('d'), shift(KeyCode::Down)] {
+            step(&mut app, k);
+        }
+        assert_eq!(app.response_viewer.scroll, 9);
+        for k in [key(KeyCode::PageUp), ctrl('u'), shift(KeyCode::Up)] {
+            step(&mut app, k);
+        }
+        assert_eq!(app.response_viewer.scroll, 0);
+    }
+
+    #[test]
+    fn copy_needs_a_response() {
+        let mut app = app();
+        assert!(step(&mut app, ctrl('c')).is_empty());
+        assert_eq!(status(&app), "No response to copy.");
+    }
+
+    #[test]
+    fn copy_pretty_prints_json_and_keeps_other_text() {
+        for (body, want) in [("{\"a\":1}", "{\n  \"a\": 1\n}"), ("plain", "plain")] {
+            let mut app = app();
+            app.active_response = Some(response(body, &[]));
+            let effect = only(step(&mut app, ctrl('c')));
+            assert_report(
+                &effect,
+                "Response body copied to clipboard!",
+                "Copy failed: ",
+            );
+            let Io::CopyToClipboard(text) = effect.io else {
+                panic!("expected CopyToClipboard");
+            };
+            assert_eq!(text, want);
+        }
+    }
+
+    #[test]
+    fn tab_cycles_focus_and_closes_zoom() {
+        let mut app = app();
+        app.zoom_editor_open = true;
+        let mut seen = vec![];
+        for _ in 0..4 {
+            step(&mut app, key(KeyCode::Tab));
+            seen.push(format!("{:?}", matches!(app.focus, Focus::Sidebar)));
+            assert!(!app.zoom_editor_open);
+        }
+        assert!(app.focus == Focus::Sidebar);
+        assert_eq!(seen, ["false", "false", "false", "true"]);
+    }
+
+    #[test]
+    fn ctrl_s_saves_editor_text_into_selected_request() {
+        let mut app = app();
+        app.url_input = tui_input::Input::default().with_value("http://new".into());
+        app.headers_input = tui_textarea::TextArea::new(vec!["X: 1".into()]);
+        app.body_input = tui_textarea::TextArea::new(vec!["a".into(), "b".into()]);
+
+        let effect = only(step(&mut app, ctrl('s')));
+        assert!(matches!(effect.io, Io::SaveCollection));
+        assert_report(&effect, "💾 Collection saved!", "❌ Failed to save: ");
+        let saved = tree_request(&app, "r1");
+        assert_eq!(saved.url, "http://new");
+        assert_eq!(saved.headers, HashMap::from([("X".into(), "1".into())]));
+        assert_eq!(saved.body.content.as_deref(), Some("a\nb"));
+    }
+
+    #[test]
+    fn ctrl_s_does_nothing_on_folders_or_empty_tree() {
+        let mut app = app();
+        app.selected_node_idx = 1;
+        assert!(step(&mut app, ctrl('s')).is_empty());
+        assert!(step(&mut empty_app(), ctrl('s')).is_empty());
+    }
+
+    #[test]
+    fn ctrl_n_and_ctrl_f_create_and_then_select_items() {
+        for (k, ok, rows_after) in [
+            (ctrl('n'), "✨ New request created!", 3),
+            (ctrl('f'), "📁 New folder created!", 3),
+        ] {
+            let mut app = app();
+            let effect = only(step(&mut app, k));
+            assert!(matches!(effect.io, Io::SaveCollection));
+            let Then::SelectCreated { ok: got_ok, .. } = &effect.then else {
+                panic!("expected SelectCreated");
+            };
+            assert_eq!(*got_ok, ok);
+            after(&mut app, effect.then, Ok(()));
+            assert_eq!(app.get_visible_nodes().len(), rows_after);
+            assert_eq!(
+                app.selected_node_idx, 1,
+                "new item goes right after the selection"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_y_cycles_methods_and_fixes_body_type() {
+        let mut app = app();
+        let mut seen = vec![];
+        for _ in 0..5 {
+            only(step(&mut app, ctrl('y')));
+            let r = tree_request(&app, "r1");
+            seen.push(format!("{:?}/{:?}", r.method, r.body.body_type));
+        }
+        assert_eq!(
+            seen,
+            [
+                "POST/RawJson",
+                "PUT/RawJson",
+                "DELETE/None",
+                "PATCH/RawJson",
+                "GET/None"
+            ]
+        );
+        assert_eq!(status(&app), "🔄 Method changed to GET");
+    }
+
+    #[test]
+    fn method_and_body_type_rules() {
+        assert!(next_method(&HttpMethod::HEAD) == HttpMethod::GET);
+        assert!(next_method(&HttpMethod::OPTIONS) == HttpMethod::GET);
+        assert!(body_type_for(&HttpMethod::POST, BodyType::FormData) == BodyType::FormData);
+        assert!(body_type_for(&HttpMethod::HEAD, BodyType::RawText) == BodyType::None);
+    }
+
+    #[test]
+    fn ctrl_b_cycles_body_types() {
+        let mut app = app();
+        let mut seen = vec![];
+        for _ in 0..4 {
+            only(step(&mut app, ctrl('b')));
+            seen.push(format!("{:?}", tree_request(&app, "r1").body.body_type));
+        }
+        assert_eq!(seen, ["RawJson", "RawText", "FormData", "None"]);
+        assert_eq!(status(&app), "🔄 Body type changed to None");
+    }
+
+    #[test]
+    fn method_and_body_shortcuts_refuse_folders_and_ignore_empty_tree() {
+        let mut app = app();
+        app.selected_node_idx = 1;
+        assert!(step(&mut app, ctrl('y')).is_empty());
+        assert_eq!(status(&app), "⚠️ Cannot change HTTP method of a folder.");
+        assert!(step(&mut app, ctrl('b')).is_empty());
+        assert_eq!(status(&app), "⚠️ Cannot change body type of a folder.");
+
+        let mut empty = empty_app();
+        assert!(step(&mut empty, ctrl('y')).is_empty());
+        assert_eq!(empty.status_message, None);
+    }
+
+    #[test]
+    fn f2_zooms_only_editors() {
+        let mut app = app();
+        step(&mut app, key(KeyCode::F(2)));
+        assert!(!app.zoom_editor_open);
+        assert_eq!(
+            status(&app),
+            "⚠️ You can only zoom the Headers or Body editors."
+        );
+        for focus in [Focus::HeadersEditor, Focus::BodyEditor] {
+            app.focus = focus;
+            step(&mut app, key(KeyCode::F(2)));
+            assert!(app.zoom_editor_open);
+            step(&mut app, key(KeyCode::F(2)));
+            assert!(!app.zoom_editor_open);
+        }
+    }
+
+    #[test]
+    fn f3_formats_body_json() {
+        let mut app = app();
+        step(&mut app, key(KeyCode::F(3)));
+        assert_eq!(
+            status(&app),
+            "⚠️ You must be in the Body Editor to format JSON."
+        );
+
+        app.focus = Focus::BodyEditor;
+        app.body_input = tui_textarea::TextArea::new(vec!["{\"a\":".into(), "1}".into()]);
+        step(&mut app, key(KeyCode::F(3)));
+        assert_eq!(app.body_input.lines(), ["{", "  \"a\": 1", "}"]);
+        assert_eq!(status(&app), "✨ JSON perfectly formatted!");
+
+        app.body_input = tui_textarea::TextArea::new(vec!["{nope".into()]);
+        step(&mut app, key(KeyCode::F(3)));
+        assert_eq!(app.body_input.lines(), ["{nope"]);
+        assert_eq!(status(&app), "❌ Invalid JSON! Cannot format.");
+    }
+
+    #[test]
+    fn f4_toggles_vim_and_resets_mode() {
+        let mut app = app();
+        app.vim_mode = VimMode::Insert;
+        step(&mut app, key(KeyCode::F(4)));
+        assert!(app.vim_emulation_active && app.vim_mode == VimMode::Normal);
+        assert_eq!(status(&app), "🟢 Vim Mode Enabled");
+        step(&mut app, key(KeyCode::F(4)));
+        assert!(!app.vim_emulation_active);
+        assert_eq!(status(&app), "🔴 Vim Mode Disabled");
+    }
+
+    // --- Sidebar ---
+
+    #[test]
+    fn sidebar_moves_within_rows_and_syncs_editors() {
+        let mut app = app();
+        step(&mut app, ch('k'));
+        assert_eq!(app.selected_node_idx, 0);
+        step(&mut app, key(KeyCode::Down));
+        assert_eq!(app.selected_node_idx, 1);
+        assert_eq!(app.url_input.value(), "", "folders clear the editors");
+        step(&mut app, ch('j'));
+        assert_eq!(app.selected_node_idx, 1, "no row below");
+        step(&mut app, key(KeyCode::Up));
+        assert_eq!(
+            (app.selected_node_idx, app.url_input.value()),
+            (0, "http://h/r1")
+        );
+        step(&mut app, ch('x')); // unmapped
+        assert_eq!(app.selected_node_idx, 0);
+    }
+
+    #[test]
+    fn sidebar_enter_toggles_folders() {
+        let mut app = app();
+        app.selected_node_idx = 1;
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.get_visible_nodes().len(), 3);
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.get_visible_nodes().len(), 2);
+        assert!(step(&mut empty_app(), key(KeyCode::Enter)).is_empty());
+    }
+
+    #[test]
+    fn sidebar_enter_sends_request_with_editors_cookies_and_env() {
+        let mut app = app();
+        app.url_input = tui_input::Input::default().with_value("{{base}}/z".into());
+        let effect = only(step(&mut app, key(KeyCode::Enter)));
+        let Io::SendRequest(req, env) = effect.io else {
+            panic!("expected SendRequest");
+        };
+        assert_eq!(req.url, "{{base}}/z");
+        assert!(!req.headers.contains_key("Cookie"));
+        assert!(env.is_none());
+
+        app.global_cookies.insert("sid".into(), "1".into());
+        app.active_env_idx = Some(1);
+        let Io::SendRequest(req, env) = only(step(&mut app, key(KeyCode::Enter))).io else {
+            panic!("expected SendRequest");
+        };
+        assert_eq!(req.headers["Cookie"], "sid=1");
+        assert_eq!(env.unwrap().name, "Prod");
+    }
+
+    #[test]
+    fn cookie_header_joins_all_cookies() {
+        let cookies = HashMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
+        let header = cookie_header(&cookies);
+        assert!(header == "a=1; b=2" || header == "b=2; a=1", "{header}");
+    }
+
+    #[test]
+    fn sidebar_delete_removes_and_keeps_cursor_in_range() {
+        for k in [key(KeyCode::Delete), key(KeyCode::Backspace)] {
+            let mut app = app();
+            app.selected_node_idx = 1;
+            let effect = only(step(&mut app, k));
+            assert_report(
+                &effect,
+                "🗑️ Item deleted.",
+                "❌ Failed to save after delete: ",
+            );
+            assert_eq!(app.get_visible_nodes().len(), 1);
+            assert_eq!(app.selected_node_idx, 0);
+        }
+        assert!(step(&mut empty_app(), key(KeyCode::Delete)).is_empty());
+    }
+
+    #[test]
+    fn sidebar_e_edits_url_and_q_quits() {
+        let mut app = app();
+        step(&mut app, ch('e'));
+        assert!(app.focus == Focus::UrlBar);
+        app.focus = Focus::Sidebar;
+        step(&mut app, ch('q'));
+        assert!(matches!(app.current_screen, CurrentScreen::Exiting));
+    }
+
+    // --- URL bar and editors ---
+
+    #[test]
+    fn url_bar_types_and_enter_commits_in_memory() {
+        let mut app = app();
+        app.focus = Focus::UrlBar;
+        type_text(&mut app, "/more");
+        assert_eq!(app.url_input.value(), "http://h/r1/more");
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert!(app.focus == Focus::Sidebar);
+        assert_eq!(tree_request(&app, "r1").url, "http://h/r1/more");
+        assert_eq!(status(&app), "📝 URL updated in memory. (Ctrl+S to save)");
+    }
+
+    #[test]
+    fn url_bar_enter_on_folder_and_esc_just_leave() {
+        let mut app = app();
+        app.selected_node_idx = 1;
+        app.focus = Focus::UrlBar;
+        step(&mut app, key(KeyCode::Enter));
+        assert!(app.focus == Focus::Sidebar);
+        assert_eq!(app.status_message, None);
+
+        app.focus = Focus::UrlBar;
+        app.zoom_editor_open = true;
+        step(&mut app, key(KeyCode::Esc));
+        assert!(app.focus == Focus::Sidebar && !app.zoom_editor_open);
+    }
+
+    #[test]
+    fn editors_type_into_body_and_esc_leaves() {
+        for focus in [Focus::HeadersEditor, Focus::BodyEditor] {
+            let mut app = app();
+            app.body_input = tui_textarea::TextArea::default();
+            app.focus = focus;
+            type_text(&mut app, "hi");
+            // Both editors type into the body; see `editor_key`.
+            assert_eq!(app.body_input.lines(), ["hi"]);
+            app.zoom_editor_open = true;
+            step(&mut app, key(KeyCode::Esc));
+            assert!(app.focus == Focus::Sidebar && !app.zoom_editor_open);
+        }
+    }
+
+    #[test]
+    fn vim_normal_mode_absorbs_keys_and_esc_from_insert_leaves_editor() {
+        let mut app = app();
+        app.body_input = tui_textarea::TextArea::default();
+        app.focus = Focus::BodyEditor;
+        step(&mut app, key(KeyCode::F(4)));
+        type_text(&mut app, "x"); // Normal mode: delete-char, not typing
+        assert_eq!(app.body_input.lines(), [""]);
+        type_text(&mut app, "ihi"); // 'i' enters Insert, then typing passes through
+        assert_eq!(app.body_input.lines(), ["hi"]);
+        step(&mut app, key(KeyCode::Esc));
+        assert!(app.vim_mode == VimMode::Normal);
+        assert!(app.focus == Focus::Sidebar);
+    }
+
+    // --- Worker messages ---
+
+    #[test]
+    fn request_started_marks_loading_and_clears_shown_response() {
+        let mut app = app();
+        app.active_response = Some(response("old", &[]));
+        app.response_viewer.scroll = 5;
+        assert!(on_ui_message(&mut app, UiMessage::RequestStarted("r1".into())).is_empty());
+        assert!(app.is_loading && app.active_response.is_none());
+        assert_eq!(app.response_viewer.scroll, 0);
+
+        assert!(on_ui_message(&mut app, UiMessage::RequestStarted("r2".into())).is_empty());
+        assert!(app.loading_requests.contains("r1") && app.loading_requests.contains("r2"));
+    }
+
+    #[test]
+    fn completed_request_is_stored_and_shown_if_selected() {
+        let mut app = app();
+        on_ui_message(&mut app, UiMessage::RequestStarted("r1".into()));
+        let effects = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("ok", &[]))),
+        );
+        assert!(effects.is_empty());
+        assert!(!app.is_loading && !app.loading_requests.contains("r1"));
+        assert_eq!(app.active_response.as_ref().unwrap().body, "ok");
+        assert!(app.responses.contains_key("r1"));
+        assert_eq!(status(&app), "✅ Request completed.");
+    }
+
+    #[test]
+    fn completed_request_for_other_row_is_only_stored() {
+        let mut app = app();
+        on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r2".into(), Ok(response("bg", &[]))),
+        );
+        assert!(app.responses.contains_key("r2"));
+        assert!(app.active_response.is_none() && app.status_message.is_none());
+        on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r2".into(), Err("x".into())),
+        );
+        assert!(app.status_message.is_none());
+    }
+
+    #[test]
+    fn completed_request_errors_show_on_status() {
+        let mut app = app();
+        let effects = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Err("refused".into())),
+        );
+        assert!(effects.is_empty());
+        assert_eq!(status(&app), "❌ Network Error: refused");
+        assert!(app.active_response.is_none());
+    }
+
+    #[test]
+    fn new_cookies_are_merged_and_saved() {
+        let mut app = app();
+        app.global_cookies.insert("old".into(), "1".into());
+        let effect = only(on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("", &[("sid", "2")]))),
+        ));
+        assert!(matches!(
+            (effect.io, effect.then),
+            (Io::SaveCookies, Then::Nothing)
+        ));
+        assert_eq!(app.global_cookies.len(), 2);
+    }
+
+    // --- Parsers ---
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn headers_split_on_first_colon_and_skip_blank_keys() {
+        let h = parse_headers_from_ui(&lines(&[
+            "Content-Type: application/json",
+            "X-Url: http://a:1",
+            ": no key",
+            "no colon",
+        ]));
+        assert_eq!(h.len(), 2);
+        assert_eq!(h["Content-Type"], "application/json");
+        assert_eq!(h["X-Url"], "http://a:1");
+    }
+
+    #[test]
+    fn env_vars_split_on_first_equals_enabled_by_default() {
+        let v = parse_env_vars_from_ui(&lines(&["a = 1", "b=x=y", "=skip", "junk"]));
+        let got: Vec<_> = v
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str(), e.enabled))
+            .collect();
+        assert_eq!(got, [("a", "1", true), ("b", "x=y", true)]);
+    }
+}
