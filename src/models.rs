@@ -93,7 +93,9 @@ pub struct Collection {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ApiResponse {
     pub status_code: u16,
-    pub headers: HashMap<String, String>,
+    /// Every header in the order received; a name sent more than once (e.g. two
+    /// `Set-Cookie`) appears once per value.
+    pub headers: Vec<(String, String)>,
     pub body: String,
     pub duration_ms: u128,
     pub new_cookies: HashMap<String, String>,

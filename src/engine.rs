@@ -77,6 +77,18 @@ fn build_headers(
     Ok(headers)
 }
 
+/// Every response header, duplicates kept. A value that is not visible ASCII is shown with
+/// replacement characters rather than dropped, so the user sees that the header was sent.
+fn response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.to_string(), value)
+        })
+        .collect()
+}
+
 fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     let mut extracted_cookies = HashMap::new();
     for cookie_header in headers.get_all(SET_COOKIE) {
@@ -209,6 +221,7 @@ impl HttpManager {
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
         let new_cookies = extract_cookies(response.headers());
+        let headers = response_headers(response.headers());
 
         // An unreadable body is an error, not a placeholder body that would look
         // like the server sent it.
@@ -223,7 +236,7 @@ impl HttpManager {
 
         Ok(ApiResponse {
             status_code,
-            headers: HashMap::new(),
+            headers,
             body: body_text,
             duration_ms,
             new_cookies,
@@ -333,6 +346,34 @@ mod tests {
             "{err}"
         );
         assert!(std::error::Error::source(&err).is_some_and(|s| s.is::<reqwest::Error>()));
+    }
+
+    #[test]
+    fn response_headers_keep_every_value_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, HeaderValue::from_static("a=1"));
+        headers.append(SET_COOKIE, HeaderValue::from_static("b=2"));
+        headers.append("x-request-id", HeaderValue::from_static("42"));
+
+        assert_eq!(
+            response_headers(&headers),
+            [
+                ("set-cookie".to_string(), "a=1".to_string()),
+                ("set-cookie".to_string(), "b=2".to_string()),
+                ("x-request-id".to_string(), "42".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_ascii_header_value_is_shown_not_dropped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-name", HeaderValue::from_bytes(b"caf\xe9").unwrap());
+
+        assert_eq!(
+            response_headers(&headers),
+            [("x-name".to_string(), "caf\u{FFFD}".to_string())]
+        );
     }
 
     #[test]

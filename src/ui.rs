@@ -531,7 +531,7 @@ mod tests {
         let mut app = sample_app();
         app.active_response = Some(ApiResponse {
             status_code: 200,
-            headers: HashMap::new(),
+            headers: Vec::new(),
             body: "{\"ok\":true}".to_string(),
             duration_ms: 12,
             new_cookies: HashMap::new(),

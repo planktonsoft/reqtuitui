@@ -290,7 +290,7 @@ mod tests {
     fn response(body: &str) -> ApiResponse {
         ApiResponse {
             status_code: 200,
-            headers: HashMap::new(),
+            headers: Vec::new(),
             body: body.to_string(),
             duration_ms: 1,
             new_cookies: HashMap::new(),
