@@ -47,11 +47,14 @@ jobs:
       run: |
         git diff "origin/${{ github.base_ref }}...HEAD" -- '*.rs' > pr.diff
         echo "### 🧬 Mutation Testing Report (changed lines)" >> $GITHUB_STEP_SUMMARY
-        # Non-blocking for now: the report is the output, not a gate.
-        cargo mutants --no-shuffle --in-diff pr.diff --jobs 2 --profile mutants 2>&1 | tee mutants-output.txt || true
+        # Write the report before failing, so a missed mutant is visible in the summary.
+        status=0
+        cargo mutants --no-shuffle --in-diff pr.diff --jobs 2 --profile mutants > mutants-output.txt 2>&1 || status=$?
+        cat mutants-output.txt
         echo '```' >> $GITHUB_STEP_SUMMARY
         cat mutants-output.txt >> $GITHUB_STEP_SUMMARY
         echo '```' >> $GITHUB_STEP_SUMMARY
+        exit $status
 
   full:
     if: github.event_name != 'pull_request'
@@ -76,8 +79,11 @@ jobs:
     - name: Mutation Testing (shard ${{ matrix.shard }}/8)
       run: |
         echo "### 🧬 Mutation Testing Report (shard ${{ matrix.shard }}/8)" >> $GITHUB_STEP_SUMMARY
-        # Non-blocking for now: the report is the output, not a gate.
-        cargo mutants --no-shuffle --shard ${{ matrix.shard }}/8 --jobs 2 --profile mutants 2>&1 | tee mutants-output.txt || true
+        # Write the report before failing, so a missed mutant is visible in the summary.
+        status=0
+        cargo mutants --no-shuffle --shard ${{ matrix.shard }}/8 --jobs 2 --profile mutants > mutants-output.txt 2>&1 || status=$?
+        cat mutants-output.txt
         echo '```' >> $GITHUB_STEP_SUMMARY
         cat mutants-output.txt >> $GITHUB_STEP_SUMMARY
         echo '```' >> $GITHUB_STEP_SUMMARY
+        exit $status
