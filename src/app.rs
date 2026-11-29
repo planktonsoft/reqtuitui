@@ -268,24 +268,21 @@ impl<'a> App<'a> {
         self.add_item_to_tree(CollectionItem::Folder(new_folder));
     }
 
+    /// Adds `new_item` at the end of the folder whose id is `target_folder_id`; true if found.
     fn insert_item_into_folder(
         items: &mut [CollectionItem],
         target_folder_id: &str,
         new_item: CollectionItem,
     ) -> bool {
-        for item in items.iter_mut() {
-            if let CollectionItem::Folder(f) = item {
-                if f.id == target_folder_id {
-                    f.items.push(new_item.clone());
-                    return true;
-                }
-                // Recursively check sub-folders
-                if Self::insert_item_into_folder(&mut f.items, target_folder_id, new_item.clone()) {
-                    return true;
-                }
+        let is_target =
+            |i: &CollectionItem| matches!(i, CollectionItem::Folder(f) if f.id == target_folder_id);
+        match find_mut(items, &is_target) {
+            Some(CollectionItem::Folder(f)) => {
+                f.items.push(new_item);
+                true
             }
+            _ => false,
         }
-        false
     }
 
     /// Recursively finds a request in the tree and updates it
@@ -293,22 +290,14 @@ impl<'a> App<'a> {
         Self::update_recursive(&mut self.root_collection.items, updated_req);
     }
 
+    /// Replaces the request whose id is `updated_req.id`; true if found. Folders are only
+    /// searched through, never replaced, even one with the same id.
     fn update_recursive(items: &mut [CollectionItem], updated_req: &ApiRequest) -> bool {
-        for item in items.iter_mut() {
-            match item {
-                CollectionItem::Request(r) if r.id == updated_req.id => {
-                    *r = updated_req.clone();
-                    return true;
-                }
-                CollectionItem::Folder(f) => {
-                    if Self::update_recursive(&mut f.items, updated_req) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
+        let is_target =
+            |i: &CollectionItem| matches!(i, CollectionItem::Request(r) if r.id == updated_req.id);
+        find_mut(items, &is_target)
+            .map(|item| *item = CollectionItem::Request(updated_req.clone()))
+            .is_some()
     }
 
     /// Recursively finds and deletes a node (Folder or Request)
@@ -316,25 +305,11 @@ impl<'a> App<'a> {
         Self::delete_recursive(&mut self.root_collection.items, target_id);
     }
 
+    /// Removes the node whose id is `target_id`; true if found.
     fn delete_recursive(items: &mut Vec<CollectionItem>, target_id: &str) -> bool {
-        // Check if the target is in the current list level
-        if let Some(pos) = items.iter().position(|i| match i {
-            CollectionItem::Request(r) => r.id == target_id,
-            CollectionItem::Folder(f) => f.id == target_id,
-        }) {
-            items.remove(pos);
-            return true;
-        }
-
-        // Otherwise, dig deeper into sub-folders
-        for item in items.iter_mut() {
-            if let CollectionItem::Folder(f) = item
-                && Self::delete_recursive(&mut f.items, target_id)
-            {
-                return true;
-            }
-        }
-        false
+        find_parent_mut(items, target_id)
+            .map(|(list, pos)| list.remove(pos))
+            .is_some()
     }
 
     pub fn rename_node(&mut self, target_id: &str, new_name: &str) {
@@ -348,53 +323,75 @@ impl<'a> App<'a> {
     /// match guard do not change the compiled work. The pre-6797fab version is
     /// kept in the tests as `spec_rename_recursive` and checked equal on random trees.
     fn rename_recursive(items: &mut [CollectionItem], target_id: &str, new_name: &str) -> bool {
-        for item in items.iter_mut() {
-            match item {
-                CollectionItem::Request(r) if r.id == target_id => {
-                    r.name = new_name.to_string();
-                    return true;
-                }
-                CollectionItem::Folder(f) if f.id == target_id => {
-                    f.name = new_name.to_string();
-                    return true;
-                }
-                CollectionItem::Folder(f) => {
-                    if Self::rename_recursive(&mut f.items, target_id, new_name) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
+        find_mut(items, &|i| item_id(i) == target_id)
+            .map(|item| set_name(item, new_name))
+            .is_some()
     }
 
-    /// Finds the target node and inserts the new item exactly one slot below it
+    /// Inserts `new_item` right after the node whose id is `target_id`, in the same list;
+    /// true if found.
     fn insert_sibling_after(
         items: &mut Vec<CollectionItem>,
         target_id: &str,
         new_item: CollectionItem,
     ) -> bool {
-        // Check if the target exists in the current level of the array
-        if let Some(pos) = items.iter().position(|i| match i {
-            CollectionItem::Request(r) => r.id == target_id,
-            CollectionItem::Folder(f) => f.id == target_id,
-        }) {
-            // Found it! Insert the new item right below the target
-            items.insert(pos + 1, new_item);
-            return true;
-        }
-
-        // If not found at this level, recursively search inside sub-folders
-        for item in items.iter_mut() {
-            if let CollectionItem::Folder(f) = item
-                && Self::insert_sibling_after(&mut f.items, target_id, new_item.clone())
-            {
-                return true;
-            }
-        }
-        false
+        find_parent_mut(items, target_id)
+            .map(|(list, pos)| list.insert(pos + 1, new_item))
+            .is_some()
     }
+}
+
+fn item_id(item: &CollectionItem) -> &str {
+    match item {
+        CollectionItem::Request(r) => &r.id,
+        CollectionItem::Folder(f) => &f.id,
+    }
+}
+
+fn set_name(item: &mut CollectionItem, name: &str) {
+    match item {
+        CollectionItem::Request(r) => r.name = name.to_string(),
+        CollectionItem::Folder(f) => f.name = name.to_string(),
+    }
+}
+
+/// The first node, in display order (each node before its children), that `is_target`
+/// accepts. Every tree edit that changes a node in place finds it here.
+fn find_mut<'a>(
+    items: &'a mut [CollectionItem],
+    is_target: &impl Fn(&CollectionItem) -> bool,
+) -> Option<&'a mut CollectionItem> {
+    for item in items.iter_mut() {
+        if is_target(item) {
+            return Some(item);
+        }
+        if let CollectionItem::Folder(f) = item
+            && let Some(found) = find_mut(&mut f.items, is_target)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The list holding the node whose id is `target_id`, and its position there. Each list is
+/// searched before the folders in it. Every tree edit that adds or removes a node next to
+/// another finds the place here.
+fn find_parent_mut<'a>(
+    items: &'a mut Vec<CollectionItem>,
+    target_id: &str,
+) -> Option<(&'a mut Vec<CollectionItem>, usize)> {
+    if let Some(pos) = items.iter().position(|i| item_id(i) == target_id) {
+        return Some((items, pos));
+    }
+    for item in items.iter_mut() {
+        if let CollectionItem::Folder(f) = item
+            && let Some(found) = find_parent_mut(&mut f.items, target_id)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -675,5 +672,151 @@ mod tests {
                 serde_json::to_value(&spec).unwrap()
             );
         }
+    }
+
+    // The four tree walks below are the versions from before `find_mut` and
+    // `find_parent_mut` replaced them, word for word except that they are free functions,
+    // so their recursive calls name themselves rather than `Self::`. They are the spec the
+    // shared walks must keep to, checked on random trees by the property tests after them.
+
+    fn spec_insert_item_into_folder(
+        items: &mut [CollectionItem],
+        target_folder_id: &str,
+        new_item: CollectionItem,
+    ) -> bool {
+        for item in items.iter_mut() {
+            if let CollectionItem::Folder(f) = item {
+                if f.id == target_folder_id {
+                    f.items.push(new_item.clone());
+                    return true;
+                }
+                // Recursively check sub-folders
+                if spec_insert_item_into_folder(&mut f.items, target_folder_id, new_item.clone()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn spec_update_recursive(items: &mut [CollectionItem], updated_req: &ApiRequest) -> bool {
+        for item in items.iter_mut() {
+            match item {
+                CollectionItem::Request(r) if r.id == updated_req.id => {
+                    *r = updated_req.clone();
+                    return true;
+                }
+                CollectionItem::Folder(f) => {
+                    if spec_update_recursive(&mut f.items, updated_req) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::ptr_arg)] // `&mut Vec` is part of the original being kept
+    fn spec_delete_recursive(items: &mut Vec<CollectionItem>, target_id: &str) -> bool {
+        // Check if the target is in the current list level
+        if let Some(pos) = items.iter().position(|i| match i {
+            CollectionItem::Request(r) => r.id == target_id,
+            CollectionItem::Folder(f) => f.id == target_id,
+        }) {
+            items.remove(pos);
+            return true;
+        }
+
+        // Otherwise, dig deeper into sub-folders
+        for item in items.iter_mut() {
+            if let CollectionItem::Folder(f) = item
+                && spec_delete_recursive(&mut f.items, target_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::ptr_arg)] // `&mut Vec` is part of the original being kept
+    fn spec_insert_sibling_after(
+        items: &mut Vec<CollectionItem>,
+        target_id: &str,
+        new_item: CollectionItem,
+    ) -> bool {
+        // Check if the target exists in the current level of the array
+        if let Some(pos) = items.iter().position(|i| match i {
+            CollectionItem::Request(r) => r.id == target_id,
+            CollectionItem::Folder(f) => f.id == target_id,
+        }) {
+            // Found it! Insert the new item right below the target
+            items.insert(pos + 1, new_item);
+            return true;
+        }
+
+        // If not found at this level, recursively search inside sub-folders
+        for item in items.iter_mut() {
+            if let CollectionItem::Folder(f) = item
+                && spec_insert_sibling_after(&mut f.items, target_id, new_item.clone())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    proptest! {
+        #[test]
+        fn update_matches_the_spec(
+            items in collection_items(),
+            target in node_id(),
+            new_name in "[A-Z]{1,4}",
+        ) {
+            let updated = sample_request(&target, &new_name);
+            let (mut fast, mut spec) = (items.clone(), items);
+            prop_assert_eq!(
+                App::update_recursive(&mut fast, &updated),
+                spec_update_recursive(&mut spec, &updated)
+            );
+            prop_assert_eq!(json(&fast), json(&spec));
+        }
+
+        #[test]
+        fn delete_matches_the_spec(items in collection_items(), target in node_id()) {
+            let (mut fast, mut spec) = (items.clone(), items);
+            prop_assert_eq!(
+                App::delete_recursive(&mut fast, &target),
+                spec_delete_recursive(&mut spec, &target)
+            );
+            prop_assert_eq!(json(&fast), json(&spec));
+        }
+
+        #[test]
+        fn insert_into_folder_matches_the_spec(items in collection_items(), target in node_id()) {
+            let new_item = CollectionItem::Request(sample_request("new", "new"));
+            let (mut fast, mut spec) = (items.clone(), items);
+            prop_assert_eq!(
+                App::insert_item_into_folder(&mut fast, &target, new_item.clone()),
+                spec_insert_item_into_folder(&mut spec, &target, new_item)
+            );
+            prop_assert_eq!(json(&fast), json(&spec));
+        }
+
+        #[test]
+        fn insert_sibling_matches_the_spec(items in collection_items(), target in node_id()) {
+            let new_item = CollectionItem::Request(sample_request("new", "new"));
+            let (mut fast, mut spec) = (items.clone(), items);
+            prop_assert_eq!(
+                App::insert_sibling_after(&mut fast, &target, new_item.clone()),
+                spec_insert_sibling_after(&mut spec, &target, new_item)
+            );
+            prop_assert_eq!(json(&fast), json(&spec));
+        }
+    }
+
+    /// The models have no PartialEq; their JSON form compares every field.
+    fn json(items: &[CollectionItem]) -> serde_json::Value {
+        serde_json::to_value(items).unwrap()
     }
 }
