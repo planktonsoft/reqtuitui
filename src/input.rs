@@ -4,7 +4,7 @@
 //! updates the in-memory `App` and returns the I/O still to be done as [`Effect`]s. The shell
 //! (`shell.rs`) carries those out and hands each result back to [`after`], which records it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
@@ -694,20 +694,54 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
 /// active environment for `{{variables}}`.
 fn send_request(app: &App, req: ApiRequest) -> Effect {
     let mut req = with_editor_text(app, req);
-    if !app.global_cookies.is_empty() {
-        req.headers
-            .insert("Cookie".to_string(), cookie_header(&app.global_cookies));
-    }
+    req.headers = with_cookie_jar(req.headers, &app.global_cookies);
     let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
     Effect::new(Io::SendRequest(Box::new(req), env), Then::Nothing)
 }
 
-fn cookie_header(cookies: &HashMap<String, String>) -> String {
-    cookies
+/// `headers` with the cookie jar merged in: one `Cookie` header holding the jar's cookies
+/// and the request's own, from any spelling of the header (`cookie`, `COOKIE`, ...).
+///
+/// On a name clash the request's own cookie wins: it was written for this request, the jar
+/// for all of them. Cookies are sorted by name and the spellings folded into one, so the
+/// same inputs always send the same header; separate spellings would otherwise reach the
+/// engine's `HashMap` and one would be dropped at random.
+fn with_cookie_jar(
+    mut headers: HashMap<String, String>,
+    jar: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    // Name → the cookie as sent ("name=value", or a bare name the request wrote as is).
+    let mut cookies: BTreeMap<String, String> = jar
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ")
+        .map(|(name, value)| (name.clone(), format!("{name}={value}")))
+        .collect();
+    let mut spellings: Vec<String> = headers
+        .keys()
+        .filter(|name| name.eq_ignore_ascii_case("cookie"))
+        .cloned()
+        .collect();
+    spellings.sort(); // a fixed order, in case two spellings name the same cookie
+    for spelling in spellings {
+        let own = headers.remove(&spelling).unwrap_or_default();
+        cookies.extend(cookie_pairs(&own));
+    }
+    if !cookies.is_empty() {
+        let header = cookies.into_values().collect::<Vec<_>>().join("; ");
+        headers.insert("Cookie".to_string(), header);
+    }
+    headers
+}
+
+/// The cookies in a `Cookie` header value, keyed by name, each kept as written.
+fn cookie_pairs(header: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    header
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let name = pair.split_once('=').map_or(pair, |(name, _)| name).trim();
+            (name.to_string(), pair.to_string())
+        })
 }
 
 fn delete_selected(app: &mut App) -> Vec<Effect> {
@@ -882,6 +916,7 @@ fn split_lines(lines: &[String], sep: char) -> impl Iterator<Item = (String, Str
 mod tests {
     use super::*;
     use crate::models::{Collection, CollectionItem};
+    use proptest::prelude::*;
 
     // --- Fixtures ---
 
@@ -1570,10 +1605,91 @@ mod tests {
     }
 
     #[test]
-    fn cookie_header_joins_all_cookies() {
-        let cookies = HashMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
-        let header = cookie_header(&cookies);
-        assert!(header == "a=1; b=2" || header == "b=2; a=1", "{header}");
+    fn the_jar_joins_its_cookies_sorted_by_name() {
+        let jar = HashMap::from([("b".into(), "2".into()), ("a".into(), "1".into())]);
+        let headers = with_cookie_jar(HashMap::new(), &jar);
+        assert_eq!(
+            headers,
+            HashMap::from([("Cookie".into(), "a=1; b=2".into())])
+        );
+    }
+
+    #[test]
+    fn a_requests_own_cookies_are_kept_and_win_a_clash() {
+        let jar = HashMap::from([
+            ("sid".into(), "jar".into()),
+            ("theme".into(), "dark".into()),
+        ]);
+        let headers = HashMap::from([
+            ("cookie".into(), "sid=mine; flag".into()),
+            ("Accept".into(), "*/*".into()),
+        ]);
+
+        let sent = with_cookie_jar(headers, &jar);
+
+        assert_eq!(
+            sent,
+            HashMap::from([
+                ("Cookie".into(), "flag; sid=mine; theme=dark".into()),
+                ("Accept".into(), "*/*".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn without_any_cookies_the_headers_are_unchanged() {
+        let headers = HashMap::from([("Accept".into(), "*/*".into())]);
+        assert_eq!(with_cookie_jar(headers.clone(), &HashMap::new()), headers);
+    }
+
+    fn cookie_map() -> impl Strategy<Value = HashMap<String, String>> {
+        prop::collection::hash_map("[a-d]", "[0-9]{1,2}", 0..4)
+    }
+
+    proptest! {
+        /// Whatever the jar and whatever spellings of `Cookie` the request uses: exactly one
+        /// cookie header is sent; it holds every cookie of the request and of the jar, by
+        /// name, with the request's value on a clash; and other headers are untouched.
+        #[test]
+        fn the_jar_merges_into_one_cookie_header(
+            jar in cookie_map(),
+            own in prop::collection::vec(
+                (prop::sample::select(vec!["Cookie", "cookie", "COOKIE"]), cookie_map()),
+                0..3,
+            ),
+        ) {
+            let mut headers = HashMap::from([("Accept".to_string(), "*/*".to_string())]);
+            let mut expected: BTreeMap<String, String> = jar.clone().into_iter().collect();
+            let mut by_spelling: BTreeMap<&str, HashMap<String, String>> = BTreeMap::new();
+            for (spelling, cookies) in own {
+                by_spelling.entry(spelling).or_default().extend(cookies);
+            }
+            for (spelling, cookies) in &by_spelling {
+                let mut pairs: Vec<_> = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                pairs.sort();
+                headers.insert(spelling.to_string(), pairs.join("; "));
+                expected.extend(cookies.clone());
+            }
+
+            let sent = with_cookie_jar(headers, &jar);
+
+            let cookie_headers: Vec<_> = sent
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("cookie"))
+                .collect();
+            prop_assert_eq!(cookie_headers.len(), usize::from(!expected.is_empty()));
+            prop_assert_eq!(sent.get("Accept").map(String::as_str), Some("*/*"));
+            let got: BTreeMap<String, String> = sent
+                .get("Cookie")
+                .map(|h| {
+                    h.split("; ")
+                        .filter_map(|p| p.split_once('='))
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            prop_assert_eq!(got, expected);
+        }
     }
 
     #[test]
