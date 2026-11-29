@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The cookie jar is merged into a request's own `Cookie` header instead of replacing it; on a name clash the request's cookie wins.
+- Vim mode: `Esc` in Insert mode returns to Normal mode instead of leaving the editor; `Esc` in Normal mode leaves it.
 - A request with a header that is not valid HTTP (after `{{variable}}` substitution) now fails with an error naming the header, instead of being sent without it. The header's value is never shown.
 - Response pane: a large response is highlighted and wrapped once instead of on every frame, and each frame draws only the lines in view. For an 80 kB body a frame takes about 0.2 ms, down from 15-21 ms, wherever the pane is scrolled.
 - Response pane: scrolling stops at the last wrapped row instead of running past the end, and the scrollbar follows wrapped rows, reaching each end with the content.
