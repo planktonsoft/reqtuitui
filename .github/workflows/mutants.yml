@@ -1,0 +1,83 @@
+name: Mutants
+
+# Mutation testing is the slow part of CI: the whole crate has ~400 mutants,
+# each a rebuild plus a test run, which took ~50 minutes serially. So:
+# - a PR mutates only the lines it changes;
+# - the full run is weekly (or on demand), split across parallel shards.
+on:
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - '**.rs'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/mutants.yml'
+  schedule:
+    - cron: '17 3 * * 0' # Sundays 03:17 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  in-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        # The diff against the base branch needs the merge base.
+        fetch-depth: 0
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: mutants
+
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-mutants
+
+    - name: Mutation Testing (changed lines only)
+      run: |
+        git diff "origin/${{ github.base_ref }}...HEAD" -- '*.rs' > pr.diff
+        echo "### 🧬 Mutation Testing Report (changed lines)" >> $GITHUB_STEP_SUMMARY
+        # Non-blocking for now: the report is the output, not a gate.
+        cargo mutants --no-shuffle --in-diff pr.diff --jobs 2 --profile mutants 2>&1 | tee mutants-output.txt || true
+        echo '```' >> $GITHUB_STEP_SUMMARY
+        cat mutants-output.txt >> $GITHUB_STEP_SUMMARY
+        echo '```' >> $GITHUB_STEP_SUMMARY
+
+  full:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: mutants
+
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-mutants
+
+    - name: Mutation Testing (shard ${{ matrix.shard }}/8)
+      run: |
+        echo "### 🧬 Mutation Testing Report (shard ${{ matrix.shard }}/8)" >> $GITHUB_STEP_SUMMARY
+        # Non-blocking for now: the report is the output, not a gate.
+        cargo mutants --no-shuffle --shard ${{ matrix.shard }}/8 --jobs 2 --profile mutants 2>&1 | tee mutants-output.txt || true
+        echo '```' >> $GITHUB_STEP_SUMMARY
+        cat mutants-output.txt >> $GITHUB_STEP_SUMMARY
+        echo '```' >> $GITHUB_STEP_SUMMARY

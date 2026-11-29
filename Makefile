@@ -19,7 +19,7 @@ crap:
 	cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above
 
 mutants:
-	cargo mutants
+	cargo mutants --profile mutants
 
 fmt:
 	cargo fmt --all -- --check
