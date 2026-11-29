@@ -106,6 +106,41 @@ impl std::error::Error for ClientBuildError {
     }
 }
 
+/// Which step of running a request failed.
+#[derive(Debug)]
+pub enum RequestStage {
+    Send,
+    ReadBody { status: u16 },
+}
+
+/// A request failed; names the step, the method and the URL actually sent
+/// (after template substitution), and keeps reqwest's error as the cause.
+#[derive(Debug)]
+pub struct RequestError {
+    stage: RequestStage,
+    method: Method,
+    url: String,
+    source: reqwest::Error,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (method, url, source) = (&self.method, &self.url, &self.source);
+        match self.stage {
+            RequestStage::Send => write!(f, "send {method} {url}: {source}"),
+            RequestStage::ReadBody { status } => {
+                write!(f, "read body of {method} {url} (status {status}): {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 impl HttpManager {
     /// Fails instead of falling back to a default client: the default would
     /// silently reject the self-signed certificates this client is set to accept.
@@ -124,7 +159,7 @@ impl HttpManager {
         &self,
         req_data: ApiRequest,
         active_env: Option<&Environment>,
-    ) -> Result<ApiResponse, Box<dyn std::error::Error>> {
+    ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
         let method = map_method(req_data.method);
@@ -135,7 +170,17 @@ impl HttpManager {
             active_env,
         );
 
-        let mut request_builder = self.client.request(method, parsed_url).headers(headers);
+        let error = |stage, source| RequestError {
+            stage,
+            method: method.clone(),
+            url: parsed_url.clone(),
+            source,
+        };
+
+        let mut request_builder = self
+            .client
+            .request(method.clone(), &parsed_url)
+            .headers(headers);
 
         if req_data.body.body_type != BodyType::None
             && let Some(raw_body) = req_data.body.content
@@ -144,15 +189,24 @@ impl HttpManager {
             request_builder = request_builder.body(parsed_body);
         }
 
-        let response = request_builder.send().await?;
+        let response = request_builder
+            .send()
+            .await
+            .map_err(|e| error(RequestStage::Send, e))?;
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
         let new_cookies = extract_cookies(response.headers());
 
-        let body_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Failed to read response body".to_string());
+        // An unreadable body is an error, not a placeholder body that would look
+        // like the server sent it.
+        let body_text = response.text().await.map_err(|e| {
+            error(
+                RequestStage::ReadBody {
+                    status: status_code,
+                },
+                e,
+            )
+        })?;
 
         Ok(ApiResponse {
             status_code,
@@ -279,5 +333,71 @@ mod tests {
         assert_eq!(resp.status_code, 200);
         assert_eq!(resp.body, "Hello, World!");
         assert_eq!(resp.new_cookies.get("user"), Some(&"bob".to_string()));
+    }
+
+    fn get_request(url: String) -> ApiRequest {
+        ApiRequest {
+            id: "1".to_string(),
+            name: "Test".to_string(),
+            url,
+            method: HttpMethod::GET,
+            headers: HashMap::new(),
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type: BodyType::None,
+                content: None,
+            },
+            pre_script: None,
+            post_script: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_names_method_and_url_and_keeps_the_cause() {
+        // Bind then drop a listener: its port is now closed, so connect is refused.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let url = format!("http://{}/users", addr);
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(get_request(url.clone()), None)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().starts_with(&format!("send GET {url}: ")));
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_body_is_an_error_with_the_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let request_bytes = socket.read(&mut buf).await.unwrap();
+            assert!(request_bytes > 0, "client sent no request");
+            // Promise 100 bytes, send 5, then hang up mid-body.
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await
+                .unwrap();
+        });
+        let url = format!("http://{}/", addr);
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(get_request(url.clone()), None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with(&format!("read body of GET {url} (status 200): "))
+        );
     }
 }

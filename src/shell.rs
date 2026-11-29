@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
 use crate::engine::HttpManager;
+use crate::errors;
 use crate::input::{self, Effect, Io};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
@@ -116,7 +117,7 @@ impl Shell<'_> {
             Io::CopyToClipboard(text) => return Ok((self.copy)(text)),
             Io::SendRequest(req, env) => return self.send(*req, env).await,
         };
-        Ok(result.map_err(|e| e.to_string()))
+        Ok(result.map_err(|e| errors::chain(&e)))
     }
 
     async fn send(
@@ -189,7 +190,7 @@ pub fn http_executor(
         Box::pin(async move {
             http.execute(req, env.as_ref())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| errors::chain(&e))
         })
     }
 }

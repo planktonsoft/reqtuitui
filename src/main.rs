@@ -1,5 +1,6 @@
 mod app;
 mod engine;
+mod errors;
 mod formatter;
 mod importer;
 mod input;
@@ -27,8 +28,21 @@ const DB_PATH: &str = ".reqtuitui_db";
 /// How long to wait for a key before redrawing and checking for finished requests.
 const TICK: Duration = Duration::from_millis(50);
 
+/// Runs the app and, on failure, prints the error with its full cause chain on stderr and
+/// exits non-zero. Returning the error from `main` instead would print its `Debug` form,
+/// which buries the message in struct fields.
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("reqtuitui: {}", errors::chain(e.as_ref()));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (storage, mut app) = shell::open(DB_PATH)?;
 
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);

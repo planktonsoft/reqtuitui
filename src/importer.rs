@@ -6,18 +6,58 @@ use uuid::Uuid;
 
 use crate::models::{ApiRequest, BodyType, HttpMethod, RequestBody};
 
+/// A pasted curl command could not be imported.
+#[derive(Debug)]
+pub enum ImportError {
+    /// The pasted text has no `curl` in it at all.
+    NotCurl { input: String },
+    /// curl_parser rejected the command. `normalized` is the text it was
+    /// actually given, which is what to look at when normalization broke it.
+    Parse {
+        normalized: String,
+        source: curl_parser::Error,
+    },
+}
+
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCurl { input } => {
+                write!(f, "import curl: no curl command in {input:?}")
+            }
+            Self::Parse { normalized, source } => {
+                write!(f, "import curl: parse {normalized:?}: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ImportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotCurl { .. } => None,
+            Self::Parse { source, .. } => Some(source),
+        }
+    }
+}
+
 /// Turns a pasted `curl ...` command into a request named "Imported from cURL".
 ///
 /// Text before the first `curl` is ignored. The command is rewritten into the subset of curl
 /// syntax that `curl_parser` understands (see `normalize_flags`) and then parsed.
-pub fn parse_curl(curl_string: &str) -> Result<ApiRequest, String> {
+pub fn parse_curl(curl_string: &str) -> Result<ApiRequest, ImportError> {
     let curl_start = curl_string
         .find("curl")
-        .ok_or_else(|| "Input does not appear to be a valid curl command".to_string())?;
+        .ok_or_else(|| ImportError::NotCurl {
+            input: curl_string.to_string(),
+        })?;
     let sanitized = normalize_flags(&join_lines(curl_string[curl_start..].trim()));
 
-    let parsed = curl_parser::ParsedRequest::from_str(&sanitized)
-        .map_err(|e| format!("Failed to parse curl: {}", e))?;
+    let parsed =
+        curl_parser::ParsedRequest::from_str(&sanitized).map_err(|source| ImportError::Parse {
+            normalized: sanitized.clone(),
+            source,
+        })?;
 
     Ok(ApiRequest {
         id: Uuid::new_v4().to_string(),
@@ -290,8 +330,9 @@ mod tests {
     }
 
     /// Everything about a parse result except the random id.
-    fn comparable(r: Result<ApiRequest, String>) -> Result<String, String> {
-        r.map(|req| {
+    /// Errors compare only as "rejected": the error type gained context on purpose.
+    fn comparable<E>(r: Result<ApiRequest, E>) -> Result<String, ()> {
+        r.map_err(|_| ()).map(|req| {
             let mut headers: Vec<_> = req.headers.into_iter().collect();
             headers.sort();
             format!(

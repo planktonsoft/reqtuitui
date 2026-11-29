@@ -11,6 +11,7 @@ use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
 use crate::app::{App, CurrentScreen, Focus, NodeType, UiMessage, VisibleNode};
+use crate::errors;
 use crate::importer;
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
@@ -269,7 +270,7 @@ fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             )]
         }
         Err(e) => {
-            set_status(app, format!("❌ Import Failed: {e}"));
+            set_status(app, format!("❌ Import Failed: {}", errors::chain(&e)));
             vec![]
         }
     }
