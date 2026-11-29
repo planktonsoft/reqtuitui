@@ -6,6 +6,7 @@ use ratatui::{
 };
 
 use crate::app::{App, Focus, NodeType};
+use crate::models::ApiRequest;
 
 pub fn render(f: &mut Frame, app: &mut App) {
     // Split the screen horizontally into Sidebar (25%) and Main Panel (75%)
@@ -17,34 +18,44 @@ pub fn render(f: &mut Frame, app: &mut App) {
     render_sidebar(f, app, main_chunks[0]);
     render_main_panel(f, app, main_chunks[1]);
 
-    if app.env_popup_open {
-        render_env_popup(f, app);
-    }
-
-    if app.rename_popup_open {
-        render_rename_popup(f, app);
-    }
-
-    if app.new_env_popup_open {
-        render_new_env_popup(f, app);
-    }
-
-    if app.env_var_popup_open {
-        render_env_var_popup(f, app);
-    }
-
-    if app.import_popup_open {
-        render_import_popup(f, app);
-    }
-
-    if app.cookie_popup_open {
-        render_cookie_popup(f, app);
-    }
-
-    if app.zoom_editor_open {
-        render_zoomed_editor(f, app);
+    // Popups draw over the panels, in this order, so a later one sits on top.
+    for (is_open, draw) in POPUPS {
+        if is_open(app) {
+            draw(f, app);
+        }
     }
 }
+
+type Popup = (fn(&App) -> bool, fn(&mut Frame, &mut App));
+
+/// Each popup: whether it is open, and how to draw it.
+const POPUPS: &[Popup] = &[
+    (|app| app.env_popup_open, |f, app| render_env_popup(f, app)),
+    (
+        |app| app.rename_popup_open,
+        |f, app| render_rename_popup(f, app),
+    ),
+    (
+        |app| app.new_env_popup_open,
+        |f, app| render_new_env_popup(f, app),
+    ),
+    (
+        |app| app.env_var_popup_open,
+        |f, app| render_env_var_popup(f, app),
+    ),
+    (
+        |app| app.import_popup_open,
+        |f, app| render_import_popup(f, app),
+    ),
+    (
+        |app| app.cookie_popup_open,
+        |f, app| render_cookie_popup(f, app),
+    ),
+    (
+        |app| app.zoom_editor_open,
+        |f, app| render_zoomed_editor(f, app),
+    ),
+];
 
 // Helper function to create a centered rectangle for out popup
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -328,108 +339,12 @@ fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
     let status_area = main_and_status[1];
 
     let nodes = app.get_visible_nodes();
-
     if let Some(active_node) = nodes.get(app.selected_node_idx) {
         match &active_node.node_type {
             NodeType::Request(req) => {
-                // --- RENDER REQUEST UI ---
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(3),      // URL Bar
-                        Constraint::Length(6),      // Headers Editor (Fixed height)
-                        Constraint::Min(6),         // Body Editor (takes at least 10 lines)
-                        Constraint::Percentage(45), // Response (takes remaining bottom half)
-                    ])
-                    .split(main_area);
-
-                let url_style = if app.focus == Focus::UrlBar {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-
-                let url_title = format!(
-                    " [{:?}] {} (Press 'e' to edit, Ctrl+Y to change method) ",
-                    req.method, active_node.name
-                );
-
-                // Top: Request URL Bar
-                let url_block = Paragraph::new(app.url_input.value()).block(
-                    Block::default()
-                        .title(url_title)
-                        .borders(Borders::ALL)
-                        .border_style(url_style),
-                );
-                f.render_widget(url_block, chunks[0]);
-
-                if app.focus == Focus::UrlBar {
-                    // We calculate where the cursor should sit based on the chunk coordinates
-                    // chunks[0].x + 1 accounts for the border thickness
-                    f.set_cursor_position(Position {
-                        x: chunks[0].x + 1 + app.url_input.visual_cursor() as u16,
-                        y: chunks[0].y + 1,
-                    });
-                }
-
-                let headers_style = if app.focus == Focus::HeadersEditor {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-
-                app.headers_input.set_block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(headers_style)
-                        .title(" Headers (Format: `Key: Value`) "),
-                );
-                f.render_widget(&app.headers_input, chunks[1]);
-
-                let body_style = if app.focus == Focus::BodyEditor {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-
-                app.body_input.set_block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(body_style)
-                        .title(format!(
-                            " Body ({:?}) - Press 'Tab' to switch focus ",
-                            req.body.body_type
-                        )),
-                );
-
-                f.render_widget(&app.body_input, chunks[2]);
-
-                // Bottom: Response Area
-                app.response_viewer.render(
-                    f,
-                    chunks[3],
-                    app.is_loading,
-                    app.active_response.as_ref(),
-                );
+                render_request_panel(f, app, req, &active_node.name, main_area)
             }
-
-            NodeType::Folder { .. } => {
-                // --- RENDER FOLDER UI ---
-                // If they highlight a folder, just show a clean instructional screen
-                let msg = format!(
-                    "\n\n📂 {}\n\nPress 'Enter' to open/close this folder.\nPress 'Ctrl + N' to create a new request inside it.\nPress 'Ctrl + R' to rename it.",
-                    active_node.name
-                );
-
-                let folder_block = Paragraph::new(msg)
-                    .alignment(ratatui::layout::Alignment::Center)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::DarkGray)),
-                    );
-                f.render_widget(folder_block, main_area);
-            }
+            NodeType::Folder { .. } => render_folder_panel(f, &active_node.name, main_area),
         }
     }
     // --- RENDER STSTUS BAR (Always visible at the bottom) ---
@@ -440,11 +355,236 @@ fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(status_bar, status_area);
 }
 
+/// Yellow border for the focused pane, default otherwise.
+fn focus_style(app: &App, pane: Focus) -> Style {
+    if app.focus == pane {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    }
+}
+
+/// The URL bar, headers and body editors, and the response of the selected request.
+fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &str, area: Rect) {
+    // --- RENDER REQUEST UI ---
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),      // URL Bar
+            Constraint::Length(6),      // Headers Editor (Fixed height)
+            Constraint::Min(6),         // Body Editor (takes at least 10 lines)
+            Constraint::Percentage(45), // Response (takes remaining bottom half)
+        ])
+        .split(area);
+
+    let url_style = focus_style(app, Focus::UrlBar);
+
+    let url_title = format!(
+        " [{:?}] {} (Press 'e' to edit, Ctrl+Y to change method) ",
+        req.method, name
+    );
+
+    // Top: Request URL Bar
+    let url_block = Paragraph::new(app.url_input.value()).block(
+        Block::default()
+            .title(url_title)
+            .borders(Borders::ALL)
+            .border_style(url_style),
+    );
+    f.render_widget(url_block, chunks[0]);
+
+    if app.focus == Focus::UrlBar {
+        // We calculate where the cursor should sit based on the chunk coordinates
+        // chunks[0].x + 1 accounts for the border thickness
+        f.set_cursor_position(Position {
+            x: chunks[0].x + 1 + app.url_input.visual_cursor() as u16,
+            y: chunks[0].y + 1,
+        });
+    }
+
+    let headers_style = focus_style(app, Focus::HeadersEditor);
+
+    app.headers_input.set_block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(headers_style)
+            .title(" Headers (Format: `Key: Value`) "),
+    );
+    f.render_widget(&app.headers_input, chunks[1]);
+
+    let body_style = focus_style(app, Focus::BodyEditor);
+
+    app.body_input.set_block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(body_style)
+            .title(format!(
+                " Body ({:?}) - Press 'Tab' to switch focus ",
+                req.body.body_type
+            )),
+    );
+
+    f.render_widget(&app.body_input, chunks[2]);
+
+    // Bottom: Response Area
+    app.response_viewer
+        .render(f, chunks[3], app.is_loading, app.active_response.as_ref());
+}
+
+/// The instructions shown when a folder is selected.
+fn render_folder_panel(f: &mut Frame, name: &str, area: Rect) {
+    // --- RENDER FOLDER UI ---
+    // If they highlight a folder, just show a clean instructional screen
+    let msg = format!(
+        "\n\n📂 {}\n\nPress 'Enter' to open/close this folder.\nPress 'Ctrl + N' to create a new request inside it.\nPress 'Ctrl + R' to rename it.",
+        name
+    );
+
+    let folder_block = Paragraph::new(msg)
+        .alignment(ratatui::layout::Alignment::Center)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+    f.render_widget(folder_block, area);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::Collection;
     use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::models::{
+        ApiRequest, ApiResponse, BodyType, CollectionItem, Folder, HttpMethod, RequestBody,
+    };
+    use std::collections::HashMap;
+
+    fn sample_app() -> App<'static> {
+        let req = ApiRequest {
+            id: "r1".to_string(),
+            name: "List users".to_string(),
+            url: "https://example.test/users".to_string(),
+            method: HttpMethod::GET,
+            headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type: BodyType::RawJson,
+                content: Some("{}".to_string()),
+            },
+            pre_script: None,
+            post_script: None,
+        };
+        let root = Collection {
+            id: "root".to_string(),
+            name: "Root".to_string(),
+            description: None,
+            items: vec![
+                CollectionItem::Request(req),
+                CollectionItem::Folder(Folder {
+                    id: "f1".to_string(),
+                    name: "Admin".to_string(),
+                    items: vec![],
+                }),
+            ],
+        };
+        let mut app = App::new(root, Vec::new());
+        app.sync_ui_to_selected_node();
+        app
+    }
+
+    /// Draws the whole screen and returns it as text, one line per row.
+    fn draw(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn render_request_shows_url_editors_and_status() {
+        let mut app = sample_app();
+        app.status_message = Some("ready".to_string());
+        for focus in [
+            Focus::UrlBar,
+            Focus::HeadersEditor,
+            Focus::BodyEditor,
+            Focus::Sidebar,
+        ] {
+            app.focus = focus;
+            let screen = draw(&mut app);
+            assert!(screen.contains("[GET] List users"), "{screen}");
+            assert!(screen.contains("Headers (Format"), "{screen}");
+            assert!(screen.contains("Body (RawJson)"), "{screen}");
+            assert!(screen.contains("ready"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn render_request_with_response() {
+        let mut app = sample_app();
+        app.active_response = Some(ApiResponse {
+            status_code: 200,
+            headers: HashMap::new(),
+            body: "{\"ok\":true}".to_string(),
+            duration_ms: 12,
+            new_cookies: HashMap::new(),
+        });
+        assert!(draw(&mut app).contains("200"));
+    }
+
+    #[test]
+    fn render_folder_shows_instructions() {
+        let mut app = sample_app();
+        app.selected_node_idx = 1;
+        let screen = draw(&mut app);
+        assert!(screen.contains("Admin"), "{screen}");
+        assert!(screen.contains("open/close this folder"), "{screen}");
+    }
+
+    #[test]
+    fn render_empty_collection_draws_only_sidebar_and_status() {
+        let root = Collection {
+            id: "root".to_string(),
+            name: "Root".to_string(),
+            description: None,
+            items: Vec::new(),
+        };
+        let mut app = App::new(root, Vec::new());
+        app.status_message = None;
+        let screen = draw(&mut app);
+        assert!(!screen.contains("Headers (Format"), "{screen}");
+    }
+
+    #[test]
+    fn render_draws_each_open_popup() {
+        let setters: [fn(&mut App); 7] = [
+            |a| a.env_popup_open = true,
+            |a| a.rename_popup_open = true,
+            |a| a.new_env_popup_open = true,
+            |a| a.env_var_popup_open = true,
+            |a| a.import_popup_open = true,
+            |a| a.cookie_popup_open = true,
+            |a| {
+                a.zoom_editor_open = true;
+                a.focus = Focus::BodyEditor;
+            },
+        ];
+        let base = draw(&mut sample_app());
+        for open in setters {
+            let mut app = sample_app();
+            open(&mut app);
+            assert_ne!(draw(&mut app), base, "a popup should change the screen");
+        }
+    }
 
     #[test]
     fn test_render_zoomed_editor_headers() {

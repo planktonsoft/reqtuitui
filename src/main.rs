@@ -1015,3 +1015,35 @@ fn parse_env_vars_from_ui(lines: &[String]) -> Vec<EnvVariable> {
     }
     vars
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn headers_split_on_first_colon_and_skip_blank_keys() {
+        let h = parse_headers_from_ui(&lines(&[
+            "Content-Type: application/json",
+            "X-Url: http://a:1",
+            ": no key",
+            "no colon",
+        ]));
+        assert_eq!(h.len(), 2);
+        assert_eq!(h["Content-Type"], "application/json");
+        assert_eq!(h["X-Url"], "http://a:1");
+    }
+
+    #[test]
+    fn env_vars_split_on_first_equals_enabled_by_default() {
+        let v = parse_env_vars_from_ui(&lines(&["a = 1", "b=x=y", "=skip", "junk"]));
+        let got: Vec<_> = v
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str(), e.enabled))
+            .collect();
+        assert_eq!(got, [("a", "1", true), ("b", "x=y", true)]);
+    }
+}

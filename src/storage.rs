@@ -166,3 +166,123 @@ impl StorageManager {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{BodyType, EnvVariable, HttpMethod, RequestBody};
+
+    /// A StorageManager on a fresh directory that is deleted when the guard drops.
+    struct TempStorage {
+        storage: StorageManager,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for TempStorage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn temp_storage() -> TempStorage {
+        let dir = std::env::temp_dir().join(format!("reqtuitui-test-{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::new(dir.to_str().unwrap()).unwrap();
+        TempStorage { storage, dir }
+    }
+
+    fn env(id: &str) -> Environment {
+        Environment {
+            id: id.to_string(),
+            name: format!("env {id}"),
+            variables: vec![EnvVariable {
+                key: "base".to_string(),
+                value: "http://x".to_string(),
+                enabled: true,
+            }],
+        }
+    }
+
+    fn request(id: &str) -> ApiRequest {
+        ApiRequest {
+            id: id.to_string(),
+            name: format!("req {id}"),
+            url: "http://x".to_string(),
+            method: HttpMethod::GET,
+            headers: HashMap::new(),
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type: BodyType::None,
+                content: None,
+            },
+            pre_script: None,
+            post_script: None,
+        }
+    }
+
+    #[test]
+    fn environments_round_trip() {
+        let t = temp_storage();
+        assert!(t.storage.get_environment("a").unwrap().is_none());
+        t.storage.save_environment(&env("a")).unwrap();
+        t.storage.save_environment(&env("b")).unwrap();
+
+        assert_eq!(
+            t.storage.get_environment("a").unwrap().unwrap().name,
+            "env a"
+        );
+        let mut ids: Vec<_> = t
+            .storage
+            .get_all_environments()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn collections_round_trip() {
+        let t = temp_storage();
+        assert!(t.storage.get_collection("c").unwrap().is_none());
+        let collection = Collection {
+            id: "c".to_string(),
+            name: "Coll".to_string(),
+            description: None,
+            items: vec![],
+        };
+        t.storage.save_collection(&collection).unwrap();
+        assert_eq!(t.storage.get_collection("c").unwrap().unwrap().name, "Coll");
+    }
+
+    #[test]
+    fn requests_round_trip_and_delete() {
+        let t = temp_storage();
+        assert!(t.storage.get_request("r").unwrap().is_none());
+        t.storage.save_request(&request("r")).unwrap();
+        t.storage.save_request(&request("s")).unwrap();
+
+        assert_eq!(t.storage.get_request("r").unwrap().unwrap().name, "req r");
+        assert_eq!(t.storage.get_all_requests().unwrap().len(), 2);
+
+        assert!(t.storage.delete_request("r").unwrap().is_some());
+        assert!(t.storage.get_request("r").unwrap().is_none());
+        assert_eq!(t.storage.get_all_requests().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn global_cookies_default_empty_then_round_trip() {
+        let t = temp_storage();
+        assert!(t.storage.get_global_cookies().unwrap().is_empty());
+        let cookies = HashMap::from([("sid".to_string(), "1".to_string())]);
+        t.storage.save_global_cookies(&cookies).unwrap();
+        assert_eq!(t.storage.get_global_cookies().unwrap(), cookies);
+    }
+
+    #[test]
+    fn get_request_rejects_corrupt_bytes() {
+        let t = temp_storage();
+        t.storage.requests_tree.insert(b"bad", b"not json").unwrap();
+        assert!(t.storage.get_request("bad").is_err());
+    }
+}
