@@ -341,6 +341,12 @@ impl<'a> App<'a> {
         Self::rename_recursive(&mut self.root_collection.items, target_id, new_name);
     }
 
+    /// Renames the first node, depth first, whose id is `target_id`; true if found.
+    ///
+    /// Commit 6797fab called its rewrite of this an optimization, but taking
+    /// `&mut [_]` instead of `&mut Vec<_>` and moving the folder-id check into a
+    /// match guard do not change the compiled work. The pre-6797fab version is
+    /// kept in the tests as `spec_rename_recursive` and checked equal on random trees.
     fn rename_recursive(items: &mut [CollectionItem], target_id: &str, new_name: &str) -> bool {
         for item in items.iter_mut() {
             match item {
@@ -395,6 +401,7 @@ impl<'a> App<'a> {
 mod tests {
     use super::*;
     use crate::models::{BodyType, HttpMethod, RequestBody};
+    use proptest::prelude::*;
 
     fn sample_request(id: &str, name: &str) -> ApiRequest {
         ApiRequest {
@@ -602,5 +609,73 @@ mod tests {
 
         // Delete non-existent
         app.delete_node("unknown");
+    }
+
+    /// `rename_recursive` as it was before commit 6797fab, word for word except
+    /// that it is a free function, so its recursive call names itself rather
+    /// than `Self::rename_recursive`.
+    #[allow(clippy::ptr_arg)] // `&mut Vec` is part of the original being kept
+    fn spec_rename_recursive(
+        items: &mut Vec<CollectionItem>,
+        target_id: &str,
+        new_name: &str,
+    ) -> bool {
+        for item in items.iter_mut() {
+            match item {
+                CollectionItem::Request(r) if r.id == target_id => {
+                    r.name = new_name.to_string();
+                    return true;
+                }
+                CollectionItem::Folder(f) => {
+                    if f.id == target_id {
+                        f.name = new_name.to_string();
+                        return true;
+                    }
+                    if spec_rename_recursive(&mut f.items, target_id, new_name) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Ids come from a pool of five, so trees hold duplicate ids (only the first
+    /// match may be renamed) and targets that are missing from the tree.
+    fn node_id() -> impl Strategy<Value = String> {
+        (0..5u8).prop_map(|n| format!("n{n}"))
+    }
+
+    fn collection_items() -> impl Strategy<Value = Vec<CollectionItem>> {
+        let request = (node_id(), "[a-z]{0,4}")
+            .prop_map(|(id, name)| CollectionItem::Request(sample_request(&id, &name)));
+        let tree = request.prop_recursive(4, 40, 5, |inner| {
+            (node_id(), "[a-z]{0,4}", prop::collection::vec(inner, 0..5))
+                .prop_map(|(id, name, items)| CollectionItem::Folder(Folder { id, name, items }))
+        });
+        prop::collection::vec(tree, 0..5)
+    }
+
+    proptest! {
+        #[test]
+        fn rename_recursive_matches_the_spec(
+            items in collection_items(),
+            target in node_id(),
+            new_name in "[A-Z]{1,4}",
+        ) {
+            let mut fast = items.clone();
+            let mut spec = items;
+
+            let fast_found = App::rename_recursive(&mut fast, &target, &new_name);
+            let spec_found = spec_rename_recursive(&mut spec, &target, &new_name);
+
+            prop_assert_eq!(fast_found, spec_found);
+            // The models have no PartialEq; their JSON form compares every field.
+            prop_assert_eq!(
+                serde_json::to_value(&fast).unwrap(),
+                serde_json::to_value(&spec).unwrap()
+            );
+        }
     }
 }
