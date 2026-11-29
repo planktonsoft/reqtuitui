@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    text::{Line, Text},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 
@@ -12,6 +12,45 @@ pub struct ResponseViewer {
     /// The first wrapped row shown. Key handlers move it freely; `render` clamps it to the
     /// last row that still fills the pane, because only `render` knows the pane's size.
     pub scroll: u16,
+    /// The last body highlighted, kept so a frame re-highlights only when the body changes.
+    highlighted: Option<Highlighted>,
+}
+
+/// A response body and its syntax-highlighted text.
+struct Highlighted {
+    body: String,
+    text: Text<'static>,
+}
+
+/// `body` highlighted, from `cache` when it holds this same body, else freshly with
+/// [`format_json_response`] and stored in `cache`.
+///
+/// The pane is drawn every tick, and highlighting was half of each frame: benchmark
+/// `bench_response_frame` (release, 80 kB JSON body, 120x40 pane, 4-core 2.1 GHz Xeon,
+/// 2026-11-29) measured 15-21 ms per frame highlighting every frame and 7.7-9 ms with this
+/// cache; the rest is word wrapping. Comparing the body costs microseconds.
+/// `format_json_response` is the spec; a property test checks the cached text always
+/// equals it.
+fn highlight_cached<'c>(cache: &'c mut Option<Highlighted>, body: &str) -> &'c Text<'static> {
+    if cache.as_ref().is_some_and(|cached| cached.body != body) {
+        *cache = None;
+    }
+    &cache
+        .get_or_insert_with(|| Highlighted {
+            body: body.to_string(),
+            text: format_json_response(body),
+        })
+        .text
+}
+
+/// A view of `line` that borrows its text, so drawing a frame copies no response text.
+fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
+    let spans: Vec<Span<'a>> = line
+        .spans
+        .iter()
+        .map(|span| Span::styled(span.content.as_ref(), span.style))
+        .collect();
+    Line::from(spans).style(line.style)
 }
 
 /// The largest useful scroll offset: the one that shows the last row at the bottom of a
@@ -22,7 +61,10 @@ fn max_scroll(rows: usize, viewport_rows: u16) -> u16 {
 
 impl ResponseViewer {
     pub fn new() -> Self {
-        Self { scroll: 0 }
+        Self {
+            scroll: 0,
+            highlighted: None,
+        }
     }
 
     pub fn scroll_up(&mut self, amount: u16) {
@@ -47,19 +89,16 @@ impl ResponseViewer {
         let response_content = if is_loading {
             Text::raw("Sending request...")
         } else if let Some(resp) = active_response {
-            // Run the body through our syntax highlighter
-            let mut text = format_json_response(&resp.body);
-
             // Status and time above the body, then a blank line. Each is its own `Line`: a
             // `\n` inside one `Line` does not break it.
-            let meta = [
+            let mut lines = vec![
                 Line::from(format!("Status: {}", resp.status_code)),
                 Line::from(format!("Time: {}ms", resp.duration_ms)),
                 Line::raw(""),
             ];
-            text.lines.splice(0..0, meta);
-
-            text
+            let body = highlight_cached(&mut self.highlighted, &resp.body);
+            lines.extend(body.lines.iter().map(borrow_line));
+            Text::from(lines)
         } else {
             Text::raw("Awaiting request...")
         };
@@ -338,5 +377,74 @@ mod tests {
             // In the narrowest panes "Status: 200" itself wraps, so look for its start.
             prop_assert!(top[1].contains("Status:"), "{:#?}", top);
         }
+    }
+
+    proptest! {
+        /// Over any sequence of response bodies, repeats included, the cached text is
+        /// always exactly what highlighting that body afresh gives.
+        #[test]
+        fn cached_highlighting_equals_the_spec(
+            bodies in prop::collection::vec(
+                prop_oneof![
+                    Just(r#"{"a":1}"#.to_string()),
+                    Just("plain text".to_string()),
+                    "\\PC{0,40}",
+                ],
+                1..12,
+            ),
+        ) {
+            let mut cache = None;
+            for body in &bodies {
+                let cached = highlight_cached(&mut cache, body).clone();
+                prop_assert_eq!(cached, format_json_response(body));
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_shows_the_cached_text_borrowed_unchanged() {
+        let body = r#"{"name":"a","n":1,"ok":true}"#;
+        let mut viewer = ResponseViewer::new();
+        let first = draw(&mut viewer, body, 40, 12);
+        // The second frame is drawn from the cache.
+        assert_eq!(draw(&mut viewer, body, 40, 12), first);
+        // A fresh viewer formats afresh; the frames must match.
+        assert_eq!(draw(&mut ResponseViewer::new(), body, 40, 12), first);
+    }
+
+    /// Benchmark for highlighting once per response instead of once per frame: the time to
+    /// draw one frame of the pane showing an 80 kB JSON response, as the event loop does
+    /// every tick. Run with
+    /// `cargo test --release bench_response_frame -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: run explicitly in release mode"]
+    fn bench_response_frame() {
+        use std::time::Instant;
+
+        let body = serde_json::to_string(
+            &(0..2_000)
+                .map(|i| serde_json::json!({"id": i, "name": format!("item {i}"), "ok": true}))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let resp = response(&body);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut viewer = ResponseViewer::new();
+        let frames = 50;
+
+        terminal
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+            .unwrap(); // warm up
+        let start = Instant::now();
+        for _ in 0..frames {
+            terminal
+                .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+                .unwrap();
+        }
+        eprintln!(
+            "{} bytes: {:?} per frame",
+            body.len(),
+            start.elapsed() / frames
+        );
     }
 }
