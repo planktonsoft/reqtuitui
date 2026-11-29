@@ -28,5 +28,11 @@ arboard = "3"
 inherits = "release"
 lto = "thin"
 
+# Used by cargo-mutants (`--profile mutants`): debug info is the slowest part
+# of each mutant's rebuild and nothing reads it there.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
 [dev-dependencies]
 proptest = "1"
