@@ -63,12 +63,11 @@ fn build_headers(
         }
     }
 
-    if !has_content_type {
-        if let Some(ct) = default_content_type(body_type) {
-            if let Ok(value) = HeaderValue::from_str(ct) {
-                headers.insert(reqwest::header::CONTENT_TYPE, value);
-            }
-        }
+    if !has_content_type
+        && let Some(ct) = default_content_type(body_type)
+        && let Ok(value) = HeaderValue::from_str(ct)
+    {
+        headers.insert(reqwest::header::CONTENT_TYPE, value);
     }
 
     headers
@@ -77,12 +76,11 @@ fn build_headers(
 fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     let mut extracted_cookies = HashMap::new();
     for cookie_header in headers.get_all(SET_COOKIE) {
-        if let Ok(c_str) = cookie_header.to_str() {
-            if let Some(first_part) = c_str.split(';').next() {
-                if let Some((k, v)) = first_part.split_once('=') {
-                    extracted_cookies.insert(k.trim().to_string(), v.trim().to_string());
-                }
-            }
+        if let Ok(c_str) = cookie_header.to_str()
+            && let Some(first_part) = c_str.split(';').next()
+            && let Some((k, v)) = first_part.split_once('=')
+        {
+            extracted_cookies.insert(k.trim().to_string(), v.trim().to_string());
         }
     }
     extracted_cookies
@@ -117,11 +115,11 @@ impl HttpManager {
 
         let mut request_builder = self.client.request(method, parsed_url).headers(headers);
 
-        if req_data.body.body_type != BodyType::None {
-            if let Some(raw_body) = req_data.body.content {
-                let parsed_body = self.parser.parse_string(&raw_body, active_env);
-                request_builder = request_builder.body(parsed_body);
-            }
+        if req_data.body.body_type != BodyType::None
+            && let Some(raw_body) = req_data.body.content
+        {
+            let parsed_body = self.parser.parse_string(&raw_body, active_env);
+            request_builder = request_builder.body(parsed_body);
         }
 
         let response = request_builder.send().await?;

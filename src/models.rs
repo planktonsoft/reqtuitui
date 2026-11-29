@@ -23,6 +23,9 @@ pub struct Environment {
 // 2. REQUEST MODELS
 // -----------------------------------------
 
+// Variant names are the HTTP method tokens and are also the serialized form
+// stored in sled, so renaming them to `Get`, `Post`... would break saved data.
+#[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum HttpMethod {
     GET,

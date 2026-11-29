@@ -9,7 +9,8 @@ use tui_textarea::TextArea;
 // A helper enum to figure out what type of row we are rendering
 pub enum NodeType {
     Folder { expended: bool },
-    Request(ApiRequest),
+    // Boxed: ApiRequest is ~256 bytes, while Folder is one bool.
+    Request(Box<ApiRequest>),
 }
 
 // Represents one visible line in the sidebar
@@ -30,7 +31,6 @@ pub enum Focus {
 
 pub enum CurrentScreen {
     Sidebar,
-    RequestPanel,
     Exiting,
 }
 
@@ -226,7 +226,7 @@ impl<'a> App<'a> {
                         id: r.id.clone(),
                         name: r.name.clone(),
                         depth,
-                        node_type: NodeType::Request(r.clone()),
+                        node_type: NodeType::Request(Box::new(r.clone())),
                     });
                 }
             }
@@ -328,10 +328,10 @@ impl<'a> App<'a> {
 
         // Otherwise, dig deeper into sub-folders
         for item in items.iter_mut() {
-            if let CollectionItem::Folder(f) = item {
-                if Self::delete_recursive(&mut f.items, target_id) {
-                    return true;
-                }
+            if let CollectionItem::Folder(f) = item
+                && Self::delete_recursive(&mut f.items, target_id)
+            {
+                return true;
             }
         }
         false
@@ -381,10 +381,10 @@ impl<'a> App<'a> {
 
         // If not found at this level, recursively search inside sub-folders
         for item in items.iter_mut() {
-            if let CollectionItem::Folder(f) = item {
-                if Self::insert_sibling_after(&mut f.items, target_id, new_item.clone()) {
-                    return true;
-                }
+            if let CollectionItem::Folder(f) = item
+                && Self::insert_sibling_after(&mut f.items, target_id, new_item.clone())
+            {
+                return true;
             }
         }
         false
