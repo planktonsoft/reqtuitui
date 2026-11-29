@@ -303,8 +303,8 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
 
             // Format the icon and text based on type
             let text = match &node.node_type {
-                NodeType::Folder { expended: true } => format!("{}▼ 📂 {}", indent, node.name),
-                NodeType::Folder { expended: false } => format!("{}▶ 📁 {}", indent, node.name),
+                NodeType::Folder { expanded: true } => format!("{}▼ 📂 {}", indent, node.name),
+                NodeType::Folder { expanded: false } => format!("{}▶ 📁 {}", indent, node.name),
                 NodeType::Request(req) => format!("{}  [{:?}] {}", indent, req.method, node.name),
             };
 

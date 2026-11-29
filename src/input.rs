@@ -678,11 +678,11 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
         return vec![];
     };
     match node.node_type {
-        NodeType::Folder { expended: true } => {
+        NodeType::Folder { expanded: true } => {
             app.expanded_folders.remove(&node.id);
             vec![]
         }
-        NodeType::Folder { expended: false } => {
+        NodeType::Folder { expanded: false } => {
             app.expanded_folders.insert(node.id);
             vec![]
         }
