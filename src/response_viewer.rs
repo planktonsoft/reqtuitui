@@ -386,6 +386,41 @@ mod tests {
             .collect()
     }
 
+    fn index(starts: &[usize]) -> RowIndex {
+        RowIndex {
+            width: 10,
+            starts: starts.to_vec(),
+        }
+    }
+
+    #[test]
+    fn row_window_is_the_lines_that_cover_the_rows_and_no_more() {
+        // Lines of 1, 2 and 3 rows: rows 0 | 1 2 | 3 4 5.
+        let rows = index(&[0, 1, 3, 6]);
+        assert_eq!(rows.window(0, 1), (0..1, 0));
+        // Rows 1..3 are exactly line 1; line 2 starts at row 3, outside the window.
+        assert_eq!(rows.window(1, 3), (1..2, 0));
+        assert_eq!(rows.window(2, 4), (1..3, 1));
+        assert_eq!(rows.window(4, 9), (2..3, 1));
+    }
+
+    #[test]
+    fn window_drops_the_head_once_scrolled_past_it() {
+        let text = Text::from(vec![Line::raw("b0"), Line::raw("b1")]);
+        let rows = index(&[0, 1, 2]);
+        let head = || vec![Line::raw("h0"), Line::raw("h1")];
+
+        // Scrolled exactly past the 2 head rows: only body lines, from the top.
+        let (shown, top) = window(head(), 2, Some((&text, &rows)), 2, 5);
+        assert_eq!(shown.lines.len(), 2);
+        assert_eq!(top, 0);
+
+        // One row into the head: the head is kept, scrolled by one row.
+        let (shown, top) = window(head(), 2, Some((&text, &rows)), 1, 5);
+        assert_eq!(shown.lines.len(), 4);
+        assert_eq!(top, 1);
+    }
+
     #[test]
     fn max_scroll_is_zero_when_everything_fits() {
         assert_eq!(max_scroll(3, 10), 0);

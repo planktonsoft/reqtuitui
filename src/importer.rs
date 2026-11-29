@@ -1076,6 +1076,34 @@ mod tests {
             body_type("curl https://e.com --json '{}'"),
             BodyType::RawJson
         );
+        assert_eq!(
+            body_type(
+                "curl https://e.com -H 'Content-Type: application/x-www-form-urlencoded; charset=utf-8' -d a=1"
+            ),
+            BodyType::FormData
+        );
+    }
+
+    #[test]
+    fn a_following_command_after_and_and_is_not_part_of_curl() {
+        let req = parse_curl("curl https://e.com/a && echo done").unwrap();
+        assert_eq!(req.url, "https://e.com/a");
+        // A single `&` inside a word is text, not an operator.
+        assert_eq!(
+            parse_curl("curl https://e.com/?a=1&b=2").unwrap().url,
+            "https://e.com/?a=1&b=2"
+        );
+    }
+
+    #[test]
+    fn a_line_continuation_inside_double_quotes_joins_the_lines() {
+        assert_eq!(split_args("\"ab\\\ncd\""), Ok(vec!["abcd".to_string()]));
+    }
+
+    #[test]
+    fn a_lone_dash_is_an_argument_not_an_option() {
+        // As in curl, `-` alone is not an option; here it is taken as the URL.
+        assert_eq!(parse_curl("curl -").unwrap().url, "-");
     }
 
     #[test]

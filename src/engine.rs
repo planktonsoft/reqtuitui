@@ -323,6 +323,19 @@ mod tests {
     }
 
     #[test]
+    fn a_client_build_error_says_so_and_keeps_reqwest_as_the_cause() {
+        let cause = Client::new().get("not a url").build().unwrap_err();
+        let err = ClientBuildError(cause);
+
+        assert!(
+            err.to_string()
+                .starts_with("build HTTP client (accepting invalid certificates): "),
+            "{err}"
+        );
+        assert!(std::error::Error::source(&err).is_some_and(|s| s.is::<reqwest::Error>()));
+    }
+
+    #[test]
     fn test_extract_cookies() {
         let mut headers = HeaderMap::new();
         headers.append(
