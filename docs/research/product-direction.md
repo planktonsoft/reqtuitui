@@ -535,6 +535,30 @@ Bruno is MIT with paid tiers (README "Commercial Versions"). Yaak is MIT source,
 
 Explicitly **not** recommended now: gRPC, GraphQL, WebSocket or MQTT (Posting and ATAC lead there, and these protocols are not the reason people switch), themes, and cloud or real-time collaboration (ATAC lists it as "not planned"; Bruno says "no plans to add cloud-sync … ever").
 
+### Team feature list checked against these recommendations
+
+The team's wanted-feature list (2026-11-29), with `[/]` marking items the team counts as done, mapped to the bets above.
+
+| Feature | Verdict | What the research says |
+|---|---|---|
+| Cookies `[/]` | Redo | The global jar sends every cookie to every host and drops Domain, Path and Expires (section 1). Rebuild on reqwest's cookie store with host-bound, expiring cookies and a 0600 file (bet 2). |
+| Check JSON body format `[/]` | Keep | Formatting exists (F3). Validating before send is cheap. |
+| Pre/Post scripts | Change approach | Chaining is the most repeated ask, but use declarative captures and asserts (Hurl, or REST Client `# @name` variables), and JetBrains-style JS only if needed. Don't build a Rhai dialect; deliver or remove the advertised Rhai claim (bet 3). |
+| Preview response | Keep | First show response headers (currently discarded, bet 2), then a JSON tree with JSONPath/jq filtering (bet 5). HTML or image rendering was not researched. |
+| Theme | Later | Listed under "not recommended now". |
+| AI-friendly but human-readable | Keep, after bet 1 | Plain-text files plus a `run`/`send` CLI with readable and machine-readable output (bet 6). |
+| Backup / Export | Reframe | With requests as files in the repo, git is the backup (bet 1). Export means cURL export (bet 4). A backup feature for sled treats the symptom. |
+| Load test scripts and reports | Split | Reports (JUnit/TAP from a headless run) belong to bet 3. Load testing (concurrency, latency statistics) is a separate category, such as k6, and was not researched; research it before committing. |
+| Automation | Keep | Headless `reqtuitui run` in CI from the same files (bet 3). |
+| Import collection from Postman | Keep | Postman Collection v2.1, which has a published schema (bet 4). |
+| Better errors | Keep | Bet 2, and the project's error rules: add context, keep the cause, no silent failures (for example, TLS checks off without warning). |
+
+Missing from the list but recommended: plain-text storage replacing sled (bet 1, the foundation for backup, automation and AI-friendliness), cURL export (bet 4), auth helpers (bet 5), and persisted history (advertised but in-memory only, bet 2).
+
+Suggested order: (1) plain-text files; (2) correctness: cookies, response headers, TLS on by default, errors, history; (3) captures, asserts and headless run (covers scripts, automation, reports); (4) Postman import and cURL export; (5) response preview and auth helpers; (6) themes, and load testing once researched.
+
+Open decision for step 1: `.http` files (JetBrains-compatible, works with editors) or an interactive TUI for `.hurl` files built on the `hurl` crate (captures, asserts and reports come free).
+
 ## 8. Could not verify
 
 - Resterm: whether a JetBrains-style trailing `> {% %}` handler with no `@script` runs; whether undocumented `http-client.env.json` support exists; its contributor count (the graph did not load). These come from docs, not from running it, so a hands-on test with real IntelliJ files is the cheapest next step.
