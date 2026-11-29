@@ -1,0 +1,529 @@
+//! The thin shell around the pure core in `input.rs`: it opens the database, runs the event
+//! loop, performs the core's [`Effect`]s against storage, the clipboard and the network worker,
+//! and runs that worker.
+//!
+//! Everything that needs a real terminal or the network is passed in (a key source, a
+//! `Terminal` backend, an executor), so the loop and the worker run under test as well.
+
+use std::error::Error;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use crossterm::event::{Event, KeyEvent};
+use ratatui::{Terminal, backend::Backend};
+use tokio::sync::mpsc;
+
+use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
+use crate::engine::HttpManager;
+use crate::input::{self, Effect, Io};
+use crate::models::{
+    ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
+    Folder, HttpMethod, RequestBody,
+};
+use crate::storage::StorageManager;
+use crate::ui;
+
+const ROOT_WORKSPACE_ID: &str = "root_workspace";
+
+/// Opens (or creates) the database at `path` and restores the app from it, with a default
+/// environment and workspace on first run.
+pub fn open(path: &str) -> Result<(StorageManager, App<'static>), Box<dyn Error>> {
+    let storage = StorageManager::new(path)?;
+    let mut app = App::new(load_workspace(&storage), load_environments(&storage));
+    app.global_cookies = storage.get_global_cookies().unwrap_or_default();
+    Ok((storage, app))
+}
+
+/// The saved environments, or a saved "Local Dev" one when there are none yet.
+fn load_environments(storage: &StorageManager) -> Vec<Environment> {
+    let saved = storage.get_all_environments().unwrap_or_default();
+    if !saved.is_empty() {
+        return saved;
+    }
+    let default_env = Environment {
+        id: "env_default_1".into(),
+        name: "Local Dev".into(),
+        variables: vec![EnvVariable {
+            key: "base_url".into(),
+            value: "http://localhost:8080".into(),
+            enabled: true,
+        }],
+    };
+    // Runs before the TUI takes over the terminal, so stderr is still visible.
+    if let Err(e) = storage.save_environment(&default_env) {
+        eprintln!("Failed to save default environment: {}", e);
+    }
+    vec![default_env]
+}
+
+/// The saved workspace, or a sample one (not saved until the first edit) when there is none
+/// or it can't be read.
+fn load_workspace(storage: &StorageManager) -> Collection {
+    storage
+        .get_collection(ROOT_WORKSPACE_ID)
+        .ok()
+        .flatten()
+        .unwrap_or_else(sample_workspace)
+}
+
+fn sample_workspace() -> Collection {
+    Collection {
+        id: ROOT_WORKSPACE_ID.to_string(),
+        name: "My Workspace".into(),
+        description: None,
+        items: vec![CollectionItem::Folder(Folder {
+            id: "f_1".into(),
+            name: "User API".into(),
+            items: vec![CollectionItem::Request(ApiRequest {
+                id: "1".into(),
+                name: "Get JSON data".into(),
+                url: "{{base_url}}/posts/1".into(),
+                method: HttpMethod::GET,
+                headers: Default::default(),
+                query_params: Default::default(),
+                body: RequestBody {
+                    body_type: BodyType::None,
+                    content: None,
+                },
+                pre_script: None,
+                post_script: None,
+            })],
+        })],
+    }
+}
+
+/// Where effects go: the database, the network worker and the clipboard.
+pub struct Shell<'a> {
+    pub storage: &'a StorageManager,
+    pub worker: mpsc::Sender<WorkMessage>,
+    pub copy: fn(String) -> Result<(), String>,
+}
+
+impl Shell<'_> {
+    /// Performs one effect's I/O. The inner result is the I/O's own success or failure, for
+    /// [`input::after`]; the outer error means the network worker has stopped, which is fatal.
+    pub async fn perform(
+        &self,
+        app: &App<'_>,
+        io: Io,
+    ) -> Result<Result<(), String>, Box<dyn Error>> {
+        let result = match io {
+            Io::SaveCollection => self.storage.save_collection(&app.root_collection),
+            Io::SaveEnvironment(env) => self.storage.save_environment(&env),
+            Io::SaveCookies => self.storage.save_global_cookies(&app.global_cookies),
+            Io::CopyToClipboard(text) => return Ok((self.copy)(text)),
+            Io::SendRequest(req, env) => return self.send(*req, env).await,
+        };
+        Ok(result.map_err(|e| e.to_string()))
+    }
+
+    async fn send(
+        &self,
+        req: ApiRequest,
+        env: Option<Environment>,
+    ) -> Result<Result<(), String>, Box<dyn Error>> {
+        let message = WorkMessage::RunRequest(req, env);
+        self.worker
+            .send(message)
+            .await
+            .map(Ok)
+            .map_err(|_| "network worker stopped".into())
+    }
+
+    /// Performs `effects` in order, recording each result in `app`.
+    pub async fn run_effects(
+        &self,
+        app: &mut App<'_>,
+        effects: Vec<Effect>,
+    ) -> Result<(), Box<dyn Error>> {
+        for effect in effects {
+            let result = self.perform(app, effect.io).await?;
+            input::after(app, effect.then, result);
+        }
+        Ok(())
+    }
+}
+
+/// The event loop: draw, apply at most one key from `next_key`, then apply every finished
+/// network message, until the app asks to exit.
+pub async fn run<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App<'_>,
+    shell: &Shell<'_>,
+    worker_messages: &mut mpsc::Receiver<UiMessage>,
+    mut next_key: impl FnMut() -> io::Result<Option<KeyEvent>>,
+) -> Result<(), Box<dyn Error>> {
+    while !matches!(app.current_screen, CurrentScreen::Exiting) {
+        terminal.draw(|f| ui::render(f, app))?;
+        if let Some(key) = next_key()? {
+            let effects = input::step(app, key);
+            shell.run_effects(app, effects).await?;
+        }
+        while let Ok(message) = worker_messages.try_recv() {
+            let effects = input::on_ui_message(app, message);
+            shell.run_effects(app, effects).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The key in a terminal event; `None` for mouse, resize, paste and focus events.
+pub fn key_event(event: Event) -> Option<KeyEvent> {
+    match event {
+        Event::Key(key) => Some(key),
+        _ => None,
+    }
+}
+
+/// A future that runs one request.
+pub type Execution = Pin<Box<dyn Future<Output = Result<ApiResponse, String>> + Send>>;
+
+/// Runs requests with `http`, for [`run_worker`].
+pub fn http_executor(
+    http: Arc<HttpManager>,
+) -> impl Fn(ApiRequest, Option<Environment>) -> Execution + Clone + Send + 'static {
+    move |req, env| {
+        let http = Arc::clone(&http);
+        Box::pin(async move {
+            http.execute(req, env.as_ref())
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// The network worker: for each request it receives, reports it started, runs it with
+/// `execute` concurrently with the others, and reports the result. Stops when the UI side of
+/// `requests` closes; results for a UI that has gone are dropped.
+pub async fn run_worker<F>(
+    mut requests: mpsc::Receiver<WorkMessage>,
+    results: mpsc::Sender<UiMessage>,
+    execute: F,
+) where
+    F: Fn(ApiRequest, Option<Environment>) -> Execution + Clone + Send + 'static,
+{
+    while let Some(WorkMessage::RunRequest(req, env)) = requests.recv().await {
+        let id = req.id.clone();
+        let _ = results.send(UiMessage::RequestStarted(id.clone())).await;
+        let (results, execute) = (results.clone(), execute.clone());
+        tokio::spawn(async move {
+            let result = execute(req, env).await;
+            let _ = results.send(UiMessage::RequestCompleted(id, result)).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use std::collections::HashMap;
+
+    /// A database directory that is deleted when dropped.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("reqtuitui-shell-{}", uuid::Uuid::new_v4())))
+        }
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn copy_ok(_: String) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn copy_fails(_: String) -> Result<(), String> {
+        Err("no display".into())
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn sample_request(id: &str) -> ApiRequest {
+        let CollectionItem::Folder(folder) = &sample_workspace().items[0] else {
+            unreachable!()
+        };
+        let CollectionItem::Request(req) = &folder.items[0] else {
+            unreachable!()
+        };
+        ApiRequest {
+            id: id.to_string(),
+            ..req.clone()
+        }
+    }
+
+    fn response(body: &str) -> ApiResponse {
+        ApiResponse {
+            status_code: 200,
+            headers: HashMap::new(),
+            body: body.to_string(),
+            duration_ms: 1,
+            new_cookies: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn first_open_creates_default_environment_and_sample_workspace() {
+        let dir = TempDir::new();
+        let (storage, app) = open(dir.path()).unwrap();
+        assert_eq!(app.environments[0].name, "Local Dev");
+        assert_eq!(
+            storage.get_all_environments().unwrap().len(),
+            1,
+            "default env is saved"
+        );
+        assert_eq!(app.root_collection.name, "My Workspace");
+        assert!(storage.get_collection(ROOT_WORKSPACE_ID).unwrap().is_none());
+        assert!(app.global_cookies.is_empty());
+    }
+
+    #[test]
+    fn reopen_restores_saved_state() {
+        let dir = TempDir::new();
+        {
+            let (storage, mut app) = open(dir.path()).unwrap();
+            app.root_collection.name = "Mine".into();
+            storage.save_collection(&app.root_collection).unwrap();
+            let mut extra = app.environments[0].clone();
+            extra.id = "e2".into();
+            storage.save_environment(&extra).unwrap();
+            let cookies = HashMap::from([("sid".to_string(), "1".to_string())]);
+            storage.save_global_cookies(&cookies).unwrap();
+        }
+        let (_storage, app) = open(dir.path()).unwrap();
+        assert_eq!(app.root_collection.name, "Mine");
+        assert_eq!(app.environments.len(), 2);
+        assert_eq!(app.global_cookies["sid"], "1");
+    }
+
+    #[test]
+    fn open_fails_when_database_is_locked() {
+        let dir = TempDir::new();
+        let _first = open(dir.path()).unwrap();
+        assert!(
+            open(dir.path()).is_err(),
+            "sled allows one process per database"
+        );
+    }
+
+    #[tokio::test]
+    async fn perform_saves_copies_and_sends() {
+        let dir = TempDir::new();
+        let (storage, mut app) = open(dir.path()).unwrap();
+        let (worker, mut requests) = mpsc::channel(4);
+        let shell = Shell {
+            storage: &storage,
+            worker,
+            copy: copy_ok,
+        };
+
+        app.root_collection.name = "Saved".into();
+        assert_eq!(
+            shell.perform(&app, Io::SaveCollection).await.unwrap(),
+            Ok(())
+        );
+        let saved = storage.get_collection(ROOT_WORKSPACE_ID).unwrap().unwrap();
+        assert_eq!(saved.name, "Saved");
+
+        let mut env = app.environments[0].clone();
+        env.name = "Renamed".into();
+        assert_eq!(
+            shell.perform(&app, Io::SaveEnvironment(env)).await.unwrap(),
+            Ok(())
+        );
+        assert_eq!(storage.get_all_environments().unwrap()[0].name, "Renamed");
+
+        app.global_cookies.insert("c".into(), "1".into());
+        assert_eq!(shell.perform(&app, Io::SaveCookies).await.unwrap(), Ok(()));
+        assert_eq!(storage.get_global_cookies().unwrap()["c"], "1");
+
+        let copied = shell
+            .perform(&app, Io::CopyToClipboard("x".into()))
+            .await
+            .unwrap();
+        assert_eq!(copied, Ok(()));
+
+        let send = Io::SendRequest(Box::new(sample_request("s1")), None);
+        assert_eq!(shell.perform(&app, send).await.unwrap(), Ok(()));
+        let WorkMessage::RunRequest(sent, _) = requests.recv().await.unwrap();
+        assert_eq!(sent.id, "s1");
+    }
+
+    #[tokio::test]
+    async fn perform_reports_copy_failure_and_stopped_worker() {
+        let dir = TempDir::new();
+        let (storage, app) = open(dir.path()).unwrap();
+        let (worker, requests) = mpsc::channel(1);
+        drop(requests);
+        let shell = Shell {
+            storage: &storage,
+            worker,
+            copy: copy_fails,
+        };
+        let copied = shell
+            .perform(&app, Io::CopyToClipboard("x".into()))
+            .await
+            .unwrap();
+        assert_eq!(copied, Err("no display".to_string()));
+        let send = Io::SendRequest(Box::new(sample_request("s1")), None);
+        assert!(
+            shell.perform(&app, send).await.is_err(),
+            "a stopped worker is fatal"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_effects_records_results_and_stops_on_fatal_error() {
+        let dir = TempDir::new();
+        let (storage, mut app) = open(dir.path()).unwrap();
+        let (worker, requests) = mpsc::channel(1);
+        let shell = Shell {
+            storage: &storage,
+            worker,
+            copy: copy_fails,
+        };
+        app.active_response = Some(response("body"));
+        let effects = input::step(&mut app, key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        shell.run_effects(&mut app, effects).await.unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Copy failed: no display")
+        );
+
+        drop(requests);
+        let effects = input::step(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
+        assert!(effects.is_empty());
+        app.expanded_folders.insert("f_1".into());
+        app.selected_node_idx = 1;
+        let effects = input::step(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(shell.run_effects(&mut app, effects).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_loop_applies_keys_and_worker_messages_until_quit() {
+        let dir = TempDir::new();
+        let (storage, mut app) = open(dir.path()).unwrap();
+        let (worker, _requests) = mpsc::channel(1);
+        let (results, mut messages) = mpsc::channel(4);
+        let shell = Shell {
+            storage: &storage,
+            worker,
+            copy: copy_ok,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // A finished request arrives for row 1, and the user creates a request, then quits.
+        app.active_request_id = Some("1".into());
+        results
+            .send(UiMessage::RequestCompleted(
+                "1".into(),
+                Ok(response("pong")),
+            ))
+            .await
+            .unwrap();
+        let mut keys = vec![
+            Some(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            None,
+            Some(key(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+        ];
+        run(&mut terminal, &mut app, &shell, &mut messages, || {
+            Ok(keys.pop().flatten())
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(app.current_screen, CurrentScreen::Exiting));
+        assert_eq!(app.responses["1"].body, "pong");
+        let saved = storage.get_collection(ROOT_WORKSPACE_ID).unwrap().unwrap();
+        assert_eq!(saved.items.len(), 2, "Ctrl+N's new request was saved");
+    }
+
+    #[tokio::test]
+    async fn run_loop_stops_on_key_source_error() {
+        let dir = TempDir::new();
+        let (storage, mut app) = open(dir.path()).unwrap();
+        let (worker, _requests) = mpsc::channel(1);
+        let (_results, mut messages) = mpsc::channel(1);
+        let shell = Shell {
+            storage: &storage,
+            worker,
+            copy: copy_ok,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let result = run(&mut terminal, &mut app, &shell, &mut messages, || {
+            Err(io::Error::other("tty gone"))
+        })
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "tty gone");
+    }
+
+    #[test]
+    fn key_event_keeps_only_keys() {
+        let k = key(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert_eq!(key_event(Event::Key(k)), Some(k));
+        assert_eq!(key_event(Event::FocusGained), None);
+    }
+
+    fn echo(req: ApiRequest, _env: Option<Environment>) -> Execution {
+        Box::pin(async move {
+            if req.url.contains("fail") {
+                Err("refused".to_string())
+            } else {
+                Ok(response(&req.id))
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn worker_reports_start_and_result_for_each_request() {
+        let (to_worker, requests) = mpsc::channel(4);
+        let (results, mut from_worker) = mpsc::channel(8);
+        let worker = tokio::spawn(run_worker(requests, results, echo));
+
+        let mut failing = sample_request("b");
+        failing.url = "http://fail".into();
+        for req in [sample_request("a"), failing] {
+            to_worker
+                .send(WorkMessage::RunRequest(req, None))
+                .await
+                .unwrap();
+        }
+        drop(to_worker);
+        worker.await.unwrap();
+
+        let mut started = vec![];
+        let mut completed = HashMap::new();
+        while let Some(message) = from_worker.recv().await {
+            match message {
+                UiMessage::RequestStarted(id) => started.push(id),
+                UiMessage::RequestCompleted(id, result) => {
+                    completed.insert(id, result.map(|r| r.body));
+                }
+            }
+        }
+        assert_eq!(started, ["a", "b"]);
+        assert_eq!(completed["a"], Ok("a".to_string()));
+        assert_eq!(completed["b"], Err("refused".to_string()));
+    }
+
+    #[tokio::test]
+    async fn http_executor_reports_connection_errors() {
+        let execute = http_executor(Arc::new(HttpManager::new()));
+        let mut req = sample_request("x");
+        req.url = "http://127.0.0.1:1/".into(); // nothing listens on port 1
+        assert!(execute(req, None).await.is_err());
+    }
+}
