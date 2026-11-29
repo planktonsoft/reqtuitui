@@ -117,6 +117,7 @@ The most serious problems:
     - Add `make fmt` and `make lint` steps to `test.yml`.
     - Drop `|| true` from the CRAP step (`make crap` already passes `--fail-above`).
     - Make the `pre-commit` target depend on `fmt lint crap`.
+  - **Update after merging `main` (9a2abdc):** planktonsoft/reqtuitui#60 made the CI CRAP gate blocking (`--fail-above`, no `|| true`) and moved mutation testing to its own `mutants.yml`. Still open: CI runs neither fmt nor clippy, `.cargo-crap.toml` still sets `fail-above = false`, and `make pre-commit` / `make install-hooks` still run only fmt.
 
 ---
 
