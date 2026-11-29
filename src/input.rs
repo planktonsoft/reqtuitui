@@ -757,9 +757,11 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         _ => &mut app.body_input,
     };
     apply_vim_style(editor, app.vim_emulation_active, app.vim_mode);
+    // Read before the key: Esc in Insert mode switches to Normal, and only an Esc pressed
+    // in Normal mode leaves the editor, as in Vim.
+    let was_normal = app.vim_mode == VimMode::Normal;
     if app.vim_emulation_active && handle_vim_key(editor, key, &mut app.vim_mode) {
-        // Esc leaves Insert mode, and also the editor.
-        if key.code == KeyCode::Esc && app.vim_mode == VimMode::Normal {
+        if key.code == KeyCode::Esc && was_normal {
             leave_editor(app);
         }
         return vec![];
@@ -1681,7 +1683,7 @@ mod tests {
     }
 
     #[test]
-    fn vim_normal_mode_absorbs_keys_and_esc_from_insert_leaves_editor() {
+    fn vim_normal_mode_absorbs_keys_and_esc_returns_to_normal_then_leaves() {
         let mut app = app();
         app.body_input = tui_textarea::TextArea::default();
         app.focus = Focus::BodyEditor;
@@ -1690,8 +1692,16 @@ mod tests {
         assert_eq!(app.body_input.lines(), [""]);
         type_text(&mut app, "ihi"); // 'i' enters Insert, then typing passes through
         assert_eq!(app.body_input.lines(), ["hi"]);
+
+        // Esc in Insert mode returns to Normal mode and stays in the editor (#58).
         step(&mut app, key(KeyCode::Esc));
         assert!(app.vim_mode == VimMode::Normal);
+        assert!(app.focus == Focus::BodyEditor);
+        type_text(&mut app, "x"); // a Normal-mode command now works on the typed text
+        assert_eq!(app.body_input.lines(), ["h"]);
+
+        // Esc in Normal mode leaves the editor.
+        step(&mut app, key(KeyCode::Esc));
         assert!(app.focus == Focus::Sidebar);
     }
 
