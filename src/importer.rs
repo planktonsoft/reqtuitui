@@ -10,65 +10,65 @@ use uuid::Uuid;
 
 use crate::models::{ApiRequest, BodyType, HttpMethod, RequestBody};
 
-/// Why a pasted curl command could not be imported. Each case names the part
-/// of the input it is about.
+/// Why a pasted curl command could not be imported: what went wrong, and the part of the
+/// input it went wrong on.
 #[derive(Debug, PartialEq)]
-pub enum ImportError {
-    /// The pasted text has no `curl` command in it.
-    NotCurl {
-        input: String,
-    },
-    /// A quote opened in the command is never closed; `text` is what followed it.
-    UnterminatedQuote {
-        quote: char,
-        text: String,
-    },
-    UnknownOption {
-        option: String,
-    },
-    MissingValue {
-        option: String,
-    },
-    /// A curl option this importer knows but cannot turn into a request.
-    Unsupported {
-        option: String,
-        reason: &'static str,
-    },
-    UnknownMethod {
-        method: String,
-    },
-    InvalidHeader {
-        header: String,
-    },
-    NoUrl {
-        input: String,
-    },
-    ExtraUrl {
-        first: String,
-        extra: String,
-    },
+pub struct ImportError {
+    pub problem: Problem,
+    /// The text the problem is about: the pasted input, an option, a header, a method.
+    pub subject: String,
+}
+
+/// What can go wrong importing a curl command. Each one's message is in [`MESSAGES`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Problem {
+    NotCurl,
+    UnterminatedSingleQuote,
+    UnterminatedDoubleQuote,
+    UnknownOption,
+    MissingValue,
+    ReadsFile,
+    MultipartForm,
+    UploadsFile,
+    Proxy,
+    PromptsForPassword,
+    UnknownMethod,
+    InvalidHeader,
+    NoUrl,
+    ExtraUrl,
+}
+
+/// Each [`Problem`]'s message, in declaration order; the subject is printed after it.
+const MESSAGES: [&str; 14] = [
+    "no curl command in",
+    "unterminated ' quote before",
+    "unterminated \" quote before",
+    "unknown option",
+    "missing a value for option",
+    "reading a file is not supported, in option",
+    "multipart forms are not supported, in option",
+    "file uploads are not supported, in option",
+    "proxies are not supported, in option",
+    "user:password is needed (curl would prompt for the password), in option",
+    "unknown HTTP method",
+    "neither ':' nor a closing ';' in header",
+    "no URL in",
+    "only one URL is supported, also got",
+];
+
+impl ImportError {
+    fn new(problem: Problem, subject: impl Into<String>) -> Self {
+        Self {
+            problem,
+            subject: subject.into(),
+        }
+    }
 }
 
 impl fmt::Display for ImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("import curl: ")?;
-        match self {
-            Self::NotCurl { input } => write!(f, "no curl command in {input:?}"),
-            Self::UnterminatedQuote { quote, text } => {
-                write!(f, "unterminated {quote} quote before {text:?}")
-            }
-            Self::UnknownOption { option } => write!(f, "unknown option {option:?}"),
-            Self::MissingValue { option } => write!(f, "option {option:?} needs a value"),
-            Self::Unsupported { option, reason } => write!(f, "option {option:?}: {reason}"),
-            Self::UnknownMethod { method } => write!(f, "unknown HTTP method {method:?}"),
-            Self::InvalidHeader { header } => {
-                write!(f, "header {header:?} has neither ':' nor a closing ';'")
-            }
-            Self::NoUrl { input } => write!(f, "no URL in {input:?}"),
-            Self::ExtraUrl { first, extra } => {
-                write!(f, "more than one URL: {first:?} and {extra:?}")
-            }
-        }
+        let message = MESSAGES[self.problem as usize];
+        write!(f, "import curl: {message} {:?}", self.subject)
     }
 }
 
@@ -104,9 +104,7 @@ type Chars<'a> = Peekable<std::str::Chars<'a>>;
 /// The arguments after the first `curl` word. Text before it, such as a
 /// shell prompt or a sentence introducing the command, is skipped.
 fn curl_args(input: &str) -> Result<Vec<String>, ImportError> {
-    let not_curl = || ImportError::NotCurl {
-        input: input.to_string(),
-    };
+    let not_curl = || ImportError::new(Problem::NotCurl, input);
     let args_start = input
         .match_indices("curl")
         .find_map(|(i, _)| curl_word_end(input, i))
@@ -188,11 +186,8 @@ fn read_escape(chars: &mut Chars, word: &mut String) {
     word.push(chars.next().unwrap_or('\\'));
 }
 
-fn unterminated(quote: char, word: &str, start: usize) -> ImportError {
-    ImportError::UnterminatedQuote {
-        quote,
-        text: word[start..].to_string(),
-    }
+fn unterminated(problem: Problem, word: &str, start: usize) -> ImportError {
+    ImportError::new(problem, &word[start..])
 }
 
 fn read_single_quoted(
@@ -207,7 +202,7 @@ fn read_single_quoted(
         }
         word.push(c);
     }
-    Err(unterminated('\'', word, start))
+    Err(unterminated(Problem::UnterminatedSingleQuote, word, start))
 }
 
 fn read_double_quoted(
@@ -226,7 +221,7 @@ fn read_double_quoted(
             word.push(c);
         }
     }
-    Err(unterminated('"', word, start))
+    Err(unterminated(Problem::UnterminatedDoubleQuote, word, start))
 }
 
 /// Inside `"…"` a backslash escapes only `\ " $ `` and a newline; before
@@ -253,7 +248,7 @@ fn read_ansi_c_quoted(chars: &mut Chars, word: &mut String) -> Result<(), Import
             _ => word.push(c),
         }
     }
-    Err(unterminated('\'', word, start))
+    Err(unterminated(Problem::UnterminatedSingleQuote, word, start))
 }
 
 /// The single-character escapes bash decodes inside `$'…'`.
@@ -327,15 +322,22 @@ fn read_code_point(
 enum Opt {
     Url,
     Method,
-    Head,
-    Get,
+    /// `-I` or `-G`: changes the method curl picks, and takes no value.
+    Mode(Mode),
     Header(HeaderOpt),
     Data(DataKind),
     /// Changes how curl runs or prints, not the request it sends.
     Ignored {
         takes_value: bool,
     },
-    Unsupported(&'static str),
+    /// A curl option that cannot become part of the request, and why.
+    Unsupported(Problem),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Head,
+    Get,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -362,21 +364,19 @@ enum DataKind {
 impl Opt {
     fn takes_value(self) -> bool {
         match self {
-            Opt::Head | Opt::Get | Opt::Unsupported(_) => false,
+            Opt::Mode(_) | Opt::Unsupported(_) => false,
             Opt::Ignored { takes_value } => takes_value,
             _ => true,
         }
     }
 }
 
-const READ_FILE: &str = "reading from a file is not supported";
-
 /// Every curl option the importer understands, by every name curl accepts.
 const OPTIONS: &[(&[&str], Opt)] = &[
     (&["--url"], Opt::Url),
     (&["-X", "--request"], Opt::Method),
-    (&["-I", "--head"], Opt::Head),
-    (&["-G", "--get"], Opt::Get),
+    (&["-I", "--head"], Opt::Mode(Mode::Head)),
+    (&["-G", "--get"], Opt::Mode(Mode::Get)),
     (&["-H", "--header"], Opt::Header(HeaderOpt::Line)),
     (
         &["-A", "--user-agent"],
@@ -439,18 +439,12 @@ const OPTIONS: &[(&[&str], Opt)] = &[
         ],
         Opt::Ignored { takes_value: true },
     ),
-    (
-        &["-F", "--form"],
-        Opt::Unsupported("multipart form bodies are not supported"),
-    ),
+    (&["-F", "--form"], Opt::Unsupported(Problem::MultipartForm)),
     (
         &["-T", "--upload-file"],
-        Opt::Unsupported("file uploads are not supported"),
+        Opt::Unsupported(Problem::UploadsFile),
     ),
-    (
-        &["-x", "--proxy"],
-        Opt::Unsupported("requests cannot go through a proxy"),
-    ),
+    (&["-x", "--proxy"], Opt::Unsupported(Problem::Proxy)),
 ];
 
 fn lookup(name: &str) -> Result<Opt, ImportError> {
@@ -458,22 +452,11 @@ fn lookup(name: &str) -> Result<Opt, ImportError> {
         .iter()
         .find(|(names, _)| names.contains(&name))
         .map(|&(_, opt)| opt)
-        .ok_or_else(|| ImportError::UnknownOption {
-            option: name.to_string(),
-        })
+        .ok_or_else(|| ImportError::new(Problem::UnknownOption, name))
 }
 
 fn missing_value(option: &str) -> ImportError {
-    ImportError::MissingValue {
-        option: option.to_string(),
-    }
-}
-
-fn unsupported(option: &str, reason: &'static str) -> ImportError {
-    ImportError::Unsupported {
-        option: option.to_string(),
-        reason,
-    }
+    ImportError::new(Problem::MissingValue, option)
 }
 
 /// What the options of one command add up to, before it becomes a request.
@@ -492,20 +475,43 @@ fn parse_args(args: Vec<String>) -> Result<Command, ImportError> {
     let mut command = Command::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg.starts_with("--") {
-            let opt = lookup(&arg)?;
-            let value = match opt.takes_value() {
-                true => Some(args.next().ok_or_else(|| missing_value(&arg))?),
-                false => None,
-            };
-            command.apply(&arg, opt, value)?;
-        } else if arg.len() > 1 && arg.starts_with('-') {
-            parse_short_options(&arg, &mut args, &mut command)?;
-        } else {
-            command.set_url(arg)?;
-        }
+        parse_arg(arg, &mut args, &mut command)?;
     }
     Ok(command)
+}
+
+/// Applies one argument: a long option, a cluster of short options, or the URL.
+fn parse_arg(
+    arg: String,
+    rest: &mut impl Iterator<Item = String>,
+    command: &mut Command,
+) -> Result<(), ImportError> {
+    if arg.starts_with("--") {
+        let opt = lookup(&arg)?;
+        let value = option_value(opt, &arg, "", rest)?;
+        command.apply(&arg, opt, value)
+    } else if arg.len() > 1 && arg.starts_with('-') {
+        parse_short_options(&arg, rest, command)
+    } else {
+        command.set_url(arg)
+    }
+}
+
+/// The value `opt` takes, if it takes one: the text `attached` to a short option
+/// (`POST` in `-XPOST`), or else the next argument.
+fn option_value(
+    opt: Opt,
+    name: &str,
+    attached: &str,
+    rest: &mut impl Iterator<Item = String>,
+) -> Result<Option<String>, ImportError> {
+    if !opt.takes_value() {
+        return Ok(None);
+    }
+    match attached {
+        "" => rest.next().map(Some).ok_or_else(|| missing_value(name)),
+        _ => Ok(Some(attached.to_string())),
+    }
 }
 
 /// `-sSL` is three options; in `-XPOST` the option `-X` takes the rest,
@@ -519,15 +525,12 @@ fn parse_short_options(
     for (i, c) in arg.char_indices().skip(1) {
         let name = format!("-{c}");
         let opt = lookup(&name)?;
-        if opt.takes_value() {
-            let attached = &arg[i + c.len_utf8()..];
-            let value = match attached {
-                "" => rest.next().ok_or_else(|| missing_value(&name))?,
-                _ => attached.to_string(),
-            };
-            return command.apply(&name, opt, Some(value));
+        let value = option_value(opt, &name, &arg[i + c.len_utf8()..], rest)?;
+        let took_value = value.is_some();
+        command.apply(&name, opt, value)?;
+        if took_value {
+            break;
         }
-        command.apply(&name, opt, None)?;
     }
     Ok(())
 }
@@ -536,24 +539,48 @@ impl Command {
     fn apply(&mut self, name: &str, opt: Opt, value: Option<String>) -> Result<(), ImportError> {
         let value = value.unwrap_or_default();
         match opt {
-            Opt::Url => self.set_url(value)?,
-            Opt::Method => self.method = Some(value),
-            Opt::Head => self.head = true,
-            Opt::Get => self.get = true,
-            Opt::Header(kind) => self.headers.extend(header_from(name, kind, value)?),
-            Opt::Data(kind) => {
-                self.json |= kind == DataKind::Json;
-                self.data.push(data_value(name, kind, value)?);
+            Opt::Url => self.set_url(value),
+            Opt::Method => {
+                self.method = Some(value);
+                Ok(())
             }
-            Opt::Ignored { .. } => {}
-            Opt::Unsupported(reason) => return Err(unsupported(name, reason)),
+            Opt::Mode(mode) => {
+                self.set_mode(mode);
+                Ok(())
+            }
+            Opt::Header(kind) => self.add_header(name, kind, value),
+            Opt::Data(kind) => self.add_data(name, kind, value),
+            Opt::Ignored { .. } => Ok(()),
+            Opt::Unsupported(problem) => Err(ImportError::new(problem, name)),
         }
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        match mode {
+            Mode::Head => self.head = true,
+            Mode::Get => self.get = true,
+        }
+    }
+
+    fn add_header(
+        &mut self,
+        name: &str,
+        kind: HeaderOpt,
+        value: String,
+    ) -> Result<(), ImportError> {
+        self.headers.extend(header_from(name, kind, value)?);
+        Ok(())
+    }
+
+    fn add_data(&mut self, name: &str, kind: DataKind, value: String) -> Result<(), ImportError> {
+        self.json |= kind == DataKind::Json;
+        self.data.push(data_value(name, kind, value)?);
         Ok(())
     }
 
     fn set_url(&mut self, url: String) -> Result<(), ImportError> {
         match self.url.take() {
-            Some(first) => Err(ImportError::ExtraUrl { first, extra: url }),
+            Some(_) => Err(ImportError::new(Problem::ExtraUrl, url)),
             None => {
                 self.url = Some(url);
                 Ok(())
@@ -574,9 +601,9 @@ impl Command {
 
     fn into_request(self, input: &str) -> Result<ApiRequest, ImportError> {
         let method = self.resolve_method()?;
-        let mut url = self.url.ok_or_else(|| ImportError::NoUrl {
-            input: input.to_string(),
-        })?;
+        let mut url = self
+            .url
+            .ok_or_else(|| ImportError::new(Problem::NoUrl, input))?;
         let headers = merge_headers(self.headers, self.json);
         let data = (!self.data.is_empty()).then(|| self.data.join("&"));
         let body = match data {
@@ -614,9 +641,7 @@ fn parse_method(method: &str) -> Result<HttpMethod, ImportError> {
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(method))
         .map(|(_, m)| m.clone())
-        .ok_or_else(|| ImportError::UnknownMethod {
-            method: method.to_string(),
-        })
+        .ok_or_else(|| ImportError::new(Problem::UnknownMethod, method))
 }
 
 /// The header an option adds, if any.
@@ -630,12 +655,13 @@ fn header_from(
         HeaderOpt::Line => parse_header(&value),
         HeaderOpt::Named(name) => named(name, value),
         // curl reads a -b value without `=` as a cookie file name.
-        HeaderOpt::Cookie if !value.contains('=') => Err(unsupported(option, READ_FILE)),
+        HeaderOpt::Cookie if !value.contains('=') => {
+            Err(ImportError::new(Problem::ReadsFile, option))
+        }
         HeaderOpt::Cookie => named("Cookie", value),
-        HeaderOpt::BasicAuth if !value.contains(':') => Err(unsupported(
-            option,
-            "needs user:password (curl would prompt for the password)",
-        )),
+        HeaderOpt::BasicAuth if !value.contains(':') => {
+            Err(ImportError::new(Problem::PromptsForPassword, option))
+        }
         HeaderOpt::BasicAuth => named("Authorization", format!("Basic {}", BASE64.encode(value))),
     }
 }
@@ -644,9 +670,7 @@ fn header_from(
 /// empty value; `Name:` with nothing after it tells curl not to send Name at
 /// all, so it adds no header here.
 fn parse_header(line: &str) -> Result<Option<(String, String)>, ImportError> {
-    let invalid = || ImportError::InvalidHeader {
-        header: line.to_string(),
-    };
+    let invalid = || ImportError::new(Problem::InvalidHeader, line);
     let (name, value) = match line.split_once(':') {
         Some((name, value)) => (name.trim(), Some(value.trim())),
         None => (
@@ -670,7 +694,7 @@ fn data_value(option: &str, kind: DataKind, value: String) -> Result<String, Imp
         DataKind::Raw => Ok(value),
         DataKind::UrlEncode => url_encode_data(option, &value),
         DataKind::Plain | DataKind::Json if value.starts_with('@') => {
-            Err(unsupported(option, READ_FILE))
+            Err(ImportError::new(Problem::ReadsFile, option))
         }
         DataKind::Plain | DataKind::Json => Ok(value),
     }
@@ -683,7 +707,7 @@ fn url_encode_data(option: &str, value: &str) -> Result<String, ImportError> {
     match value.split_once('=') {
         Some(("", content)) => Ok(percent_encode(content)),
         Some((name, content)) => Ok(format!("{name}={}", percent_encode(content))),
-        None if value.contains('@') => Err(unsupported(option, READ_FILE)),
+        None if value.contains('@') => Err(ImportError::new(Problem::ReadsFile, option)),
         None => Ok(percent_encode(value)),
     }
 }
@@ -972,12 +996,7 @@ mod tests {
     fn capital_v_is_not_mistaken_for_verbose() {
         // curl's -V is --version; it is not a request option.
         let err = parse_curl("curl -V https://example.com").unwrap_err();
-        assert_eq!(
-            err,
-            ImportError::UnknownOption {
-                option: "-V".into()
-            }
-        );
+        assert_eq!(err, ImportError::new(Problem::UnknownOption, "-V"));
     }
 
     #[test]
@@ -1019,12 +1038,7 @@ mod tests {
     #[test]
     fn an_unknown_method_is_an_error_not_get() {
         let err = parse_curl("curl -X PURGE https://e.com").unwrap_err();
-        assert_eq!(
-            err,
-            ImportError::UnknownMethod {
-                method: "PURGE".into()
-            }
-        );
+        assert_eq!(err, ImportError::new(Problem::UnknownMethod, "PURGE"));
     }
 
     // --- curl's own rules ---------------------------------------------------
@@ -1100,9 +1114,7 @@ mod tests {
         assert!(!req.headers.contains_key("X-Removed"));
         assert_eq!(
             parse_curl("curl https://e.com -H nonsense").unwrap_err(),
-            ImportError::InvalidHeader {
-                header: "nonsense".into()
-            }
+            ImportError::new(Problem::InvalidHeader, "nonsense")
         );
     }
 
@@ -1171,19 +1183,34 @@ mod tests {
 
     #[test]
     fn files_forms_and_uploads_are_errors_not_dropped() {
-        let reason = |curl: &str| match parse_curl(curl).unwrap_err() {
-            ImportError::Unsupported { option, .. } => option,
-            other => panic!("{curl}: {other}"),
-        };
-        assert_eq!(reason("curl https://e.com -d @body.json"), "-d");
-        assert_eq!(
-            reason("curl https://e.com --data-urlencode name@file"),
-            "--data-urlencode"
-        );
-        assert_eq!(reason("curl https://e.com -b cookies.txt"), "-b");
-        assert_eq!(reason("curl https://e.com -F a=1"), "-F");
-        assert_eq!(reason("curl https://e.com -T up.bin"), "-T");
-        assert_eq!(reason("curl -u alice https://e.com"), "-u");
+        let cases = [
+            ("curl https://e.com -d @body.json", Problem::ReadsFile, "-d"),
+            (
+                "curl https://e.com --data-urlencode name@file",
+                Problem::ReadsFile,
+                "--data-urlencode",
+            ),
+            (
+                "curl https://e.com -b cookies.txt",
+                Problem::ReadsFile,
+                "-b",
+            ),
+            ("curl https://e.com -F a=1", Problem::MultipartForm, "-F"),
+            ("curl https://e.com -T up.bin", Problem::UploadsFile, "-T"),
+            ("curl -x http://proxy https://e.com", Problem::Proxy, "-x"),
+            (
+                "curl -u alice https://e.com",
+                Problem::PromptsForPassword,
+                "-u",
+            ),
+        ];
+        for (curl, problem, option) in cases {
+            assert_eq!(
+                parse_curl(curl).unwrap_err(),
+                ImportError::new(problem, option),
+                "{curl}"
+            );
+        }
     }
 
     #[test]
@@ -1196,28 +1223,64 @@ mod tests {
     fn url_problems_are_errors() {
         assert_eq!(
             parse_curl("curl -s").unwrap_err(),
-            ImportError::NoUrl {
-                input: "curl -s".into()
-            }
+            ImportError::new(Problem::NoUrl, "curl -s")
         );
         assert_eq!(
             parse_curl("curl https://a https://b").unwrap_err(),
-            ImportError::ExtraUrl {
-                first: "https://a".into(),
-                extra: "https://b".into()
-            }
+            ImportError::new(Problem::ExtraUrl, "https://b")
         );
         assert_eq!(
             parse_curl("curl https://e.com -H").unwrap_err(),
-            ImportError::MissingValue {
-                option: "-H".into()
-            }
+            ImportError::new(Problem::MissingValue, "-H")
         );
         assert_eq!(
             parse_curl("curl --frobnicate https://e.com").unwrap_err(),
-            ImportError::UnknownOption {
-                option: "--frobnicate".into()
-            }
+            ImportError::new(Problem::UnknownOption, "--frobnicate")
+        );
+    }
+
+    #[test]
+    fn ansi_c_numeric_escapes_decode_like_bash() {
+        let cases = [
+            (r"$'\x41\x4a'", "AJ"),
+            (r"$'\101'", "A"),
+            (r"$'\0101'", "\u{8}1"),
+            (r"$'é\U0001F600'", "é😀"),
+            (r"$'\uD800'", "\u{FFFD}"),
+            (r"$'\xZZ'", r"\xZZ"),
+            (r"$'\q'", r"\q"),
+            (r"$'\''", "'"),
+        ];
+        for (quoted, decoded) in cases {
+            assert_eq!(
+                split_args(quoted),
+                Ok(vec![decoded.to_string()]),
+                "{quoted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_with_no_name_is_invalid() {
+        assert_eq!(
+            parse_curl("curl https://e.com -H ': value'").unwrap_err(),
+            ImportError::new(Problem::InvalidHeader, ": value")
+        );
+        assert_eq!(
+            parse_curl("curl https://e.com -H ';'").unwrap_err(),
+            ImportError::new(Problem::InvalidHeader, ";")
+        );
+    }
+
+    #[test]
+    fn every_problem_has_its_own_message() {
+        // MESSAGES is indexed by declaration order; the last variant must be its last entry.
+        assert_eq!(Problem::ExtraUrl as usize, MESSAGES.len() - 1);
+        let unique: std::collections::HashSet<_> = MESSAGES.iter().collect();
+        assert_eq!(unique.len(), MESSAGES.len());
+        assert_eq!(
+            ImportError::new(Problem::UnknownOption, "-V").to_string(),
+            r#"import curl: unknown option "-V""#
         );
     }
 }

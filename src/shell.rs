@@ -28,6 +28,17 @@ use crate::ui;
 
 const ROOT_WORKSPACE_ID: &str = "root_workspace";
 
+/// Everything the app needs from outside before the terminal is taken over: the database at
+/// `path`, the app restored from it, and the HTTP client. Failing here stops startup while
+/// stderr is still visible.
+pub fn start(
+    path: &str,
+) -> Result<(StorageManager, App<'static>, Arc<HttpManager>), Box<dyn Error>> {
+    let (storage, app) = open(path)?;
+    let http = HttpManager::new()?;
+    Ok((storage, app, Arc::new(http)))
+}
+
 /// Opens (or creates) the database at `path` and restores the app from it, with a default
 /// environment and workspace on first run.
 ///
@@ -319,6 +330,21 @@ mod tests {
         assert_eq!(app.root_collection.name, "Mine");
         assert_eq!(app.environments.len(), 2);
         assert_eq!(app.global_cookies["sid"], "1");
+    }
+
+    #[test]
+    fn start_opens_the_database_and_builds_the_client() {
+        let dir = TempDir::new();
+        let (storage, app, _http) = start(dir.path()).unwrap();
+        assert_eq!(app.root_collection.name, "My Workspace");
+        assert_eq!(storage.get_all_environments().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn start_fails_when_open_does() {
+        let dir = TempDir::new();
+        let _first = open(dir.path()).unwrap();
+        assert!(start(dir.path()).is_err());
     }
 
     #[test]
