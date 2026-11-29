@@ -8,10 +8,10 @@ description = "A terminal UI for making HTTP requests"
 
 
 [dependencies]
+base64 = "0.22"
 crossterm = "0.28.1"
-curl-parser = "0.6.0"
-lazy_static = "1.5.0"
-ratatui = "0.29"
+# `line_count` (rendered-line-info) gives the wrapped height the response pane scrolls over.
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 regex = "1.13.1"
 reqwest = { version = "0.13.4", features = ["json"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -22,7 +22,6 @@ tui-input = "0.14"
 tui-textarea = "0.7.0"
 uuid = { version = "1.24.0", features = ["v4"] }
 arboard = "3"
-rhai = { version = "1.25.1", features = ["serde"] }
 
 # The profile that 'dist' will build with
 [profile.dist]
@@ -34,3 +33,6 @@ lto = "thin"
 [profile.mutants]
 inherits = "test"
 debug = "none"
+
+[dev-dependencies]
+proptest = "1"

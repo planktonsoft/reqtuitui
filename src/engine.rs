@@ -2,7 +2,7 @@ use std::{collections::HashMap, str::FromStr, time::Instant};
 
 use reqwest::{
     Client, Method,
-    header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE},
+    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, SET_COOKIE},
 };
 
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
@@ -34,43 +34,47 @@ fn default_content_type(body_type: &BodyType) -> Option<&'static str> {
     }
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A header, after `{{variable}}` substitution, that is not valid HTTP.
+#[derive(Debug)]
+struct InvalidHeader {
+    name: String,
+    source: BoxError,
+}
+
+/// The request's headers as sent, after `{{variable}}` substitution, plus a Content-Type
+/// for its body type when none is given. A header that is not valid HTTP is an error, so a
+/// request never silently goes out without one the user wrote.
 fn build_headers(
     raw_headers: HashMap<String, String>,
     body_type: &BodyType,
     parser: &TemplateParser,
     active_env: Option<&Environment>,
-) -> HeaderMap {
+) -> Result<HeaderMap, InvalidHeader> {
     let mut headers = HeaderMap::new();
-    let mut has_content_type = false;
-
     for (k, v) in raw_headers {
-        let parsed_key = parser.parse_string(&k, active_env);
-        let parsed_val = parser.parse_string(&v, active_env);
-
-        if parsed_key.eq_ignore_ascii_case("content-length") {
+        let name = parser.parse_string(&k, active_env);
+        // reqwest sets Content-Length from the body it sends; a stale one, e.g. copied in
+        // with an imported command, would contradict it.
+        if name.eq_ignore_ascii_case("content-length") {
             continue;
         }
-
-        if parsed_key.eq_ignore_ascii_case("content-type") {
-            has_content_type = true;
-        }
-
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_str(&parsed_key),
-            HeaderValue::from_str(&parsed_val),
-        ) {
-            headers.insert(name, value);
-        }
+        let value = parser.parse_string(&v, active_env);
+        let invalid = |source: BoxError| InvalidHeader {
+            name: name.clone(),
+            source,
+        };
+        let header_name = HeaderName::from_str(&name).map_err(|e| invalid(e.into()))?;
+        let header_value = HeaderValue::from_str(&value).map_err(|e| invalid(e.into()))?;
+        headers.insert(header_name, header_value);
     }
-
-    if !has_content_type
-        && let Some(ct) = default_content_type(body_type)
-        && let Ok(value) = HeaderValue::from_str(ct)
+    if !headers.contains_key(CONTENT_TYPE)
+        && let Some(content_type) = default_content_type(body_type)
     {
-        headers.insert(reqwest::header::CONTENT_TYPE, value);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     }
-
-    headers
+    Ok(headers)
 }
 
 fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
@@ -86,34 +90,110 @@ fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     extracted_cookies
 }
 
+/// The HTTP client could not be built; keeps reqwest's error as the cause.
+#[derive(Debug)]
+pub struct ClientBuildError(reqwest::Error);
+
+impl std::fmt::Display for ClientBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "build HTTP client (accepting invalid certificates): {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ClientBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Which step of running a request failed.
+#[derive(Debug)]
+pub enum RequestStage {
+    /// Building the header `name`. Its value is never printed: it may be a token.
+    Header {
+        name: String,
+    },
+    Send,
+    ReadBody {
+        status: u16,
+    },
+}
+
+/// A request failed; names the step, the method and the URL actually sent
+/// (after template substitution), and keeps the underlying error as the cause.
+#[derive(Debug)]
+pub struct RequestError {
+    stage: RequestStage,
+    method: Method,
+    url: String,
+    source: BoxError,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (method, url, source) = (&self.method, &self.url, &self.source);
+        match &self.stage {
+            RequestStage::Header { name } => {
+                write!(f, "header {name:?} of {method} {url}: {source}")
+            }
+            RequestStage::Send => write!(f, "send {method} {url}: {source}"),
+            RequestStage::ReadBody { status } => {
+                write!(f, "read body of {method} {url} (status {status}): {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 impl HttpManager {
-    pub fn new() -> Self {
-        Self {
+    /// Fails instead of falling back to a default client: the default would
+    /// silently reject the self-signed certificates this client is set to accept.
+    pub fn new() -> Result<Self, ClientBuildError> {
+        Ok(Self {
             // A single client instance handles connection pooling
             client: Client::builder()
                 .danger_accept_invalid_certs(true)
                 .build()
-                .unwrap_or_default(),
+                .map_err(ClientBuildError)?,
             parser: TemplateParser::new(),
-        }
+        })
     }
 
     pub async fn execute(
         &self,
         req_data: ApiRequest,
         active_env: Option<&Environment>,
-    ) -> Result<ApiResponse, Box<dyn std::error::Error>> {
+    ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
         let method = map_method(req_data.method);
+        let error = |stage, source: BoxError| RequestError {
+            stage,
+            method: method.clone(),
+            url: parsed_url.clone(),
+            source,
+        };
         let headers = build_headers(
             req_data.headers,
             &req_data.body.body_type,
             &self.parser,
             active_env,
-        );
+        )
+        .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
 
-        let mut request_builder = self.client.request(method, parsed_url).headers(headers);
+        let mut request_builder = self
+            .client
+            .request(method.clone(), &parsed_url)
+            .headers(headers);
 
         if req_data.body.body_type != BodyType::None
             && let Some(raw_body) = req_data.body.content
@@ -122,15 +202,24 @@ impl HttpManager {
             request_builder = request_builder.body(parsed_body);
         }
 
-        let response = request_builder.send().await?;
+        let response = request_builder
+            .send()
+            .await
+            .map_err(|e| error(RequestStage::Send, e.into()))?;
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
         let new_cookies = extract_cookies(response.headers());
 
-        let body_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Failed to read response body".to_string());
+        // An unreadable body is an error, not a placeholder body that would look
+        // like the server sent it.
+        let body_text = response.text().await.map_err(|e| {
+            error(
+                RequestStage::ReadBody {
+                    status: status_code,
+                },
+                e.into(),
+            )
+        })?;
 
         Ok(ApiResponse {
             status_code,
@@ -180,12 +269,8 @@ mod tests {
         let mut raw = HashMap::new();
         raw.insert("Content-Length".to_string(), "100".to_string());
         raw.insert("X-Custom".to_string(), "value".to_string());
-        raw.insert(
-            "invalid header name with spaces".to_string(),
-            "val".to_string(),
-        );
 
-        let headers = build_headers(raw, &BodyType::RawJson, &parser, None);
+        let headers = build_headers(raw, &BodyType::RawJson, &parser, None).unwrap();
         assert!(!headers.contains_key("content-length"));
         assert_eq!(headers.get("x-custom").unwrap(), "value");
         assert_eq!(headers.get("content-type").unwrap(), "application/json");
@@ -193,15 +278,61 @@ mod tests {
         // When Content-Type is explicitly provided
         let mut explicit_raw = HashMap::new();
         explicit_raw.insert("content-type".to_string(), "application/xml".to_string());
-        let headers_explicit = build_headers(explicit_raw, &BodyType::RawJson, &parser, None);
+        let headers_explicit =
+            build_headers(explicit_raw, &BodyType::RawJson, &parser, None).unwrap();
         assert_eq!(
             headers_explicit.get("content-type").unwrap(),
             "application/xml"
         );
 
         // When body type is None
-        let headers_none = build_headers(HashMap::new(), &BodyType::None, &parser, None);
+        let headers_none = build_headers(HashMap::new(), &BodyType::None, &parser, None).unwrap();
         assert!(!headers_none.contains_key("content-type"));
+    }
+
+    #[test]
+    fn an_invalid_header_is_an_error_naming_it_not_dropped() {
+        let parser = TemplateParser::new();
+        for (name, value) in [("bad name", "v"), ("X-Token", "line\nbreak")] {
+            let raw = HashMap::from([(name.to_string(), value.to_string())]);
+
+            let err = build_headers(raw, &BodyType::None, &parser, None).unwrap_err();
+
+            assert_eq!(err.name, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_with_an_invalid_header_fails_naming_the_header_but_not_its_value() {
+        let mut req = get_request("http://127.0.0.1:1/".to_string());
+        req.headers
+            .insert("Authorization".to_string(), "Bearer s3cret\n".to_string());
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(req, None)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.starts_with(r#"header "Authorization" of GET http://127.0.0.1:1/: "#),
+            "{err}"
+        );
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    #[test]
+    fn a_client_build_error_says_so_and_keeps_reqwest_as_the_cause() {
+        let cause = Client::new().get("not a url").build().unwrap_err();
+        let err = ClientBuildError(cause);
+
+        assert!(
+            err.to_string()
+                .starts_with("build HTTP client (accepting invalid certificates): "),
+            "{err}"
+        );
+        assert!(std::error::Error::source(&err).is_some_and(|s| s.is::<reqwest::Error>()));
     }
 
     #[test]
@@ -235,7 +366,7 @@ mod tests {
             }
         });
 
-        let manager = HttpManager::new();
+        let manager = HttpManager::new().unwrap();
         let req = ApiRequest {
             id: "1".to_string(),
             name: "Test".to_string(),
@@ -247,8 +378,6 @@ mod tests {
                 body_type: BodyType::RawText,
                 content: Some("ping".to_string()),
             },
-            pre_script: None,
-            post_script: None,
         };
 
         let result = manager.execute(req, None).await;
@@ -257,5 +386,69 @@ mod tests {
         assert_eq!(resp.status_code, 200);
         assert_eq!(resp.body, "Hello, World!");
         assert_eq!(resp.new_cookies.get("user"), Some(&"bob".to_string()));
+    }
+
+    fn get_request(url: String) -> ApiRequest {
+        ApiRequest {
+            id: "1".to_string(),
+            name: "Test".to_string(),
+            url,
+            method: HttpMethod::GET,
+            headers: HashMap::new(),
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type: BodyType::None,
+                content: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_names_method_and_url_and_keeps_the_cause() {
+        // Bind then drop a listener: its port is now closed, so connect is refused.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let url = format!("http://{}/users", addr);
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(get_request(url.clone()), None)
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().starts_with(&format!("send GET {url}: ")));
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_body_is_an_error_with_the_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let request_bytes = socket.read(&mut buf).await.unwrap();
+            assert!(request_bytes > 0, "client sent no request");
+            // Promise 100 bytes, send 5, then hang up mid-body.
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await
+                .unwrap();
+        });
+        let url = format!("http://{}/", addr);
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(get_request(url.clone()), None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with(&format!("read body of GET {url} (status 200): "))
+        );
     }
 }

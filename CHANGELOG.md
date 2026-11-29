@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- The cookie jar is merged into a request's own `Cookie` header instead of replacing it; on a name clash the request's cookie wins.
+- Vim mode: `Esc` in Insert mode returns to Normal mode instead of leaving the editor; `Esc` in Normal mode leaves it.
+- A request with a header that is not valid HTTP (after `{{variable}}` substitution) now fails with an error naming the header, instead of being sent without it. The header's value is never shown.
+- Response pane: a large response is highlighted and wrapped once instead of on every frame, and each frame draws only the lines in view. For an 80 kB body a frame takes about 0.2 ms, down from 15-21 ms, wherever the pane is scrolled.
+- Response pane: scrolling stops at the last wrapped row instead of running past the end, and the scrollbar follows wrapped rows, reaching each end with the content.
+- Response pane: Status and Time show on separate rows.
+- cURL import reads the command the way a shell does, so text inside a quoted body or URL (such as ` -s ` or `-b `) is no longer rewritten or stripped.
+- cURL import: `-I` / `--head` imports as HEAD, and `-X HEAD` and `-X OPTIONS` import as themselves instead of GET. An unknown method is an error instead of GET.
+- cURL import: `--data-urlencode` now percent-encodes its content.
+- cURL import: the body type follows the Content-Type curl would send (form-urlencoded by default) instead of always JSON.
+
+### Added
+- cURL import understands `-G`, `--json`, `-u`, `-A`, `-e`, combined short options (`-sSL`, `-XPOST`), `$'…'` quoting from "Copy as cURL", a shell prompt before the command, and a pipe after it.
+
+### Changed
+- cURL import reports options it cannot honour (`@file` data, `-F`, `-T`, `-x`, unknown options) as errors instead of dropping them.
+
+### Removed
+- Removed the unused `rhai` dependency and the `pre_script` / `post_script` request fields. The 0.2.0 entry below listed Rhai scripting as added, but no script was ever run or editable. Requests saved with those fields still load.
+
 ## [0.2.1] - 2026-08-25
 
 ### Fixed

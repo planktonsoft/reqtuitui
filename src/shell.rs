@@ -17,30 +17,45 @@ use tokio::sync::mpsc;
 
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
 use crate::engine::HttpManager;
+use crate::errors;
 use crate::input::{self, Effect, Io};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
 };
-use crate::storage::StorageManager;
+use crate::storage::{StorageError, StorageManager};
 use crate::ui;
 
 const ROOT_WORKSPACE_ID: &str = "root_workspace";
 
+/// Everything the app needs from outside before the terminal is taken over: the database at
+/// `path`, the app restored from it, and the HTTP client. Failing here stops startup while
+/// stderr is still visible.
+pub fn start(
+    path: &str,
+) -> Result<(StorageManager, App<'static>, Arc<HttpManager>), Box<dyn Error>> {
+    let (storage, app) = open(path)?;
+    let http = HttpManager::new()?;
+    Ok((storage, app, Arc::new(http)))
+}
+
 /// Opens (or creates) the database at `path` and restores the app from it, with a default
 /// environment and workspace on first run.
+///
+/// Any load failure stops startup: falling back to defaults would hide a corrupt database,
+/// and the next save would overwrite what is left of it.
 pub fn open(path: &str) -> Result<(StorageManager, App<'static>), Box<dyn Error>> {
     let storage = StorageManager::new(path)?;
-    let mut app = App::new(load_workspace(&storage), load_environments(&storage));
-    app.global_cookies = storage.get_global_cookies().unwrap_or_default();
+    let mut app = App::new(load_workspace(&storage)?, load_environments(&storage)?);
+    app.global_cookies = storage.get_global_cookies()?;
     Ok((storage, app))
 }
 
 /// The saved environments, or a saved "Local Dev" one when there are none yet.
-fn load_environments(storage: &StorageManager) -> Vec<Environment> {
-    let saved = storage.get_all_environments().unwrap_or_default();
+fn load_environments(storage: &StorageManager) -> Result<Vec<Environment>, StorageError> {
+    let saved = storage.get_all_environments()?;
     if !saved.is_empty() {
-        return saved;
+        return Ok(saved);
     }
     let default_env = Environment {
         id: "env_default_1".into(),
@@ -51,21 +66,17 @@ fn load_environments(storage: &StorageManager) -> Vec<Environment> {
             enabled: true,
         }],
     };
-    // Runs before the TUI takes over the terminal, so stderr is still visible.
-    if let Err(e) = storage.save_environment(&default_env) {
-        eprintln!("Failed to save default environment: {}", e);
-    }
-    vec![default_env]
+    // A failure stops startup like any other storage error; printing it here would be
+    // wiped when the TUI takes over the terminal.
+    storage.save_environment(&default_env)?;
+    Ok(vec![default_env])
 }
 
-/// The saved workspace, or a sample one (not saved until the first edit) when there is none
-/// or it can't be read.
-fn load_workspace(storage: &StorageManager) -> Collection {
-    storage
-        .get_collection(ROOT_WORKSPACE_ID)
-        .ok()
-        .flatten()
-        .unwrap_or_else(sample_workspace)
+/// The saved workspace, or a sample one (not saved until the first edit) when none is saved.
+fn load_workspace(storage: &StorageManager) -> Result<Collection, StorageError> {
+    Ok(storage
+        .get_collection(ROOT_WORKSPACE_ID)?
+        .unwrap_or_else(sample_workspace))
 }
 
 fn sample_workspace() -> Collection {
@@ -87,8 +98,6 @@ fn sample_workspace() -> Collection {
                     body_type: BodyType::None,
                     content: None,
                 },
-                pre_script: None,
-                post_script: None,
             })],
         })],
     }
@@ -116,7 +125,7 @@ impl Shell<'_> {
             Io::CopyToClipboard(text) => return Ok((self.copy)(text)),
             Io::SendRequest(req, env) => return self.send(*req, env).await,
         };
-        Ok(result.map_err(|e| e.to_string()))
+        Ok(result.map_err(|e| errors::chain(&e)))
     }
 
     async fn send(
@@ -189,14 +198,17 @@ pub fn http_executor(
         Box::pin(async move {
             http.execute(req, env.as_ref())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| errors::chain(&e))
         })
     }
 }
 
 /// The network worker: for each request it receives, reports it started, runs it with
 /// `execute` concurrently with the others, and reports the result. Stops when the UI side of
-/// `requests` closes; results for a UI that has gone are dropped.
+/// `requests` closes.
+///
+/// A send to the UI fails only once the UI has dropped its receiver, i.e. the app is shutting
+/// down. Nobody is left to show results then, so the worker stops instead of running more.
 pub async fn run_worker<F>(
     mut requests: mpsc::Receiver<WorkMessage>,
     results: mpsc::Sender<UiMessage>,
@@ -206,11 +218,21 @@ pub async fn run_worker<F>(
 {
     while let Some(WorkMessage::RunRequest(req, env)) = requests.recv().await {
         let id = req.id.clone();
-        let _ = results.send(UiMessage::RequestStarted(id.clone())).await;
+        if results
+            .send(UiMessage::RequestStarted(id.clone()))
+            .await
+            .is_err()
+        {
+            return;
+        }
         let (results, execute) = (results.clone(), execute.clone());
         tokio::spawn(async move {
             let result = execute(req, env).await;
-            let _ = results.send(UiMessage::RequestCompleted(id, result)).await;
+            // Err means the UI is gone (see above); this task ends either way.
+            results
+                .send(UiMessage::RequestCompleted(id, result))
+                .await
+                .ok();
         });
     }
 }
@@ -307,6 +329,44 @@ mod tests {
         assert_eq!(app.root_collection.name, "Mine");
         assert_eq!(app.environments.len(), 2);
         assert_eq!(app.global_cookies["sid"], "1");
+    }
+
+    #[test]
+    fn start_opens_the_database_and_builds_the_client() {
+        let dir = TempDir::new();
+        let (storage, app, _http) = start(dir.path()).unwrap();
+        assert_eq!(app.root_collection.name, "My Workspace");
+        assert_eq!(storage.get_all_environments().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn start_fails_when_open_does() {
+        let dir = TempDir::new();
+        let _first = open(dir.path()).unwrap();
+        assert!(start(dir.path()).is_err());
+    }
+
+    #[test]
+    fn open_fails_on_a_corrupt_workspace_instead_of_replacing_it() {
+        let dir = TempDir::new();
+        {
+            let db = sled::open(dir.path()).unwrap();
+            db.open_tree("collections")
+                .unwrap()
+                .insert(ROOT_WORKSPACE_ID, b"not json".to_vec())
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let err = open(dir.path())
+            .err()
+            .expect("a corrupt workspace must not load");
+
+        assert!(
+            err.to_string()
+                .starts_with("load collection \"root_workspace\": "),
+            "{err}"
+        );
     }
 
     #[test]
@@ -520,8 +580,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_stops_once_the_ui_is_gone() {
+        let (to_worker, requests) = mpsc::channel(1);
+        let (results, from_worker) = mpsc::channel(1);
+        drop(from_worker);
+        let worker = tokio::spawn(run_worker(requests, results, echo));
+
+        to_worker
+            .send(WorkMessage::RunRequest(sample_request("a"), None))
+            .await
+            .unwrap();
+
+        // The worker returns although `to_worker` is still open.
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("worker kept running after the UI closed")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn http_executor_reports_connection_errors() {
-        let execute = http_executor(Arc::new(HttpManager::new()));
+        let execute = http_executor(Arc::new(HttpManager::new().unwrap()));
         let mut req = sample_request("x");
         req.url = "http://127.0.0.1:1/".into(); // nothing listens on port 1
         assert!(execute(req, None).await.is_err());

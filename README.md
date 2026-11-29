@@ -63,7 +63,8 @@ reqtuitui
 - **`Ctrl + R`**: Rename selected folder or request
 - **`F2`**: Toggle Zen Mode (zoom/unzoom) for Headers and Body editors
 - **`F3`**: Format JSON request body (when Body editor is focused)
-- **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D`)
+- **`F4`**: Toggle Vim mode for the Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
+- **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + C`**: Copy response body to clipboard
 - **`Esc`**: Close popups or cancel actions
 
@@ -75,6 +76,13 @@ When the sidebar is focused:
 - **`e`**: Edit the URL of the selected request
 - **`Delete` / `Backspace`**: Delete the selected item
 - **`q`**: Quit application
+
+#### Environments Popup (`Ctrl + E`)
+- **`Up` / `k`** and **`Down` / `j`**: Move selection ("No Environment" is the first row)
+- **`Enter`**: Make the selected environment active
+- **`n`**: Create a new environment
+- **`v`**: Edit the selected environment's variables
+- **`Esc`**: Close the popup
 
 ### Cookie Jar Management
 

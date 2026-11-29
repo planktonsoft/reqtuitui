@@ -4,13 +4,14 @@
 //! updates the in-memory `App` and returns the I/O still to be done as [`Effect`]s. The shell
 //! (`shell.rs`) carries those out and hands each result back to [`after`], which records it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
 use crate::app::{App, CurrentScreen, Focus, NodeType, UiMessage, VisibleNode};
+use crate::errors;
 use crate::importer;
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
@@ -44,8 +45,11 @@ pub enum Io {
 /// How [`after`] records the result of an [`Io`].
 #[derive(Debug)]
 pub enum Then {
-    /// Ignore the result (the status line was already set).
+    /// Ignore the result: only for I/O whose failure is reported some other way.
     Nothing,
+    /// Status `failed` followed by the error if the I/O fails; leave the status line
+    /// as it is on success.
+    ReportFailure { failed: &'static str },
     /// Status `ok` on success, `failed` followed by the error otherwise.
     Report { ok: String, failed: &'static str },
     /// On success select the new tree node `id` and show it; report like `Report`.
@@ -78,6 +82,11 @@ impl Effect {
 pub fn after(app: &mut App, then: Then, result: Result<(), String>) {
     match then {
         Then::Nothing => {}
+        Then::ReportFailure { failed } => {
+            if let Err(e) = result {
+                set_status(app, format!("{failed}{e}"));
+            }
+        }
         Then::Report { ok, failed } => report(app, &ok, failed, result),
         Then::SelectCreated { id, ok, failed } => {
             if result.is_ok() {
@@ -232,9 +241,12 @@ fn cookie_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         return vec![];
     }
     app.global_cookies = parse_cookies_from_ui(app.cookie_input.lines());
-    set_status(app, "🍪 Cookie Jar saved!");
     app.cookie_popup_open = false;
-    vec![Effect::new(Io::SaveCookies, Then::Nothing)]
+    vec![Effect::report(
+        Io::SaveCookies,
+        "🍪 Cookie Jar saved!",
+        "❌ Save failed: ",
+    )]
 }
 
 fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
@@ -251,11 +263,14 @@ fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Ok(request) => {
             app.add_new_request(request);
             app.sync_ui_to_selected_node();
-            set_status(app, "🚀 Successfully imported cURL command!");
-            vec![Effect::new(Io::SaveCollection, Then::Nothing)]
+            vec![Effect::report(
+                Io::SaveCollection,
+                "🚀 Successfully imported cURL command!",
+                "❌ Save failed: ",
+            )]
         }
         Err(e) => {
-            set_status(app, format!("❌ Import Failed: {e}"));
+            set_status(app, format!("❌ Import Failed: {}", errors::chain(&e)));
             vec![]
         }
     }
@@ -456,8 +471,6 @@ fn new_request(app: &mut App) -> Vec<Effect> {
             body_type: BodyType::None,
             content: None,
         },
-        pre_script: None,
-        post_script: None,
     });
     vec![Effect::new(
         Io::SaveCollection,
@@ -560,8 +573,11 @@ fn edit_selected(
     let message = edit(&mut req);
     let req = with_editor_text(app, req);
     app.update_request_in_tree(&req);
-    set_status(app, message);
-    vec![Effect::new(Io::SaveCollection, Then::Nothing)]
+    vec![Effect::report(
+        Io::SaveCollection,
+        message,
+        "❌ Save failed: ",
+    )]
 }
 
 fn open_rename(app: &mut App) -> Vec<Effect> {
@@ -678,20 +694,54 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
 /// active environment for `{{variables}}`.
 fn send_request(app: &App, req: ApiRequest) -> Effect {
     let mut req = with_editor_text(app, req);
-    if !app.global_cookies.is_empty() {
-        req.headers
-            .insert("Cookie".to_string(), cookie_header(&app.global_cookies));
-    }
+    req.headers = with_cookie_jar(req.headers, &app.global_cookies);
     let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
     Effect::new(Io::SendRequest(Box::new(req), env), Then::Nothing)
 }
 
-fn cookie_header(cookies: &HashMap<String, String>) -> String {
-    cookies
+/// `headers` with the cookie jar merged in: one `Cookie` header holding the jar's cookies
+/// and the request's own, from any spelling of the header (`cookie`, `COOKIE`, ...).
+///
+/// On a name clash the request's own cookie wins: it was written for this request, the jar
+/// for all of them. Cookies are sorted by name and the spellings folded into one, so the
+/// same inputs always send the same header; separate spellings would otherwise reach the
+/// engine's `HashMap` and one would be dropped at random.
+fn with_cookie_jar(
+    mut headers: HashMap<String, String>,
+    jar: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    // Name → the cookie as sent ("name=value", or a bare name the request wrote as is).
+    let mut cookies: BTreeMap<String, String> = jar
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ")
+        .map(|(name, value)| (name.clone(), format!("{name}={value}")))
+        .collect();
+    let mut spellings: Vec<String> = headers
+        .keys()
+        .filter(|name| name.eq_ignore_ascii_case("cookie"))
+        .cloned()
+        .collect();
+    spellings.sort(); // a fixed order, in case two spellings name the same cookie
+    for spelling in spellings {
+        let own = headers.remove(&spelling).unwrap_or_default();
+        cookies.extend(cookie_pairs(&own));
+    }
+    if !cookies.is_empty() {
+        let header = cookies.into_values().collect::<Vec<_>>().join("; ");
+        headers.insert("Cookie".to_string(), header);
+    }
+    headers
+}
+
+/// The cookies in a `Cookie` header value, keyed by name, each kept as written.
+fn cookie_pairs(header: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    header
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let name = pair.split_once('=').map_or(pair, |(name, _)| name).trim();
+            (name.to_string(), pair.to_string())
+        })
 }
 
 fn delete_selected(app: &mut App) -> Vec<Effect> {
@@ -741,9 +791,11 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         _ => &mut app.body_input,
     };
     apply_vim_style(editor, app.vim_emulation_active, app.vim_mode);
+    // Read before the key: Esc in Insert mode switches to Normal, and only an Esc pressed
+    // in Normal mode leaves the editor, as in Vim.
+    let was_normal = app.vim_mode == VimMode::Normal;
     if app.vim_emulation_active && handle_vim_key(editor, key, &mut app.vim_mode) {
-        // Esc leaves Insert mode, and also the editor.
-        if key.code == KeyCode::Esc && app.vim_mode == VimMode::Normal {
+        if key.code == KeyCode::Esc && was_normal {
             leave_editor(app);
         }
         return vec![];
@@ -804,7 +856,13 @@ fn store_response(app: &mut App, id: &str, response: &ApiResponse) -> Vec<Effect
         return vec![];
     }
     app.global_cookies.extend(response.new_cookies.clone());
-    vec![Effect::new(Io::SaveCookies, Then::Nothing)]
+    // Only failure is reported: on success "Request completed." stays in the status line.
+    vec![Effect::new(
+        Io::SaveCookies,
+        Then::ReportFailure {
+            failed: "❌ Failed to save cookies: ",
+        },
+    )]
 }
 
 fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
@@ -814,7 +872,7 @@ fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
             app.active_response = Some(response);
             set_status(app, "✅ Request completed.");
         }
-        Err(e) => set_status(app, format!("❌ Network Error: {e}")),
+        Err(e) => set_status(app, format!("❌ Request failed: {e}")),
     }
 }
 
@@ -858,6 +916,7 @@ fn split_lines(lines: &[String], sep: char) -> impl Iterator<Item = (String, Str
 mod tests {
     use super::*;
     use crate::models::{Collection, CollectionItem};
+    use proptest::prelude::*;
 
     // --- Fixtures ---
 
@@ -873,8 +932,6 @@ mod tests {
                 body_type,
                 content: Some("{}".to_string()),
             },
-            pre_script: None,
-            post_script: None,
         }
     }
 
@@ -1077,11 +1134,9 @@ mod tests {
         type_text(&mut app, "junk");
 
         let effect = only(step(&mut app, ctrl('s')));
-        assert!(matches!(
-            (effect.io, effect.then),
-            (Io::SaveCookies, Then::Nothing)
-        ));
+        assert!(matches!(effect.io, Io::SaveCookies));
         assert!(!app.cookie_popup_open);
+        after(&mut app, effect.then, Ok(()));
         assert_eq!(status(&app), "🍪 Cookie Jar saved!");
         assert_eq!(
             app.global_cookies,
@@ -1109,11 +1164,9 @@ mod tests {
         type_text(&mut app, "curl -X POST http://x/y");
 
         let effect = only(step(&mut app, ctrl('s')));
-        assert!(matches!(
-            (effect.io, effect.then),
-            (Io::SaveCollection, Then::Nothing)
-        ));
+        assert!(matches!(effect.io, Io::SaveCollection));
         assert!(!app.import_popup_open);
+        after(&mut app, effect.then, Ok(()));
         assert_eq!(status(&app), "🚀 Successfully imported cURL command!");
         assert_eq!(app.get_visible_nodes().len(), 3);
     }
@@ -1394,7 +1447,8 @@ mod tests {
         let mut app = app();
         let mut seen = vec![];
         for _ in 0..5 {
-            only(step(&mut app, ctrl('y')));
+            let effect = only(step(&mut app, ctrl('y')));
+            after(&mut app, effect.then, Ok(()));
             let r = tree_request(&app, "r1");
             seen.push(format!("{:?}/{:?}", r.method, r.body.body_type));
         }
@@ -1424,7 +1478,8 @@ mod tests {
         let mut app = app();
         let mut seen = vec![];
         for _ in 0..4 {
-            only(step(&mut app, ctrl('b')));
+            let effect = only(step(&mut app, ctrl('b')));
+            after(&mut app, effect.then, Ok(()));
             seen.push(format!("{:?}", tree_request(&app, "r1").body.body_type));
         }
         assert_eq!(seen, ["RawJson", "RawText", "FormData", "None"]);
@@ -1550,10 +1605,91 @@ mod tests {
     }
 
     #[test]
-    fn cookie_header_joins_all_cookies() {
-        let cookies = HashMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
-        let header = cookie_header(&cookies);
-        assert!(header == "a=1; b=2" || header == "b=2; a=1", "{header}");
+    fn the_jar_joins_its_cookies_sorted_by_name() {
+        let jar = HashMap::from([("b".into(), "2".into()), ("a".into(), "1".into())]);
+        let headers = with_cookie_jar(HashMap::new(), &jar);
+        assert_eq!(
+            headers,
+            HashMap::from([("Cookie".into(), "a=1; b=2".into())])
+        );
+    }
+
+    #[test]
+    fn a_requests_own_cookies_are_kept_and_win_a_clash() {
+        let jar = HashMap::from([
+            ("sid".into(), "jar".into()),
+            ("theme".into(), "dark".into()),
+        ]);
+        let headers = HashMap::from([
+            ("cookie".into(), "sid=mine; flag".into()),
+            ("Accept".into(), "*/*".into()),
+        ]);
+
+        let sent = with_cookie_jar(headers, &jar);
+
+        assert_eq!(
+            sent,
+            HashMap::from([
+                ("Cookie".into(), "flag; sid=mine; theme=dark".into()),
+                ("Accept".into(), "*/*".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn without_any_cookies_the_headers_are_unchanged() {
+        let headers = HashMap::from([("Accept".into(), "*/*".into())]);
+        assert_eq!(with_cookie_jar(headers.clone(), &HashMap::new()), headers);
+    }
+
+    fn cookie_map() -> impl Strategy<Value = HashMap<String, String>> {
+        prop::collection::hash_map("[a-d]", "[0-9]{1,2}", 0..4)
+    }
+
+    proptest! {
+        /// Whatever the jar and whatever spellings of `Cookie` the request uses: exactly one
+        /// cookie header is sent; it holds every cookie of the request and of the jar, by
+        /// name, with the request's value on a clash; and other headers are untouched.
+        #[test]
+        fn the_jar_merges_into_one_cookie_header(
+            jar in cookie_map(),
+            own in prop::collection::vec(
+                (prop::sample::select(vec!["Cookie", "cookie", "COOKIE"]), cookie_map()),
+                0..3,
+            ),
+        ) {
+            let mut headers = HashMap::from([("Accept".to_string(), "*/*".to_string())]);
+            let mut expected: BTreeMap<String, String> = jar.clone().into_iter().collect();
+            let mut by_spelling: BTreeMap<&str, HashMap<String, String>> = BTreeMap::new();
+            for (spelling, cookies) in own {
+                by_spelling.entry(spelling).or_default().extend(cookies);
+            }
+            for (spelling, cookies) in &by_spelling {
+                let mut pairs: Vec<_> = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                pairs.sort();
+                headers.insert(spelling.to_string(), pairs.join("; "));
+                expected.extend(cookies.clone());
+            }
+
+            let sent = with_cookie_jar(headers, &jar);
+
+            let cookie_headers: Vec<_> = sent
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("cookie"))
+                .collect();
+            prop_assert_eq!(cookie_headers.len(), usize::from(!expected.is_empty()));
+            prop_assert_eq!(sent.get("Accept").map(String::as_str), Some("*/*"));
+            let got: BTreeMap<String, String> = sent
+                .get("Cookie")
+                .map(|h| {
+                    h.split("; ")
+                        .filter_map(|p| p.split_once('='))
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            prop_assert_eq!(got, expected);
+        }
     }
 
     #[test]
@@ -1663,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn vim_normal_mode_absorbs_keys_and_esc_from_insert_leaves_editor() {
+    fn vim_normal_mode_absorbs_keys_and_esc_returns_to_normal_then_leaves() {
         let mut app = app();
         app.body_input = tui_textarea::TextArea::default();
         app.focus = Focus::BodyEditor;
@@ -1672,8 +1808,16 @@ mod tests {
         assert_eq!(app.body_input.lines(), [""]);
         type_text(&mut app, "ihi"); // 'i' enters Insert, then typing passes through
         assert_eq!(app.body_input.lines(), ["hi"]);
+
+        // Esc in Insert mode returns to Normal mode and stays in the editor (#58).
         step(&mut app, key(KeyCode::Esc));
         assert!(app.vim_mode == VimMode::Normal);
+        assert!(app.focus == Focus::BodyEditor);
+        type_text(&mut app, "x"); // a Normal-mode command now works on the typed text
+        assert_eq!(app.body_input.lines(), ["h"]);
+
+        // Esc in Normal mode leaves the editor.
+        step(&mut app, key(KeyCode::Esc));
         assert!(app.focus == Focus::Sidebar);
     }
 
@@ -1731,7 +1875,7 @@ mod tests {
             UiMessage::RequestCompleted("r1".into(), Err("refused".into())),
         );
         assert!(effects.is_empty());
-        assert_eq!(status(&app), "❌ Network Error: refused");
+        assert_eq!(status(&app), "❌ Request failed: refused");
         assert!(app.active_response.is_none());
     }
 
@@ -1743,11 +1887,39 @@ mod tests {
             &mut app,
             UiMessage::RequestCompleted("r1".into(), Ok(response("", &[("sid", "2")]))),
         ));
-        assert!(matches!(
-            (effect.io, effect.then),
-            (Io::SaveCookies, Then::Nothing)
-        ));
+        assert!(matches!(effect.io, Io::SaveCookies));
         assert_eq!(app.global_cookies.len(), 2);
+
+        after(&mut app, effect.then, Ok(()));
+        assert_eq!(status(&app), "✅ Request completed.");
+    }
+
+    #[test]
+    fn a_failed_cookie_save_after_a_response_is_reported() {
+        let mut app = app();
+        let effect = only(on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("", &[("sid", "2")]))),
+        ));
+
+        after(&mut app, effect.then, Err("disk full".into()));
+
+        assert_eq!(status(&app), "❌ Failed to save cookies: disk full");
+    }
+
+    #[test]
+    fn saves_that_used_to_be_ignored_report_failure() {
+        let mut app = app();
+        step(&mut app, ctrl('g'));
+        let cookies = only(step(&mut app, ctrl('s')));
+        after(&mut app, cookies.then, Err("disk full".into()));
+        assert_eq!(status(&app), "❌ Save failed: disk full");
+
+        step(&mut app, ctrl('o'));
+        type_text(&mut app, "curl http://x/y");
+        let import = only(step(&mut app, ctrl('s')));
+        after(&mut app, import.then, Err("disk full".into()));
+        assert_eq!(status(&app), "❌ Save failed: disk full");
     }
 
     // --- Parsers ---

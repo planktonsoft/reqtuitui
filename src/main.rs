@@ -1,5 +1,6 @@
 mod app;
 mod engine;
+mod errors;
 mod formatter;
 mod importer;
 mod input;
@@ -12,14 +13,12 @@ mod ui;
 mod vim;
 
 use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{self, KeyEvent};
 use tokio::sync::mpsc;
 
 use crate::app::{UiMessage, WorkMessage};
-use crate::engine::HttpManager;
 use crate::shell::Shell;
 
 const DB_PATH: &str = ".reqtuitui_db";
@@ -28,12 +27,16 @@ const DB_PATH: &str = ".reqtuitui_db";
 const TICK: Duration = Duration::from_millis(50);
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (storage, mut app) = shell::open(DB_PATH)?;
+async fn main() -> std::process::ExitCode {
+    errors::exit_code(run().await, &mut io::stderr())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let (storage, mut app, http) = shell::start(DB_PATH)?;
 
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);
     let (worker_results, mut from_worker) = mpsc::channel::<UiMessage>(100);
-    let executor = shell::http_executor(Arc::new(HttpManager::new()));
+    let executor = shell::http_executor(http);
     tokio::spawn(shell::run_worker(worker_requests, worker_results, executor));
 
     let shell = Shell {

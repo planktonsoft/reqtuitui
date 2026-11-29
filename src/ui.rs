@@ -473,8 +473,6 @@ mod tests {
                 body_type: BodyType::RawJson,
                 content: Some("{}".to_string()),
             },
-            pre_script: None,
-            post_script: None,
         };
         let root = Collection {
             id: "root".to_string(),

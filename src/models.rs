@@ -60,11 +60,8 @@ pub struct ApiRequest {
     pub headers: HashMap<String, String>,
     pub query_params: HashMap<String, String>,
     pub body: RequestBody,
-
-    #[serde(default)]
-    pub pre_script: Option<String>,
-    #[serde(default)]
-    pub post_script: Option<String>,
+    // No `deny_unknown_fields`: requests saved by older versions still carry
+    // the removed `pre_script`/`post_script` fields and must keep loading.
 }
 
 // -----------------------------------------
