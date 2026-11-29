@@ -66,10 +66,9 @@ fn load_environments(storage: &StorageManager) -> Result<Vec<Environment>, Stora
             enabled: true,
         }],
     };
-    // Runs before the TUI takes over the terminal, so stderr is still visible.
-    if let Err(e) = storage.save_environment(&default_env) {
-        eprintln!("Failed to save default environment: {}", e);
-    }
+    // A failure stops startup like any other storage error; printing it here would be
+    // wiped when the TUI takes over the terminal.
+    storage.save_environment(&default_env)?;
     Ok(vec![default_env])
 }
 

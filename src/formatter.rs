@@ -5,8 +5,8 @@ use ratatui::text::{Line, Span, Text};
 use regex::{Captures, Regex};
 use serde_json::Value;
 
-/// Compiled once rather than per call because the response pane is formatted
-/// on every frame. Benchmark `bench_highlight_cached_vs_compiled_per_call`
+/// Compiled once rather than per call: compiling cost more than highlighting a
+/// small body. Benchmark `bench_highlight_cached_vs_compiled_per_call`
 /// (release, 4-core 2.1 GHz Xeon, 2026-11-29) measured, per call: a 37-byte
 /// body took 4 µs cached vs 236 µs compiling each time; an 80 kB body took
 /// 9.5 ms vs 10.1 ms. The spec is `spec_format_json_response` in the tests.
