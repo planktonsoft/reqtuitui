@@ -9,7 +9,15 @@ use crate::formatter::format_json_response;
 use crate::models::ApiResponse;
 
 pub struct ResponseViewer {
+    /// The first wrapped row shown. Key handlers move it freely; `render` clamps it to the
+    /// last row that still fills the pane, because only `render` knows the pane's size.
     pub scroll: u16,
+}
+
+/// The largest useful scroll offset: the one that shows the last row at the bottom of a
+/// viewport `viewport_rows` tall. Zero when everything fits.
+fn max_scroll(rows: usize, viewport_rows: u16) -> u16 {
+    u16::try_from(rows.saturating_sub(usize::from(viewport_rows))).unwrap_or(u16::MAX)
 }
 
 impl ResponseViewer {
@@ -30,7 +38,7 @@ impl ResponseViewer {
     }
 
     pub fn render(
-        &self,
+        &mut self,
         f: &mut Frame,
         area: Rect,
         is_loading: bool,
@@ -42,34 +50,38 @@ impl ResponseViewer {
             // Run the body through our syntax highlighter
             let mut text = format_json_response(&resp.body);
 
-            // Prepend the status code and time to the top of the formatted text
-            let meta_line = Line::from(format!(
-                "Status: {}\nTime: {}ms\n",
-                resp.status_code, resp.duration_ms
-            ));
-            text.lines.insert(0, meta_line);
-            text.lines.insert(1, Line::raw("")); // Blank line for spacing
+            // Status and time above the body, then a blank line. Each is its own `Line`: a
+            // `\n` inside one `Line` does not break it.
+            let meta = [
+                Line::from(format!("Status: {}", resp.status_code)),
+                Line::from(format!("Time: {}ms", resp.duration_ms)),
+                Line::raw(""),
+            ];
+            text.lines.splice(0..0, meta);
 
             text
         } else {
             Text::raw("Awaiting request...")
         };
 
-        let content_len = response_content.lines.len();
+        let block = Block::default()
+            .title(" Response (PgUp/PgDn to scroll | Ctrl+C to copy) ")
+            .borders(Borders::ALL);
+        let inner = block.inner(area);
+        let paragraph = Paragraph::new(response_content).wrap(Wrap { trim: false });
 
-        let response_block = Paragraph::new(response_content)
-            .block(
-                Block::default()
-                    .title(" Response (PgUp/PgDn to scroll | Ctrl+C to copy) ")
-                    .borders(Borders::ALL),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((self.scroll, 0));
-        f.render_widget(response_block, area);
+        // Measured without the block: `line_count` adds a block's borders to the height but
+        // wraps at the full width it is given, so the inner width is passed instead.
+        let max = max_scroll(paragraph.line_count(inner.width), inner.height);
+        self.scroll = self.scroll.min(max);
 
-        let mut scrollbar_state = ScrollbarState::default()
-            .content_length(content_len)
-            .position(self.scroll as usize);
+        f.render_widget(paragraph.block(block).scroll((self.scroll, 0)), area);
+
+        // One scrollbar position per scroll offset, so the thumb reaches the end exactly when
+        // the last row is shown.
+        let mut scrollbar_state = ScrollbarState::new(usize::from(max) + 1)
+            .viewport_content_length(usize::from(inner.height))
+            .position(usize::from(self.scroll));
 
         f.render_stateful_widget(
             Scrollbar::default()
@@ -85,6 +97,7 @@ impl ResponseViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use ratatui::{Terminal, backend::TestBackend};
     use std::collections::HashMap;
 
@@ -113,7 +126,7 @@ mod tests {
     fn test_render_loading() {
         let backend = TestBackend::new(50, 10);
         let mut terminal = Terminal::new(backend).unwrap();
-        let viewer = ResponseViewer::new();
+        let mut viewer = ResponseViewer::new();
 
         terminal
             .draw(|f| {
@@ -144,7 +157,7 @@ mod tests {
     fn test_render_awaiting() {
         let backend = TestBackend::new(50, 10);
         let mut terminal = Terminal::new(backend).unwrap();
-        let viewer = ResponseViewer::new();
+        let mut viewer = ResponseViewer::new();
 
         terminal
             .draw(|f| {
@@ -175,7 +188,7 @@ mod tests {
     fn test_render_response() {
         let backend = TestBackend::new(80, 15);
         let mut terminal = Terminal::new(backend).unwrap();
-        let viewer = ResponseViewer::new();
+        let mut viewer = ResponseViewer::new();
 
         let response = ApiResponse {
             status_code: 200,
@@ -203,19 +216,127 @@ mod tests {
             lines.push(line);
         }
 
-        // Verify status and time are rendered
-        let has_status_time = lines
-            .iter()
-            .any(|l| l.contains("Status: 200") && l.contains("Time: 42ms"));
-        assert!(
-            has_status_time,
-            "Could not find status code and duration metadata"
-        );
+        // Status and time are on rows of their own, in that order.
+        let row_of = |text: &str| lines.iter().position(|l| l.contains(text));
+        let status_row = row_of("Status: 200").expect("status row");
+        assert_eq!(row_of("Time: 42ms"), Some(status_row + 1));
+        assert!(!lines[status_row].contains("Time"));
 
         // Verify JSON body content is rendered
         let has_foo = lines.iter().any(|l| l.contains("foo"));
         let has_bar = lines.iter().any(|l| l.contains("bar"));
         assert!(has_foo, "Could not find 'foo' in the render output");
         assert!(has_bar, "Could not find 'bar' in the render output");
+    }
+
+    fn response(body: &str) -> ApiResponse {
+        ApiResponse {
+            status_code: 200,
+            headers: HashMap::new(),
+            body: body.to_string(),
+            duration_ms: 1,
+            new_cookies: HashMap::new(),
+        }
+    }
+
+    /// Renders `viewer` showing `body` in a `width` x `height` terminal; returns its rows.
+    fn draw(viewer: &mut ResponseViewer, body: &str, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let resp = response(body);
+        terminal
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn max_scroll_is_zero_when_everything_fits() {
+        assert_eq!(max_scroll(3, 10), 0);
+        assert_eq!(max_scroll(10, 10), 0);
+        assert_eq!(max_scroll(13, 10), 3);
+        assert_eq!(max_scroll(usize::MAX, 0), u16::MAX);
+    }
+
+    #[test]
+    fn scrolling_stops_at_the_last_wrapped_row() {
+        // One 200-character line: in an 18-column pane it wraps to many rows, though it is a
+        // single `Line`. Counting unwrapped lines (4 here) would stop scrolling far too early.
+        let body = format!("{} END", "word ".repeat(40));
+        let mut viewer = ResponseViewer::new();
+        viewer.scroll_down(1000);
+
+        let rows = draw(&mut viewer, &body, 20, 8);
+
+        assert!(viewer.scroll > 4, "scrolled only to {}", viewer.scroll);
+        assert!(
+            rows[6].contains("END"),
+            "last row not at the bottom: {rows:#?}"
+        );
+        // Another frame at the clamp does not move it.
+        let clamped = viewer.scroll;
+        draw(&mut viewer, &body, 20, 8);
+        assert_eq!(viewer.scroll, clamped);
+    }
+
+    #[test]
+    fn scrolling_up_after_overscroll_moves_at_once() {
+        let body = "line\n".repeat(30);
+        let mut viewer = ResponseViewer::new();
+        viewer.scroll_down(u16::MAX);
+        draw(&mut viewer, &body, 30, 10);
+        let bottom = viewer.scroll;
+
+        viewer.scroll_up(1);
+
+        assert_eq!(viewer.scroll, bottom - 1);
+    }
+
+    #[test]
+    fn scrollbar_thumb_reaches_each_end() {
+        let body = "line\n".repeat(30);
+        let mut viewer = ResponseViewer::new();
+        let thumb = |rows: &[String], y: usize| rows[y].ends_with('█');
+
+        let top = draw(&mut viewer, &body, 30, 10);
+        assert!(thumb(&top, 1), "thumb not under ▲ at the top: {top:#?}");
+
+        viewer.scroll_down(u16::MAX);
+        let bottom = draw(&mut viewer, &body, 30, 10);
+        assert!(
+            thumb(&bottom, 8),
+            "thumb not above ▼ at the end: {bottom:#?}"
+        );
+    }
+
+    proptest! {
+        /// Whatever the body and pane size, scrolling all the way down shows the body's last
+        /// word, and scrolling all the way up shows the start of the status line.
+        #[test]
+        fn the_ends_of_any_response_can_be_reached(
+            words in prop::collection::vec("[a-z]{1,12}", 0..80),
+            line_breaks in prop::collection::vec(any::<bool>(), 80),
+            width in 12u16..60,
+            height in 5u16..20,
+        ) {
+            let mut body = String::new();
+            for (word, newline) in words.iter().zip(&line_breaks) {
+                body.push_str(word);
+                body.push(if *newline { '\n' } else { ' ' });
+            }
+            body.push_str("END");
+            let mut viewer = ResponseViewer::new();
+
+            viewer.scroll_down(u16::MAX);
+            let bottom = draw(&mut viewer, &body, width, height);
+            prop_assert!(bottom.iter().any(|r| r.contains("END")), "{:#?}", bottom);
+
+            viewer.scroll_up(u16::MAX);
+            let top = draw(&mut viewer, &body, width, height);
+            // In the narrowest panes "Status: 200" itself wraps, so look for its start.
+            prop_assert!(top[1].contains("Status:"), "{:#?}", top);
+        }
     }
 }
