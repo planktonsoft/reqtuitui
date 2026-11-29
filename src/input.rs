@@ -836,7 +836,7 @@ fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
             app.active_response = Some(response);
             set_status(app, "✅ Request completed.");
         }
-        Err(e) => set_status(app, format!("❌ Network Error: {e}")),
+        Err(e) => set_status(app, format!("❌ Request failed: {e}")),
     }
 }
 
@@ -1749,7 +1749,7 @@ mod tests {
             UiMessage::RequestCompleted("r1".into(), Err("refused".into())),
         );
         assert!(effects.is_empty());
-        assert_eq!(status(&app), "❌ Network Error: refused");
+        assert_eq!(status(&app), "❌ Request failed: refused");
         assert!(app.active_response.is_none());
     }
 
