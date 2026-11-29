@@ -152,10 +152,20 @@ jobs:
           cat .mutual-review-gates.md >> "$GITHUB_STEP_SUMMARY"
           echo "failed=${failed}" >> "$GITHUB_OUTPUT"
 
-      - name: Run Workflow A review with Gemini CLI
-        uses: google-github-actions/run-gemini-cli@v0
+      # Gemini CLI strips token variables from its shell tool's environment, so `gh` run by
+      # Gemini is not authenticated (exit 4) and could neither read the PR nor post the review.
+      # The token stays in these workflow steps: one saves the PR for Gemini to read, and one
+      # posts Gemini's final response as the review.
+      - name: Save the PR title and body for the review
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.detect.outputs.pr_number }}
+        run: gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json title,body > .mutual-review-pr.json
+
+      - name: Run Workflow A review with Gemini CLI
+        id: gemini
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
           GEMINI_CLI_TRUST_WORKSPACE: "true"
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
@@ -169,9 +179,7 @@ jobs:
                   "grep_search",
                   "run_shell_command(git diff)",
                   "run_shell_command(git log)",
-                  "run_shell_command(git show)",
-                  "run_shell_command(gh pr view)",
-                  "run_shell_command(gh pr review)"
+                  "run_shell_command(git show)"
                 ]
               }
             }
@@ -183,8 +191,8 @@ jobs:
                Any failing mechanical gate (`make fmt`, `make lint`, `make test`, `make crap`) MUST be reported as a BLOCKER.
             2. Run `git diff origin/main...HEAD` and trace the surrounding code paths for every changed file.
                Form your own independent findings against `CLAUDE.md` and `CODING_STANDARDS.md` BEFORE reading the PR description, so it does not anchor you.
-            3. Run `gh pr view ${{ needs.detect.outputs.pr_number }} --json title,body` and verify every claim or audit-table row in the PR description against the code, citing file:line evidence.
-            4. Post your findings as ONE review on PR #${{ needs.detect.outputs.pr_number }} using `gh pr review ${{ needs.detect.outputs.pr_number }} --comment --body "..."`.
+            3. Read `.mutual-review-pr.json` (the PR's title and body) and verify every claim or audit-table row in the PR description against the code, citing file:line evidence.
+            4. Give your findings as ONE review, as your final response and nothing else: a later step posts it on PR #${{ needs.detect.outputs.pr_number }} exactly as written. Do not try to post it yourself.
                - Include the Mechanical Gates summary table.
                - Every finding MUST use the exact format from `docs/agents/mutual-review.md`:
                  - **[BLOCKER | NIT]** `path/to/file.rs:LINE` — <short title>
@@ -192,6 +200,22 @@ jobs:
                    - **Evidence:** ...
                    - **Fix:** ...
                - End with a clear verdict (`APPROVE` if 0 BLOCKERs, else `REQUEST CHANGES`).
+
+      - name: Post the review on the PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.detect.outputs.pr_number }}
+          # Passed through the environment, never inlined into the script, so the review's
+          # Markdown (backticks, quotes, $) is never read by the shell.
+          REVIEW: ${{ steps.gemini.outputs.summary }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REVIEW//[[:space:]]/}" ]; then
+            echo "::error title=No review to post::Gemini CLI returned an empty response"
+            exit 1
+          fi
+          printf '%s\n' "$REVIEW" > review.md
+          gh pr review "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --comment --body-file review.md
 
       - name: Fail job if any mechanical gate failed
         if: steps.gates.outputs.failed == '1'
