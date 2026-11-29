@@ -196,7 +196,10 @@ pub fn http_executor(
 
 /// The network worker: for each request it receives, reports it started, runs it with
 /// `execute` concurrently with the others, and reports the result. Stops when the UI side of
-/// `requests` closes; results for a UI that has gone are dropped.
+/// `requests` closes.
+///
+/// A send to the UI fails only once the UI has dropped its receiver, i.e. the app is shutting
+/// down. Nobody is left to show results then, so the worker stops instead of running more.
 pub async fn run_worker<F>(
     mut requests: mpsc::Receiver<WorkMessage>,
     results: mpsc::Sender<UiMessage>,
@@ -206,11 +209,21 @@ pub async fn run_worker<F>(
 {
     while let Some(WorkMessage::RunRequest(req, env)) = requests.recv().await {
         let id = req.id.clone();
-        let _ = results.send(UiMessage::RequestStarted(id.clone())).await;
+        if results
+            .send(UiMessage::RequestStarted(id.clone()))
+            .await
+            .is_err()
+        {
+            return;
+        }
         let (results, execute) = (results.clone(), execute.clone());
         tokio::spawn(async move {
             let result = execute(req, env).await;
-            let _ = results.send(UiMessage::RequestCompleted(id, result)).await;
+            // Err means the UI is gone (see above); this task ends either way.
+            results
+                .send(UiMessage::RequestCompleted(id, result))
+                .await
+                .ok();
         });
     }
 }
@@ -543,8 +556,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_stops_once_the_ui_is_gone() {
+        let (to_worker, requests) = mpsc::channel(1);
+        let (results, from_worker) = mpsc::channel(1);
+        drop(from_worker);
+        let worker = tokio::spawn(run_worker(requests, results, echo));
+
+        to_worker
+            .send(WorkMessage::RunRequest(sample_request("a"), None))
+            .await
+            .unwrap();
+
+        // The worker returns although `to_worker` is still open.
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .expect("worker kept running after the UI closed")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn http_executor_reports_connection_errors() {
-        let execute = http_executor(Arc::new(HttpManager::new()));
+        let execute = http_executor(Arc::new(HttpManager::new().unwrap()));
         let mut req = sample_request("x");
         req.url = "http://127.0.0.1:1/".into(); // nothing listens on port 1
         assert!(execute(req, None).await.is_err());

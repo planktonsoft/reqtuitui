@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);
     let (worker_results, mut from_worker) = mpsc::channel::<UiMessage>(100);
-    let executor = shell::http_executor(Arc::new(HttpManager::new()));
+    let executor = shell::http_executor(Arc::new(HttpManager::new()?));
     tokio::spawn(shell::run_worker(worker_requests, worker_results, executor));
 
     let shell = Shell {

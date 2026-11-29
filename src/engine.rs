@@ -86,16 +86,38 @@ fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     extracted_cookies
 }
 
+/// The HTTP client could not be built; keeps reqwest's error as the cause.
+#[derive(Debug)]
+pub struct ClientBuildError(reqwest::Error);
+
+impl std::fmt::Display for ClientBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "build HTTP client (accepting invalid certificates): {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ClientBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl HttpManager {
-    pub fn new() -> Self {
-        Self {
+    /// Fails instead of falling back to a default client: the default would
+    /// silently reject the self-signed certificates this client is set to accept.
+    pub fn new() -> Result<Self, ClientBuildError> {
+        Ok(Self {
             // A single client instance handles connection pooling
             client: Client::builder()
                 .danger_accept_invalid_certs(true)
                 .build()
-                .unwrap_or_default(),
+                .map_err(ClientBuildError)?,
             parser: TemplateParser::new(),
-        }
+        })
     }
 
     pub async fn execute(
@@ -235,7 +257,7 @@ mod tests {
             }
         });
 
-        let manager = HttpManager::new();
+        let manager = HttpManager::new().unwrap();
         let req = ApiRequest {
             id: "1".to_string(),
             name: "Test".to_string(),
