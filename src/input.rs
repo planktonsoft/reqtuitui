@@ -733,13 +733,15 @@ fn commit_url(app: &mut App) {
     }
 }
 
-/// Keys in the headers and body editors.
-///
-/// Both foci edit `body_input`, as they did before this module existed; the headers editor
-/// never receives typing. Kept as-is here so this refactor doesn't change behaviour.
+/// Keys in the headers and body editors: typing (or vim keys, when enabled) goes to the
+/// focused editor, and Esc returns to the sidebar.
 fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    apply_vim_style(&mut app.body_input, app.vim_emulation_active, app.vim_mode);
-    if app.vim_emulation_active && handle_vim_key(&mut app.body_input, key, &mut app.vim_mode) {
+    let editor = match app.focus {
+        Focus::HeadersEditor => &mut app.headers_input,
+        _ => &mut app.body_input,
+    };
+    apply_vim_style(editor, app.vim_emulation_active, app.vim_mode);
+    if app.vim_emulation_active && handle_vim_key(editor, key, &mut app.vim_mode) {
         // Esc leaves Insert mode, and also the editor.
         if key.code == KeyCode::Esc && app.vim_mode == VimMode::Normal {
             leave_editor(app);
@@ -749,7 +751,7 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if key.code == KeyCode::Esc {
         leave_editor(app);
     } else {
-        app.body_input.input(key);
+        editor.input(key);
     }
     vec![]
 }
@@ -1611,18 +1613,53 @@ mod tests {
     }
 
     #[test]
-    fn editors_type_into_body_and_esc_leaves() {
+    fn each_editor_types_into_itself_and_esc_leaves() {
+        let mut app = app();
+        app.headers_input = tui_textarea::TextArea::default();
+        app.body_input = tui_textarea::TextArea::default();
+
+        app.focus = Focus::HeadersEditor;
+        type_text(&mut app, "X-Id: 7");
+        app.focus = Focus::BodyEditor;
+        type_text(&mut app, "hi");
+        assert_eq!(app.headers_input.lines(), ["X-Id: 7"]);
+        assert_eq!(app.body_input.lines(), ["hi"]);
+
         for focus in [Focus::HeadersEditor, Focus::BodyEditor] {
-            let mut app = app();
-            app.body_input = tui_textarea::TextArea::default();
             app.focus = focus;
-            type_text(&mut app, "hi");
-            // Both editors type into the body; see `editor_key`.
-            assert_eq!(app.body_input.lines(), ["hi"]);
             app.zoom_editor_open = true;
             step(&mut app, key(KeyCode::Esc));
             assert!(app.focus == Focus::Sidebar && !app.zoom_editor_open);
         }
+    }
+
+    #[test]
+    fn headers_typed_in_the_headers_editor_are_saved() {
+        let mut app = app();
+        app.headers_input = tui_textarea::TextArea::default();
+        app.focus = Focus::HeadersEditor;
+        type_text(&mut app, "X-Id: 7");
+        only(step(&mut app, ctrl('s')));
+        assert_eq!(
+            tree_request(&app, "r1").headers,
+            HashMap::from([("X-Id".into(), "7".into())])
+        );
+        assert_eq!(tree_request(&app, "r1").body.content.as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn vim_keys_go_to_the_headers_editor_when_it_is_focused() {
+        let mut app = app();
+        app.headers_input = tui_textarea::TextArea::default();
+        app.focus = Focus::HeadersEditor;
+        step(&mut app, key(KeyCode::F(4)));
+        type_text(&mut app, "iA: 1");
+        assert_eq!(app.headers_input.lines(), ["A: 1"]);
+        assert_eq!(app.body_input.lines(), ["{}"], "body untouched");
+        assert_eq!(
+            app.headers_input.cursor_style(),
+            ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::UNDERLINED)
+        );
     }
 
     #[test]
