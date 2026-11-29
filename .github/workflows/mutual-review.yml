@@ -1,0 +1,197 @@
+name: Mutual Review (Workflow A)
+
+on:
+  pull_request:
+    branches: ["main"]
+    types: [opened, synchronize, reopened, labeled]
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: mutual-review-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  detect:
+    # Only run on same-repo PR events or collaborator comments on PRs.
+    if: >-
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.event.action != 'labeled' || github.event.label.name == 'needs-ai-review')) ||
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      pr_number: ${{ steps.check.outputs.pr_number }}
+      head_sha: ${{ steps.check.outputs.head_sha }}
+      reason: ${{ steps.check.outputs.reason }}
+
+    steps:
+      - name: Check whether PR needs Workflow A review
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          should_run="false"
+          reason="no matching trigger"
+
+          pr_json="$(gh pr view "$PR_NUMBER" --repo "$REPO" \
+            --json headRefOid,headRepository,headRepositoryOwner,body,labels,commits)"
+
+          head_sha="$(printf '%s' "$pr_json" | jq -r '.headRefOid')"
+          head_repo="$(printf '%s' "$pr_json" | jq -r '"\(.headRepositoryOwner.login)/\(.headRepository.name)"')"
+
+          # Never expose secrets to fork PRs.
+          if [ "$head_repo" != "$REPO" ]; then
+            reason="skipped fork PR (${head_repo})"
+          elif [ "$EVENT_NAME" = "issue_comment" ]; then
+            first_line="$(printf '%s\n' "$COMMENT_BODY" | head -n 1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ "$first_line" = "/review" ]; then
+              should_run="true"
+              reason="/review comment"
+            fi
+          elif [ "$EVENT_ACTION" = "labeled" ] && [ "$LABEL_NAME" = "needs-ai-review" ]; then
+            should_run="true"
+            reason="needs-ai-review label added"
+          elif printf '%s' "$pr_json" | jq -e '.labels[].name | select(. == "needs-ai-review")' >/dev/null; then
+            should_run="true"
+            reason="needs-ai-review label"
+          elif printf '%s' "$pr_json" | jq -r '.body // ""' | grep -Fq "Generated with [Claude Code]"; then
+            should_run="true"
+            reason="PR body marker"
+          elif printf '%s' "$pr_json" | jq -r '.commits[].messageBody // ""' | grep -Eqi '^Co-Authored-By:.*Claude'; then
+            should_run="true"
+            reason="Co-Authored-By Claude commit trailer"
+          fi
+
+          echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
+          echo "pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
+          echo "Detection result: should_run=${should_run} (${reason})"
+
+  review:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.head_sha }}
+          fetch-depth: 0
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov and cargo-crap
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-crap
+
+      - name: Run mechanical gates
+        id: gates
+        run: |
+          set +e
+          failed=0
+          {
+            echo "# Mechanical Gate Results"
+            echo ""
+            echo "| Check | Result |"
+            echo "|---|---|"
+          } > .mutual-review-gates.md
+
+          details_file="/tmp/gate-details.md"
+          : > "$details_file"
+          for gate in fmt lint test crap; do
+            log="/tmp/gate-${gate}.log"
+            make "$gate" >"$log" 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "| \`make ${gate}\` | PASS |" >> .mutual-review-gates.md
+            else
+              failed=1
+              echo "| \`make ${gate}\` | FAIL (exit ${rc}) |" >> .mutual-review-gates.md
+              {
+                echo ""
+                echo "## \`make ${gate}\` output (tail)"
+                echo '```'
+                tail -n 80 "$log"
+                echo '```'
+              } >> "$details_file"
+            fi
+          done
+
+          if [ -s "$details_file" ]; then
+            cat "$details_file" >> .mutual-review-gates.md
+          fi
+
+          cat .mutual-review-gates.md >> "$GITHUB_STEP_SUMMARY"
+          echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Workflow A review with Gemini CLI
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          settings: |
+            {
+              "tools": {
+                "core": [
+                  "read_file",
+                  "list_directory",
+                  "glob",
+                  "grep_search",
+                  "run_shell_command(git diff)",
+                  "run_shell_command(git log)",
+                  "run_shell_command(git show)",
+                  "run_shell_command(gh pr view)",
+                  "run_shell_command(gh pr review)"
+                ]
+              }
+            }
+          prompt: |
+            Review pull request #${{ needs.detect.outputs.pr_number }} against origin/main under Workflow A of `docs/agents/mutual-review.md` (triggered by: ${{ needs.detect.outputs.reason }}).
+
+            Follow these steps in order:
+            1. Read `.mutual-review-gates.md`, `docs/agents/mutual-review.md`, `CLAUDE.md`, and `CODING_STANDARDS.md`.
+               Any failing mechanical gate (`make fmt`, `make lint`, `make test`, `make crap`) MUST be reported as a BLOCKER.
+            2. Run `git diff origin/main...HEAD` and trace the surrounding code paths for every changed file.
+               Form your own independent findings against `CLAUDE.md` and `CODING_STANDARDS.md` BEFORE reading the PR description, so it does not anchor you.
+            3. Run `gh pr view ${{ needs.detect.outputs.pr_number }} --json title,body` and verify every claim or audit-table row in the PR description against the code, citing file:line evidence.
+            4. Post your findings as ONE review on PR #${{ needs.detect.outputs.pr_number }} using `gh pr review ${{ needs.detect.outputs.pr_number }} --comment --body "..."`.
+               - Include the Mechanical Gates summary table.
+               - Every finding MUST use the exact format from `docs/agents/mutual-review.md`:
+                 - **[BLOCKER | NIT]** `path/to/file.rs:LINE` — <short title>
+                   - **Rule / Defect:** ...
+                   - **Evidence:** ...
+                   - **Fix:** ...
+               - End with a clear verdict (`APPROVE` if 0 BLOCKERs, else `REQUEST CHANGES`).
+
+      - name: Fail job if any mechanical gate failed
+        if: steps.gates.outputs.failed == '1'
+        run: exit 1
