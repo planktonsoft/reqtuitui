@@ -9,7 +9,10 @@ use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
 use crate::parser::TemplateParser;
 
 pub struct HttpManager {
-    client: Client,
+    /// Checks TLS certificates; used unless the request's environment turned checks off.
+    verified: Client,
+    /// Accepts any certificate; used only for environments with `accept_invalid_certs`.
+    unverified: Client,
     parser: TemplateParser,
 }
 
@@ -102,23 +105,32 @@ fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     extracted_cookies
 }
 
-/// The HTTP client could not be built; keeps reqwest's error as the cause.
+/// An HTTP client could not be built; names which certificate setting it was for and
+/// keeps reqwest's error as the cause.
 #[derive(Debug)]
-pub struct ClientBuildError(reqwest::Error);
+pub struct ClientBuildError {
+    accept_invalid_certs: bool,
+    source: reqwest::Error,
+}
 
 impl std::fmt::Display for ClientBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let checks = if self.accept_invalid_certs {
+            "off"
+        } else {
+            "on"
+        };
         write!(
             f,
-            "build HTTP client (accepting invalid certificates): {}",
-            self.0
+            "build HTTP client (certificate checks {checks}): {}",
+            self.source
         )
     }
 }
 
 impl std::error::Error for ClientBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.source)
     }
 }
 
@@ -166,18 +178,35 @@ impl std::error::Error for RequestError {
     }
 }
 
+/// One client per certificate setting; each pools its own connections.
+fn build_client(accept_invalid_certs: bool) -> Result<Client, ClientBuildError> {
+    Client::builder()
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .build()
+        .map_err(|source| ClientBuildError {
+            accept_invalid_certs,
+            source,
+        })
+}
+
 impl HttpManager {
-    /// Fails instead of falling back to a default client: the default would
-    /// silently reject the self-signed certificates this client is set to accept.
+    /// Fails instead of falling back to a default client, which would not match the
+    /// certificate setting it was built for.
     pub fn new() -> Result<Self, ClientBuildError> {
         Ok(Self {
-            // A single client instance handles connection pooling
-            client: Client::builder()
-                .danger_accept_invalid_certs(true)
-                .build()
-                .map_err(ClientBuildError)?,
+            verified: build_client(false)?,
+            unverified: build_client(true)?,
             parser: TemplateParser::new(),
         })
+    }
+
+    /// The client for a request in `env`: certificates are checked unless that environment
+    /// turned checks off. A request with no environment is always checked.
+    fn client(&self, env: Option<&Environment>) -> &Client {
+        match env.is_some_and(|env| env.accept_invalid_certs) {
+            true => &self.unverified,
+            false => &self.verified,
+        }
     }
 
     pub async fn execute(
@@ -203,7 +232,7 @@ impl HttpManager {
         .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
 
         let mut request_builder = self
-            .client
+            .client(active_env)
             .request(method.clone(), &parsed_url)
             .headers(headers);
 
@@ -336,13 +365,37 @@ mod tests {
     }
 
     #[test]
+    fn certificates_are_checked_unless_the_environment_turns_checks_off() {
+        let manager = HttpManager::new().unwrap();
+        let env = |accept_invalid_certs| Environment {
+            id: "e".into(),
+            name: "e".into(),
+            variables: vec![],
+            accept_invalid_certs,
+        };
+
+        assert!(std::ptr::eq(manager.client(None), &manager.verified));
+        assert!(std::ptr::eq(
+            manager.client(Some(&env(false))),
+            &manager.verified
+        ));
+        assert!(std::ptr::eq(
+            manager.client(Some(&env(true))),
+            &manager.unverified
+        ));
+    }
+
+    #[test]
     fn a_client_build_error_says_so_and_keeps_reqwest_as_the_cause() {
         let cause = Client::new().get("not a url").build().unwrap_err();
-        let err = ClientBuildError(cause);
+        let err = ClientBuildError {
+            accept_invalid_certs: true,
+            source: cause,
+        };
 
         assert!(
             err.to_string()
-                .starts_with("build HTTP client (accepting invalid certificates): "),
+                .starts_with("build HTTP client (certificate checks off): "),
             "{err}"
         );
         assert!(std::error::Error::source(&err).is_some_and(|s| s.is::<reqwest::Error>()));

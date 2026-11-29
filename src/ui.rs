@@ -6,7 +6,7 @@ use ratatui::{
 };
 
 use crate::app::{App, Focus, NodeType};
-use crate::models::ApiRequest;
+use crate::models::{ApiRequest, Environment};
 
 pub fn render(f: &mut Frame, app: &mut App) {
     // Split the screen horizontally into Sidebar (25%) and Main Panel (75%)
@@ -147,7 +147,7 @@ fn render_env_popup(f: &mut Frame, app: &App) {
     let mut items: Vec<ListItem> = vec![ListItem::new("No Environment")];
 
     for env in &app.environments {
-        items.push(ListItem::new(env.name.clone()));
+        items.push(ListItem::new(env_list_label(env)));
     }
 
     // Highlight the currently selected item in the popup menu
@@ -169,7 +169,7 @@ fn render_env_popup(f: &mut Frame, app: &App) {
 
     let list = List::new(items).block(
         Block::default()
-            .title(" Select Environment (ESC cancel, 'n' new, 'v' edit vars) ")
+            .title(" Select Environment (ESC cancel, 'n' new, 'v' edit vars, 'c' cert checks) ")
             .borders(Borders::ALL),
     );
 
@@ -347,12 +347,37 @@ fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
             NodeType::Folder { .. } => render_folder_panel(f, &active_node.name, main_area),
         }
     }
-    // --- RENDER STSTUS BAR (Always visible at the bottom) ---
-    let status_text = app.status_message.as_deref().unwrap_or("");
-    let status_bar =
-        Paragraph::new(status_text).style(Style::default().bg(Color::Blue).fg(Color::White));
+    f.render_widget(status_bar(app), status_area);
+}
 
-    f.render_widget(status_bar, status_area);
+/// One row of the environment list: its name, marked when certificate checks are off.
+fn env_list_label(env: &Environment) -> String {
+    match env.accept_invalid_certs {
+        true => format!("{} 🔓 certificate checks off", env.name),
+        false => env.name.clone(),
+    }
+}
+
+/// The environment requests are sent in, if it has certificate checks turned off.
+fn unverified_active_env<'a>(app: &'a App) -> Option<&'a Environment> {
+    app.active_env_idx
+        .and_then(|idx| app.environments.get(idx))
+        .filter(|env| env.accept_invalid_certs)
+}
+
+/// The bar along the bottom: the latest status message. While the active environment has
+/// certificate checks off it also says so, in red, and stays that way whatever the message,
+/// so unchecked requests are never sent unnoticed.
+fn status_bar(app: &App) -> Paragraph<'static> {
+    let message = app.status_message.as_deref().unwrap_or("");
+    let (text, background) = match unverified_active_env(app) {
+        Some(env) => (
+            format!("🔓 certificate checks off ({}) │ {message}", env.name),
+            Color::Red,
+        ),
+        None => (message.to_string(), Color::Blue),
+    };
+    Paragraph::new(text).style(Style::default().bg(background).fg(Color::White))
 }
 
 /// Yellow border for the focused pane, default otherwise.
@@ -654,5 +679,58 @@ mod tests {
             .unwrap();
 
         assert!(!app.zoom_editor_open);
+    }
+
+    fn environment(name: &str, accept_invalid_certs: bool) -> Environment {
+        Environment {
+            id: format!("e-{name}"),
+            name: name.to_string(),
+            variables: vec![],
+            accept_invalid_certs,
+        }
+    }
+
+    #[test]
+    fn the_env_list_marks_environments_with_certificate_checks_off() {
+        assert_eq!(env_list_label(&environment("Prod", false)), "Prod");
+        assert_eq!(
+            env_list_label(&environment("Dev", true)),
+            "Dev 🔓 certificate checks off"
+        );
+    }
+
+    /// The status bar's text and background, as drawn. It runs along the bottom of the main
+    /// panel, right of the sidebar, so the background is read at the screen's right edge.
+    fn status_bar_as_drawn(app: &mut App) -> (String, Color) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..80).map(|x| buffer[(x, 23)].symbol()).collect();
+        (text.trim().to_string(), buffer[(79, 23)].bg)
+    }
+
+    #[test]
+    fn the_status_bar_warns_in_red_while_the_active_environment_skips_checks() {
+        let mut app = sample_app();
+        app.environments = vec![environment("Dev", true), environment("Prod", false)];
+        app.status_message = Some("ready".to_string());
+
+        app.active_env_idx = Some(0);
+        let (text, bg) = status_bar_as_drawn(&mut app);
+        assert!(
+            text.contains("certificate checks off (Dev) │ ready"),
+            "{text}"
+        );
+        assert_eq!(bg, Color::Red);
+
+        for active in [Some(1), None] {
+            app.active_env_idx = active;
+            let (text, bg) = status_bar_as_drawn(&mut app);
+            assert!(
+                text.ends_with("┘ready") && !text.contains("certificate"),
+                "{text}"
+            );
+            assert_eq!(bg, Color::Blue);
+        }
     }
 }

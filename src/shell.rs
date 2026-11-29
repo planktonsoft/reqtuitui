@@ -58,6 +58,7 @@ fn load_environments(storage: &StorageManager) -> Result<Vec<Environment>, Stora
         return Ok(saved);
     }
     let default_env = Environment {
+        accept_invalid_certs: false,
         id: "env_default_1".into(),
         name: "Local Dev".into(),
         variables: vec![EnvVariable {

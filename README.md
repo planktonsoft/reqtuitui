@@ -82,6 +82,7 @@ When the sidebar is focused:
 - **`Enter`**: Make the selected environment active
 - **`n`**: Create a new environment
 - **`v`**: Edit the selected environment's variables
+- **`c`**: Turn TLS certificate checks off, or back on, for the selected environment (for dev servers with self-signed certificates). While the active environment has checks off, the status bar says so in red.
 - **`Esc`**: Close the popup
 
 ### Cookie Jar Management

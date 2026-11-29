@@ -17,6 +17,11 @@ pub struct Environment {
     pub id: String,
     pub name: String,
     pub variables: Vec<EnvVariable>,
+    /// Send this environment's requests without checking TLS certificates, for dev servers
+    /// with self-signed ones. Off unless the user turns it off for this environment; saved
+    /// environments from before the setting existed load with checks on.
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
 }
 
 // -----------------------------------------
