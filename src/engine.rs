@@ -364,15 +364,92 @@ mod tests {
         assert!(!err.contains("s3cret"), "{err}");
     }
 
+    /// An HTTPS server on 127.0.0.1 with a freshly generated self-signed certificate, so no
+    /// client can verify it. It answers every request with 200 "ok".
+    async fn self_signed_https_server() -> std::net::SocketAddr {
+        use tokio_rustls::rustls::{
+            ServerConfig,
+            pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+        };
+
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![issued.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                // A verifying client aborts the handshake, so a failed accept is expected
+                // here, not an error in the test.
+                let Ok(mut tls) = acceptor.clone().accept(socket).await else {
+                    continue;
+                };
+                let mut request = [0; 1024];
+                let request_bytes = tls.read(&mut request).await.unwrap();
+                assert!(request_bytes > 0, "client sent no request");
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+            }
+        });
+        addr
+    }
+
+    fn environment(accept_invalid_certs: bool) -> Environment {
+        Environment {
+            id: "e".into(),
+            name: "Dev".into(),
+            variables: vec![],
+            accept_invalid_certs,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_self_signed_server_is_rejected_by_default() {
+        let addr = self_signed_https_server().await;
+        let manager = HttpManager::new().unwrap();
+        let url = format!("https://{addr}/");
+
+        for env in [None, Some(environment(false))] {
+            let err = manager
+                .execute(get_request(url.clone()), env.as_ref())
+                .await
+                .unwrap_err();
+            let message = crate::errors::chain(&err);
+            assert!(
+                message.starts_with(&format!("send GET {url}: ")),
+                "{message}"
+            );
+            assert!(message.contains("certificate"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environment_with_checks_off_reaches_a_self_signed_server() {
+        let addr = self_signed_https_server().await;
+        let manager = HttpManager::new().unwrap();
+
+        let response = manager
+            .execute(
+                get_request(format!("https://{addr}/")),
+                Some(&environment(true)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!((response.status_code, response.body.as_str()), (200, "ok"));
+    }
+
     #[test]
     fn certificates_are_checked_unless_the_environment_turns_checks_off() {
         let manager = HttpManager::new().unwrap();
-        let env = |accept_invalid_certs| Environment {
-            id: "e".into(),
-            name: "e".into(),
-            variables: vec![],
-            accept_invalid_certs,
-        };
+        let env = environment;
 
         assert!(std::ptr::eq(manager.client(None), &manager.verified));
         assert!(std::ptr::eq(

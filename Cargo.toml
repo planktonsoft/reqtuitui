@@ -36,3 +36,7 @@ debug = "none"
 
 [dev-dependencies]
 proptest = "1"
+# A self-signed HTTPS server for the certificate-check tests, on the same aws-lc-rs crypto
+# backend reqwest's rustls already uses, so no second backend is pulled in.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
