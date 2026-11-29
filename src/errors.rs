@@ -8,15 +8,16 @@ use std::process::ExitCode;
 /// joined by ": ", so a top-level message such as "error sending request"
 /// still shows the "Connection refused" underneath it.
 ///
-/// This crate's wrapper errors already end their message with their cause's
-/// message; a cause whose message the text already ends with is skipped, so it
-/// is not printed twice.
+/// This crate's wrapper errors already end their message with ": " and their
+/// cause's message; such a cause is skipped, so it is not printed twice. Only a
+/// whole ": "-separated part counts: a cause "error" is still printed after the
+/// unrelated message "Asset error".
 pub fn chain(error: &(dyn Error + 'static)) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(e) = cause {
         let message = e.to_string();
-        if !text.ends_with(&message) {
+        if !(text == message || text.ends_with(&format!(": {message}"))) {
             text.push_str(": ");
             text.push_str(&message);
         }
@@ -112,5 +113,12 @@ mod tests {
             String::from_utf8(stderr).unwrap(),
             "reqtuitui: open database: Not a directory\n"
         );
+    }
+
+    #[test]
+    fn a_cause_that_only_ends_a_word_of_the_message_is_kept() {
+        let e = layer("Asset error", Some(layer("error", None)));
+
+        assert_eq!(chain(&e), "Asset error: error");
     }
 }
