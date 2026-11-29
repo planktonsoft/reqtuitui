@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- cURL import reads the command the way a shell does, so text inside a quoted body or URL (such as ` -s ` or `-b `) is no longer rewritten or stripped.
+- cURL import: `-I` / `--head` imports as HEAD, and `-X HEAD` and `-X OPTIONS` import as themselves instead of GET. An unknown method is an error instead of GET.
+- cURL import: `--data-urlencode` now percent-encodes its content.
+- cURL import: the body type follows the Content-Type curl would send (form-urlencoded by default) instead of always JSON.
+
+### Added
+- cURL import understands `-G`, `--json`, `-u`, `-A`, `-e`, combined short options (`-sSL`, `-XPOST`), `$'…'` quoting from "Copy as cURL", a shell prompt before the command, and a pipe after it.
+
+### Changed
+- cURL import reports options it cannot honour (`@file` data, `-F`, `-T`, `-x`, unknown options) as errors instead of dropping them.
+
 ### Removed
 - Removed the unused `rhai` dependency and the `pre_script` / `post_script` request fields. The 0.2.0 entry below listed Rhai scripting as added, but no script was ever run or editable. Requests saved with those fields still load.
 
