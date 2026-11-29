@@ -44,8 +44,11 @@ pub enum Io {
 /// How [`after`] records the result of an [`Io`].
 #[derive(Debug)]
 pub enum Then {
-    /// Ignore the result (the status line was already set).
+    /// Ignore the result: only for I/O whose failure is reported some other way.
     Nothing,
+    /// Status `failed` followed by the error if the I/O fails; leave the status line
+    /// as it is on success.
+    ReportFailure { failed: &'static str },
     /// Status `ok` on success, `failed` followed by the error otherwise.
     Report { ok: String, failed: &'static str },
     /// On success select the new tree node `id` and show it; report like `Report`.
@@ -78,6 +81,11 @@ impl Effect {
 pub fn after(app: &mut App, then: Then, result: Result<(), String>) {
     match then {
         Then::Nothing => {}
+        Then::ReportFailure { failed } => {
+            if let Err(e) = result {
+                set_status(app, format!("{failed}{e}"));
+            }
+        }
         Then::Report { ok, failed } => report(app, &ok, failed, result),
         Then::SelectCreated { id, ok, failed } => {
             if result.is_ok() {
@@ -232,9 +240,12 @@ fn cookie_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         return vec![];
     }
     app.global_cookies = parse_cookies_from_ui(app.cookie_input.lines());
-    set_status(app, "🍪 Cookie Jar saved!");
     app.cookie_popup_open = false;
-    vec![Effect::new(Io::SaveCookies, Then::Nothing)]
+    vec![Effect::report(
+        Io::SaveCookies,
+        "🍪 Cookie Jar saved!",
+        "❌ Save failed: ",
+    )]
 }
 
 fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
@@ -251,8 +262,11 @@ fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Ok(request) => {
             app.add_new_request(request);
             app.sync_ui_to_selected_node();
-            set_status(app, "🚀 Successfully imported cURL command!");
-            vec![Effect::new(Io::SaveCollection, Then::Nothing)]
+            vec![Effect::report(
+                Io::SaveCollection,
+                "🚀 Successfully imported cURL command!",
+                "❌ Save failed: ",
+            )]
         }
         Err(e) => {
             set_status(app, format!("❌ Import Failed: {e}"));
@@ -560,8 +574,11 @@ fn edit_selected(
     let message = edit(&mut req);
     let req = with_editor_text(app, req);
     app.update_request_in_tree(&req);
-    set_status(app, message);
-    vec![Effect::new(Io::SaveCollection, Then::Nothing)]
+    vec![Effect::report(
+        Io::SaveCollection,
+        message,
+        "❌ Save failed: ",
+    )]
 }
 
 fn open_rename(app: &mut App) -> Vec<Effect> {
@@ -804,7 +821,13 @@ fn store_response(app: &mut App, id: &str, response: &ApiResponse) -> Vec<Effect
         return vec![];
     }
     app.global_cookies.extend(response.new_cookies.clone());
-    vec![Effect::new(Io::SaveCookies, Then::Nothing)]
+    // Only failure is reported: on success "Request completed." stays in the status line.
+    vec![Effect::new(
+        Io::SaveCookies,
+        Then::ReportFailure {
+            failed: "❌ Failed to save cookies: ",
+        },
+    )]
 }
 
 fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
@@ -1077,11 +1100,9 @@ mod tests {
         type_text(&mut app, "junk");
 
         let effect = only(step(&mut app, ctrl('s')));
-        assert!(matches!(
-            (effect.io, effect.then),
-            (Io::SaveCookies, Then::Nothing)
-        ));
+        assert!(matches!(effect.io, Io::SaveCookies));
         assert!(!app.cookie_popup_open);
+        after(&mut app, effect.then, Ok(()));
         assert_eq!(status(&app), "🍪 Cookie Jar saved!");
         assert_eq!(
             app.global_cookies,
@@ -1109,11 +1130,9 @@ mod tests {
         type_text(&mut app, "curl -X POST http://x/y");
 
         let effect = only(step(&mut app, ctrl('s')));
-        assert!(matches!(
-            (effect.io, effect.then),
-            (Io::SaveCollection, Then::Nothing)
-        ));
+        assert!(matches!(effect.io, Io::SaveCollection));
         assert!(!app.import_popup_open);
+        after(&mut app, effect.then, Ok(()));
         assert_eq!(status(&app), "🚀 Successfully imported cURL command!");
         assert_eq!(app.get_visible_nodes().len(), 3);
     }
@@ -1394,7 +1413,8 @@ mod tests {
         let mut app = app();
         let mut seen = vec![];
         for _ in 0..5 {
-            only(step(&mut app, ctrl('y')));
+            let effect = only(step(&mut app, ctrl('y')));
+            after(&mut app, effect.then, Ok(()));
             let r = tree_request(&app, "r1");
             seen.push(format!("{:?}/{:?}", r.method, r.body.body_type));
         }
@@ -1424,7 +1444,8 @@ mod tests {
         let mut app = app();
         let mut seen = vec![];
         for _ in 0..4 {
-            only(step(&mut app, ctrl('b')));
+            let effect = only(step(&mut app, ctrl('b')));
+            after(&mut app, effect.then, Ok(()));
             seen.push(format!("{:?}", tree_request(&app, "r1").body.body_type));
         }
         assert_eq!(seen, ["RawJson", "RawText", "FormData", "None"]);
@@ -1743,11 +1764,39 @@ mod tests {
             &mut app,
             UiMessage::RequestCompleted("r1".into(), Ok(response("", &[("sid", "2")]))),
         ));
-        assert!(matches!(
-            (effect.io, effect.then),
-            (Io::SaveCookies, Then::Nothing)
-        ));
+        assert!(matches!(effect.io, Io::SaveCookies));
         assert_eq!(app.global_cookies.len(), 2);
+
+        after(&mut app, effect.then, Ok(()));
+        assert_eq!(status(&app), "✅ Request completed.");
+    }
+
+    #[test]
+    fn a_failed_cookie_save_after_a_response_is_reported() {
+        let mut app = app();
+        let effect = only(on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("", &[("sid", "2")]))),
+        ));
+
+        after(&mut app, effect.then, Err("disk full".into()));
+
+        assert_eq!(status(&app), "❌ Failed to save cookies: disk full");
+    }
+
+    #[test]
+    fn saves_that_used_to_be_ignored_report_failure() {
+        let mut app = app();
+        step(&mut app, ctrl('g'));
+        let cookies = only(step(&mut app, ctrl('s')));
+        after(&mut app, cookies.then, Err("disk full".into()));
+        assert_eq!(status(&app), "❌ Save failed: disk full");
+
+        step(&mut app, ctrl('o'));
+        type_text(&mut app, "curl http://x/y");
+        let import = only(step(&mut app, ctrl('s')));
+        after(&mut app, import.then, Err("disk full".into()));
+        assert_eq!(status(&app), "❌ Save failed: disk full");
     }
 
     // --- Parsers ---

@@ -1,6 +1,42 @@
 use crate::models::{ApiRequest, Collection, Environment};
 use sled::{Db, IVec, Tree};
-use std::{collections::HashMap, error::Error};
+use std::{collections::HashMap, error::Error, fmt};
+
+/// A storage failure, naming the operation and the key it was working on.
+/// Keeps the sled or serde error as its source so the cause chain survives.
+#[derive(Debug)]
+pub struct StorageError {
+    operation: &'static str,
+    key: String,
+    source: Box<dyn Error + Send + Sync>,
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {:?}: {}", self.operation, self.key, self.source)
+    }
+}
+
+impl Error for StorageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// Adapts any sled or serde error into a `StorageError` for `map_err`.
+fn context<E: Error + Send + Sync + 'static>(
+    operation: &'static str,
+    key: &str,
+) -> impl FnOnce(E) -> StorageError {
+    let key = key.to_string();
+    move |e| StorageError {
+        operation,
+        key,
+        source: Box::new(e),
+    }
+}
+
+const GLOBAL_COOKIES_KEY: &str = "global_cookies";
 
 pub struct StorageManager {
     _db: Db, // Keep the root db alive
@@ -15,13 +51,17 @@ pub struct StorageManager {
 
 impl StorageManager {
     /// Opens or creates a new sled database at the given path
-    pub fn new(path: &str) -> Result<Self, sled::Error> {
-        let db = sled::open(path)?;
+    pub fn new(path: &str) -> Result<Self, StorageError> {
+        let db = sled::open(path).map_err(context("open database", path))?;
 
         // Create isolated namespaces (trees) for different data types
-        let requests_tree = db.open_tree(b"requests")?;
-        let collections_tree = db.open_tree(b"collections")?;
-        let environments_tree = db.open_tree(b"environments")?;
+        let open_tree = |name: &str| {
+            db.open_tree(name)
+                .map_err(context("open database tree", &format!("{path}/{name}")))
+        };
+        let requests_tree = open_tree("requests")?;
+        let collections_tree = open_tree("collections")?;
+        let environments_tree = open_tree("environments")?;
 
         Ok(Self {
             _db: db,
@@ -33,10 +73,15 @@ impl StorageManager {
 
     // --- ENVIRONMENT STORAGE ---
 
-    pub fn save_environment(&self, env: &Environment) -> Result<(), Box<dyn Error>> {
-        let value = serde_json::to_vec(env)?;
-        self.environments_tree.insert(env.id.as_bytes(), value)?;
-        self.environments_tree.flush()?;
+    pub fn save_environment(&self, env: &Environment) -> Result<(), StorageError> {
+        const OP: &str = "save environment";
+        let value = serde_json::to_vec(env).map_err(context(OP, &env.id))?;
+        self.environments_tree
+            .insert(env.id.as_bytes(), value)
+            .map_err(context(OP, &env.id))?;
+        self.environments_tree
+            .flush()
+            .map_err(context(OP, &env.id))?;
 
         Ok(())
     }
@@ -45,44 +90,52 @@ impl StorageManager {
         dead_code,
         reason = "kept for environment lookup by id; nothing calls it yet"
     )]
-    pub fn get_environment(&self, id: &str) -> Result<Option<Environment>, Box<dyn Error>> {
-        if let Some(bytes) = self.environments_tree.get(id.as_bytes())? {
-            Ok(Some(serde_json::from_slice(&bytes)?))
-        } else {
-            Ok(None)
-        }
+    pub fn get_environment(&self, id: &str) -> Result<Option<Environment>, StorageError> {
+        const OP: &str = "load environment";
+        let found = self
+            .environments_tree
+            .get(id.as_bytes())
+            .map_err(context(OP, id))?;
+        found
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(context(OP, id)))
+            .transpose()
     }
 
-    pub fn get_all_environments(&self) -> Result<Vec<Environment>, Box<dyn Error>> {
-        let mut envs = Vec::new();
-
-        // Iterate over the environments tree namespace
-        for item in self.environments_tree.iter() {
-            let (_, value) = item?;
-            let env: Environment = serde_json::from_slice(&value)?;
-            envs.push(env);
-        }
-
-        Ok(envs)
+    pub fn get_all_environments(&self) -> Result<Vec<Environment>, StorageError> {
+        const OP: &str = "load environment";
+        self.environments_tree
+            .iter()
+            .map(|item| {
+                let (key, value) = item.map_err(context(OP, "<environments tree>"))?;
+                let key = String::from_utf8_lossy(&key);
+                serde_json::from_slice(&value).map_err(context(OP, &key))
+            })
+            .collect()
     }
 
     // --- COLLECTION STORAGE ---
 
-    pub fn save_collection(&self, collection: &Collection) -> Result<(), Box<dyn Error>> {
-        let value = serde_json::to_vec(collection)?;
+    pub fn save_collection(&self, collection: &Collection) -> Result<(), StorageError> {
+        const OP: &str = "save collection";
+        let id = &collection.id;
+        let value = serde_json::to_vec(collection).map_err(context(OP, id))?;
         self.collections_tree
-            .insert(collection.id.as_bytes(), value)?;
-        self.collections_tree.flush()?;
+            .insert(id.as_bytes(), value)
+            .map_err(context(OP, id))?;
+        self.collections_tree.flush().map_err(context(OP, id))?;
 
         Ok(())
     }
 
-    pub fn get_collection(&self, id: &str) -> Result<Option<Collection>, Box<dyn Error>> {
-        if let Some(bytes) = self.collections_tree.get(id.as_bytes())? {
-            Ok(Some(serde_json::from_slice(&bytes)?))
-        } else {
-            Ok(None)
-        }
+    pub fn get_collection(&self, id: &str) -> Result<Option<Collection>, StorageError> {
+        const OP: &str = "load collection";
+        let found = self
+            .collections_tree
+            .get(id.as_bytes())
+            .map_err(context(OP, id))?;
+        found
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(context(OP, id)))
+            .transpose()
     }
 
     /// Serializes an ApiRequest to JSON and saves it to sled
@@ -90,19 +143,14 @@ impl StorageManager {
         dead_code,
         reason = "kept for a planned request history view; nothing calls it yet"
     )]
-    pub fn save_request(&self, request: &ApiRequest) -> Result<(), Box<dyn Error>> {
-        // We use the request's unique ID as the key
-        let key = request.id.as_bytes();
-
-        // Convert the Rust struct into a JSON byte vector
-        let value = serde_json::to_vec(request)?;
-
-        // Insert the key-value pair into the database
-        self.requests_tree.insert(key, value)?;
-
-        // Ensure the data is flushed to disk safely
-        self.requests_tree.flush()?;
-
+    pub fn save_request(&self, request: &ApiRequest) -> Result<(), StorageError> {
+        const OP: &str = "save request";
+        let id = &request.id;
+        let value = serde_json::to_vec(request).map_err(context(OP, id))?;
+        self.requests_tree
+            .insert(id.as_bytes(), value)
+            .map_err(context(OP, id))?;
+        self.requests_tree.flush().map_err(context(OP, id))?;
         Ok(())
     }
 
@@ -111,17 +159,15 @@ impl StorageManager {
         dead_code,
         reason = "kept for a planned request history view; nothing calls it yet"
     )]
-    pub fn get_request(&self, id: &str) -> Result<Option<ApiRequest>, Box<dyn Error>> {
-        let result = self.requests_tree.get(id.as_bytes())?;
-
-        match result {
-            Some(bytes) => {
-                // Convert the bytes back into our ApiRequest struct
-                let request: ApiRequest = serde_json::from_slice(&bytes)?;
-                Ok(Some(request))
-            }
-            None => Ok(None),
-        }
+    pub fn get_request(&self, id: &str) -> Result<Option<ApiRequest>, StorageError> {
+        const OP: &str = "load request";
+        let found = self
+            .requests_tree
+            .get(id.as_bytes())
+            .map_err(context(OP, id))?;
+        found
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(context(OP, id)))
+            .transpose()
     }
 
     /// Fetches all saved requests (great for a sidebar history view)
@@ -129,40 +175,53 @@ impl StorageManager {
         dead_code,
         reason = "kept for a planned request history view; nothing calls it yet"
     )]
-    pub fn get_all_requests(&self) -> Result<Vec<ApiRequest>, Box<dyn Error>> {
-        let mut requests = Vec::new();
-
-        // Iterate through all key-value pairs in the database
-        for item in self.requests_tree.iter() {
-            let (_, value) = item?;
-            let request: ApiRequest = serde_json::from_slice(&value)?;
-            requests.push(request);
-        }
-        Ok(requests)
+    pub fn get_all_requests(&self) -> Result<Vec<ApiRequest>, StorageError> {
+        const OP: &str = "load request";
+        self.requests_tree
+            .iter()
+            .map(|item| {
+                let (key, value) = item.map_err(context(OP, "<requests tree>"))?;
+                let key = String::from_utf8_lossy(&key);
+                serde_json::from_slice(&value).map_err(context(OP, &key))
+            })
+            .collect()
     }
 
     #[allow(
         dead_code,
         reason = "kept for a planned request history view; nothing calls it yet"
     )]
-    pub fn delete_request(&self, id: &str) -> Result<Option<IVec>, Box<dyn Error>> {
-        Ok(self.requests_tree.remove(id.as_bytes())?)
+    pub fn delete_request(&self, id: &str) -> Result<Option<IVec>, StorageError> {
+        self.requests_tree
+            .remove(id.as_bytes())
+            .map_err(context("delete request", id))
     }
 
-    pub fn get_global_cookies(&self) -> Result<HashMap<String, String>, Box<dyn Error>> {
-        if let Some(data) = self.collections_tree.get("global_cookies")? {
-            Ok(serde_json::from_slice(&data)?)
-        } else {
-            Ok(HashMap::new())
+    pub fn get_global_cookies(&self) -> Result<HashMap<String, String>, StorageError> {
+        const OP: &str = "load cookies";
+        let found = self
+            .collections_tree
+            .get(GLOBAL_COOKIES_KEY)
+            .map_err(context(OP, GLOBAL_COOKIES_KEY))?;
+        match found {
+            Some(data) => serde_json::from_slice(&data).map_err(context(OP, GLOBAL_COOKIES_KEY)),
+            None => Ok(HashMap::new()),
         }
     }
 
     pub fn save_global_cookies(
         &self,
         cookies: &HashMap<String, String>,
-    ) -> Result<(), Box<dyn Error>> {
-        let data = serde_json::to_vec(cookies)?;
-        self.collections_tree.insert("global_cookies", data)?;
+    ) -> Result<(), StorageError> {
+        const OP: &str = "save cookies";
+        let data = serde_json::to_vec(cookies).map_err(context(OP, GLOBAL_COOKIES_KEY))?;
+        self.collections_tree
+            .insert(GLOBAL_COOKIES_KEY, data)
+            .map_err(context(OP, GLOBAL_COOKIES_KEY))?;
+        // Flush like every other save: without it a crash loses the cookie jar.
+        self.collections_tree
+            .flush()
+            .map_err(context(OP, GLOBAL_COOKIES_KEY))?;
         Ok(())
     }
 }
@@ -284,5 +343,80 @@ mod tests {
         let t = temp_storage();
         t.storage.requests_tree.insert(b"bad", b"not json").unwrap();
         assert!(t.storage.get_request("bad").is_err());
+    }
+
+    #[test]
+    fn corrupt_collection_is_an_error_naming_operation_and_key() {
+        let t = temp_storage();
+        t.storage
+            .collections_tree
+            .insert("root_workspace", b"not json".to_vec())
+            .unwrap();
+
+        let err = t.storage.get_collection("root_workspace").unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("load collection \"root_workspace\": ")
+        );
+        assert!(err.source().unwrap().is::<serde_json::Error>());
+    }
+
+    #[test]
+    fn corrupt_environment_is_an_error_naming_its_key() {
+        let t = temp_storage();
+        t.storage
+            .environments_tree
+            .insert("env_1", b"{".to_vec())
+            .unwrap();
+
+        let err = t.storage.get_all_environments().unwrap_err();
+
+        assert!(err.to_string().starts_with("load environment \"env_1\": "));
+    }
+
+    #[test]
+    fn corrupt_cookies_are_an_error() {
+        let t = temp_storage();
+        t.storage
+            .collections_tree
+            .insert(GLOBAL_COOKIES_KEY, b"[]".to_vec())
+            .unwrap();
+
+        let err = t.storage.get_global_cookies().unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("load cookies \"global_cookies\": ")
+        );
+    }
+
+    #[test]
+    fn missing_data_loads_as_empty_not_error() {
+        let t = temp_storage();
+
+        assert!(
+            t.storage
+                .get_collection("root_workspace")
+                .unwrap()
+                .is_none()
+        );
+        assert!(t.storage.get_all_environments().unwrap().is_empty());
+        assert!(t.storage.get_global_cookies().unwrap().is_empty());
+    }
+
+    #[test]
+    fn opening_a_path_that_is_a_file_names_the_path() {
+        let file = std::env::temp_dir().join(format!("reqtuitui-file-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"not a database").unwrap();
+        let path = file.to_str().unwrap();
+
+        let err = StorageManager::new(path).err().unwrap();
+        let _ = std::fs::remove_file(&file); // best-effort test cleanup
+
+        assert!(
+            err.to_string()
+                .starts_with(&format!("open database {path:?}: "))
+        );
     }
 }

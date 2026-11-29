@@ -22,25 +22,28 @@ use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
 };
-use crate::storage::StorageManager;
+use crate::storage::{StorageError, StorageManager};
 use crate::ui;
 
 const ROOT_WORKSPACE_ID: &str = "root_workspace";
 
 /// Opens (or creates) the database at `path` and restores the app from it, with a default
 /// environment and workspace on first run.
+///
+/// Any load failure stops startup: falling back to defaults would hide a corrupt database,
+/// and the next save would overwrite what is left of it.
 pub fn open(path: &str) -> Result<(StorageManager, App<'static>), Box<dyn Error>> {
     let storage = StorageManager::new(path)?;
-    let mut app = App::new(load_workspace(&storage), load_environments(&storage));
-    app.global_cookies = storage.get_global_cookies().unwrap_or_default();
+    let mut app = App::new(load_workspace(&storage)?, load_environments(&storage)?);
+    app.global_cookies = storage.get_global_cookies()?;
     Ok((storage, app))
 }
 
 /// The saved environments, or a saved "Local Dev" one when there are none yet.
-fn load_environments(storage: &StorageManager) -> Vec<Environment> {
-    let saved = storage.get_all_environments().unwrap_or_default();
+fn load_environments(storage: &StorageManager) -> Result<Vec<Environment>, StorageError> {
+    let saved = storage.get_all_environments()?;
     if !saved.is_empty() {
-        return saved;
+        return Ok(saved);
     }
     let default_env = Environment {
         id: "env_default_1".into(),
@@ -55,17 +58,14 @@ fn load_environments(storage: &StorageManager) -> Vec<Environment> {
     if let Err(e) = storage.save_environment(&default_env) {
         eprintln!("Failed to save default environment: {}", e);
     }
-    vec![default_env]
+    Ok(vec![default_env])
 }
 
-/// The saved workspace, or a sample one (not saved until the first edit) when there is none
-/// or it can't be read.
-fn load_workspace(storage: &StorageManager) -> Collection {
-    storage
-        .get_collection(ROOT_WORKSPACE_ID)
-        .ok()
-        .flatten()
-        .unwrap_or_else(sample_workspace)
+/// The saved workspace, or a sample one (not saved until the first edit) when none is saved.
+fn load_workspace(storage: &StorageManager) -> Result<Collection, StorageError> {
+    Ok(storage
+        .get_collection(ROOT_WORKSPACE_ID)?
+        .unwrap_or_else(sample_workspace))
 }
 
 fn sample_workspace() -> Collection {
@@ -307,6 +307,29 @@ mod tests {
         assert_eq!(app.root_collection.name, "Mine");
         assert_eq!(app.environments.len(), 2);
         assert_eq!(app.global_cookies["sid"], "1");
+    }
+
+    #[test]
+    fn open_fails_on_a_corrupt_workspace_instead_of_replacing_it() {
+        let dir = TempDir::new();
+        {
+            let db = sled::open(dir.path()).unwrap();
+            db.open_tree("collections")
+                .unwrap()
+                .insert(ROOT_WORKSPACE_ID, b"not json".to_vec())
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let err = open(dir.path())
+            .err()
+            .expect("a corrupt workspace must not load");
+
+        assert!(
+            err.to_string()
+                .starts_with("load collection \"root_workspace\": "),
+            "{err}"
+        );
     }
 
     #[test]
