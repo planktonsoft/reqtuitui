@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
 ### Fixed
 - The cookie jar is merged into a request's own `Cookie` header instead of replacing it; on a name clash the request's cookie wins.
 - Vim mode: `Esc` in Insert mode returns to Normal mode instead of leaving the editor; `Esc` in Normal mode leaves it.
