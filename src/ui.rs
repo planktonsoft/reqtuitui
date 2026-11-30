@@ -358,6 +358,16 @@ fn env_list_label(env: &Environment) -> String {
     }
 }
 
+/// The status bar's warning for an environment with certificate checks off, followed by
+/// the status message when there is one.
+fn cert_warning(env_name: &str, message: &str) -> String {
+    let warning = format!("🔓 certificate checks off ({env_name})");
+    match message {
+        "" => warning,
+        _ => format!("{warning} │ {message}"),
+    }
+}
+
 /// The environment requests are sent in, if it has certificate checks turned off.
 fn unverified_active_env<'a>(app: &'a App) -> Option<&'a Environment> {
     app.active_env_idx
@@ -371,10 +381,7 @@ fn unverified_active_env<'a>(app: &'a App) -> Option<&'a Environment> {
 fn status_bar(app: &App) -> Paragraph<'static> {
     let message = app.status_message.as_deref().unwrap_or("");
     let (text, background) = match unverified_active_env(app) {
-        Some(env) => (
-            format!("🔓 certificate checks off ({}) │ {message}", env.name),
-            Color::Red,
-        ),
+        Some(env) => (cert_warning(&env.name, message), Color::Red),
         None => (message.to_string(), Color::Blue),
     };
     Paragraph::new(text).style(Style::default().bg(background).fg(Color::White))
@@ -688,6 +695,15 @@ mod tests {
             variables: vec![],
             accept_invalid_certs,
         }
+    }
+
+    #[test]
+    fn the_certificate_warning_has_no_separator_without_a_message() {
+        assert_eq!(cert_warning("Dev", ""), "🔓 certificate checks off (Dev)");
+        assert_eq!(
+            cert_warning("Dev", "ready"),
+            "🔓 certificate checks off (Dev) │ ready"
+        );
     }
 
     #[test]
