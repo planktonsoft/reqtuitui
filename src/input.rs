@@ -282,6 +282,7 @@ fn new_env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Enter => {
             app.new_env_popup_open = false;
             let env = Environment {
+                accept_invalid_certs: false,
                 id: Uuid::new_v4().to_string(),
                 name: app.new_env_input.value().to_string(),
                 variables: vec![],
@@ -323,10 +324,20 @@ fn env_var_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 
 fn env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     match key.code {
+        KeyCode::Char('c') => return toggle_cert_checks(app),
         KeyCode::Char('n') => open_new_env_popup(app),
         KeyCode::Char('v') => open_env_var_popup(app),
         KeyCode::Esc => app.env_popup_open = false,
-        // Row 0 is "No Environment", so the last row is `environments.len()`.
+        KeyCode::Enter => choose_environment(app),
+        code => move_env_selection(app, code),
+    }
+    vec![]
+}
+
+/// Up/`k` and Down/`j` in the environment list. Row 0 is "No Environment", so the last
+/// row is `environments.len()`.
+fn move_env_selection(app: &mut App, code: KeyCode) {
+    match code {
         KeyCode::Down | KeyCode::Char('j') => {
             app.env_popup_selected_idx =
                 (app.env_popup_selected_idx + 1).min(app.environments.len())
@@ -334,10 +345,28 @@ fn env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Up | KeyCode::Char('k') => {
             app.env_popup_selected_idx = app.env_popup_selected_idx.saturating_sub(1)
         }
-        KeyCode::Enter => choose_environment(app),
         _ => {}
     }
-    vec![]
+}
+
+/// Turns TLS certificate checks off, or back on, for the environment selected in the list,
+/// and saves it. "No Environment" has no setting: requests without one are always checked.
+fn toggle_cert_checks(app: &mut App) -> Vec<Effect> {
+    let Some(env_idx) = app.env_popup_selected_idx.checked_sub(1) else {
+        set_status(app, "⚠️ 'No Environment' always checks certificates.");
+        return vec![];
+    };
+    let env = &mut app.environments[env_idx];
+    env.accept_invalid_certs = !env.accept_invalid_certs;
+    let ok = match env.accept_invalid_certs {
+        true => format!("🔓 Certificate checks off for {}", env.name),
+        false => format!("🔒 Certificate checks on for {}", env.name),
+    };
+    vec![Effect::report(
+        Io::SaveEnvironment(env.clone()),
+        ok,
+        "❌ Failed to save environment: ",
+    )]
 }
 
 fn open_new_env_popup(app: &mut App) {
@@ -678,11 +707,11 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
         return vec![];
     };
     match node.node_type {
-        NodeType::Folder { expended: true } => {
+        NodeType::Folder { expanded: true } => {
             app.expanded_folders.remove(&node.id);
             vec![]
         }
-        NodeType::Folder { expended: false } => {
+        NodeType::Folder { expanded: false } => {
             app.expanded_folders.insert(node.id);
             vec![]
         }
@@ -937,6 +966,7 @@ mod tests {
 
     fn env(name: &str) -> Environment {
         Environment {
+            accept_invalid_certs: false,
             id: format!("e-{name}"),
             name: name.to_string(),
             variables: vec![EnvVariable {
@@ -1025,7 +1055,7 @@ mod tests {
     fn response(body: &str, cookies: &[(&str, &str)]) -> ApiResponse {
         ApiResponse {
             status_code: 200,
-            headers: HashMap::new(),
+            headers: Vec::new(),
             body: body.to_string(),
             duration_ms: 1,
             new_cookies: cookies
@@ -1213,6 +1243,53 @@ mod tests {
         assert_eq!(app.env_popup_selected_idx, 1);
         step(&mut app, key(KeyCode::Esc));
         assert!(!app.env_popup_open);
+    }
+
+    #[test]
+    fn c_in_the_env_popup_toggles_certificate_checks_and_saves() {
+        let mut app = app();
+        step(&mut app, ctrl('e'));
+        step(&mut app, ch('j'));
+        step(&mut app, ch('j')); // Prod
+
+        let effect = only(step(&mut app, ch('c')));
+        assert!(app.environments[1].accept_invalid_certs);
+        assert!(matches!(
+            &effect.io,
+            Io::SaveEnvironment(env) if env.name == "Prod" && env.accept_invalid_certs
+        ));
+        assert_report(
+            &effect,
+            "🔓 Certificate checks off for Prod",
+            "❌ Failed to save environment: ",
+        );
+
+        let effect = only(step(&mut app, ch('c')));
+        assert!(!app.environments[1].accept_invalid_certs);
+        assert_report(
+            &effect,
+            "🔒 Certificate checks on for Prod",
+            "❌ Failed to save environment: ",
+        );
+        assert!(
+            !app.environments[0].accept_invalid_certs,
+            "others untouched"
+        );
+        assert!(app.env_popup_open, "the popup stays open");
+    }
+
+    #[test]
+    fn no_environment_has_no_certificate_setting_to_toggle() {
+        let mut app = app();
+        step(&mut app, ctrl('e'));
+
+        assert!(step(&mut app, ch('c')).is_empty());
+
+        assert_eq!(
+            status(&app),
+            "⚠️ 'No Environment' always checks certificates."
+        );
+        assert!(app.environments.iter().all(|e| !e.accept_invalid_certs));
     }
 
     #[test]

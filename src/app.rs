@@ -8,7 +8,7 @@ use tui_textarea::TextArea;
 
 // A helper enum to figure out what type of row we are rendering
 pub enum NodeType {
-    Folder { expended: bool },
+    Folder { expanded: bool },
     // Boxed: ApiRequest is ~256 bytes, while Folder is one bool.
     Request(Box<ApiRequest>),
 }
@@ -212,7 +212,7 @@ impl<'a> App<'a> {
                         name: f.name.clone(),
                         depth,
                         node_type: NodeType::Folder {
-                            expended: is_expanded,
+                            expanded: is_expanded,
                         },
                     });
 
@@ -239,7 +239,7 @@ impl<'a> App<'a> {
 
         if let Some(active_node) = nodes.get(self.selected_node_idx) {
             match &active_node.node_type {
-                NodeType::Folder { expended: true } => {
+                NodeType::Folder { expanded: true } => {
                     Self::insert_item_into_folder(
                         &mut self.root_collection.items,
                         &active_node.id,

@@ -9,7 +9,10 @@ use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
 use crate::parser::TemplateParser;
 
 pub struct HttpManager {
-    client: Client,
+    /// Checks TLS certificates; used unless the request's environment turned checks off.
+    verified: Client,
+    /// Accepts any certificate; used only for environments with `accept_invalid_certs`.
+    unverified: Client,
     parser: TemplateParser,
 }
 
@@ -77,6 +80,18 @@ fn build_headers(
     Ok(headers)
 }
 
+/// Every response header, duplicates kept. A value that is not visible ASCII is shown with
+/// replacement characters rather than dropped, so the user sees that the header was sent.
+fn response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.to_string(), value)
+        })
+        .collect()
+}
+
 fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     let mut extracted_cookies = HashMap::new();
     for cookie_header in headers.get_all(SET_COOKIE) {
@@ -90,23 +105,32 @@ fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
     extracted_cookies
 }
 
-/// The HTTP client could not be built; keeps reqwest's error as the cause.
+/// An HTTP client could not be built; names which certificate setting it was for and
+/// keeps reqwest's error as the cause.
 #[derive(Debug)]
-pub struct ClientBuildError(reqwest::Error);
+pub struct ClientBuildError {
+    accept_invalid_certs: bool,
+    source: reqwest::Error,
+}
 
 impl std::fmt::Display for ClientBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let checks = if self.accept_invalid_certs {
+            "off"
+        } else {
+            "on"
+        };
         write!(
             f,
-            "build HTTP client (accepting invalid certificates): {}",
-            self.0
+            "build HTTP client (certificate checks {checks}): {}",
+            self.source
         )
     }
 }
 
 impl std::error::Error for ClientBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.source)
     }
 }
 
@@ -154,18 +178,35 @@ impl std::error::Error for RequestError {
     }
 }
 
+/// One client per certificate setting; each pools its own connections.
+fn build_client(accept_invalid_certs: bool) -> Result<Client, ClientBuildError> {
+    Client::builder()
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .build()
+        .map_err(|source| ClientBuildError {
+            accept_invalid_certs,
+            source,
+        })
+}
+
 impl HttpManager {
-    /// Fails instead of falling back to a default client: the default would
-    /// silently reject the self-signed certificates this client is set to accept.
+    /// Fails instead of falling back to a default client, which would not match the
+    /// certificate setting it was built for.
     pub fn new() -> Result<Self, ClientBuildError> {
         Ok(Self {
-            // A single client instance handles connection pooling
-            client: Client::builder()
-                .danger_accept_invalid_certs(true)
-                .build()
-                .map_err(ClientBuildError)?,
+            verified: build_client(false)?,
+            unverified: build_client(true)?,
             parser: TemplateParser::new(),
         })
+    }
+
+    /// The client for a request in `env`: certificates are checked unless that environment
+    /// turned checks off. A request with no environment is always checked.
+    fn client(&self, env: Option<&Environment>) -> &Client {
+        match env.is_some_and(|env| env.accept_invalid_certs) {
+            true => &self.unverified,
+            false => &self.verified,
+        }
     }
 
     pub async fn execute(
@@ -191,7 +232,7 @@ impl HttpManager {
         .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
 
         let mut request_builder = self
-            .client
+            .client(active_env)
             .request(method.clone(), &parsed_url)
             .headers(headers);
 
@@ -209,6 +250,7 @@ impl HttpManager {
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
         let new_cookies = extract_cookies(response.headers());
+        let headers = response_headers(response.headers());
 
         // An unreadable body is an error, not a placeholder body that would look
         // like the server sent it.
@@ -223,7 +265,7 @@ impl HttpManager {
 
         Ok(ApiResponse {
             status_code,
-            headers: HashMap::new(),
+            headers,
             body: body_text,
             duration_ms,
             new_cookies,
@@ -322,17 +364,146 @@ mod tests {
         assert!(!err.contains("s3cret"), "{err}");
     }
 
+    /// An HTTPS server on 127.0.0.1 with a freshly generated self-signed certificate, so no
+    /// client can verify it. It answers every request with 200 "ok".
+    async fn self_signed_https_server() -> std::net::SocketAddr {
+        use tokio_rustls::rustls::{
+            ServerConfig,
+            pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+        };
+
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![issued.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                // A verifying client aborts the handshake, so a failed accept is expected
+                // here, not an error in the test.
+                let Ok(mut tls) = acceptor.clone().accept(socket).await else {
+                    continue;
+                };
+                let mut request = [0; 1024];
+                let request_bytes = tls.read(&mut request).await.unwrap();
+                assert!(request_bytes > 0, "client sent no request");
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+            }
+        });
+        addr
+    }
+
+    fn environment(accept_invalid_certs: bool) -> Environment {
+        Environment {
+            id: "e".into(),
+            name: "Dev".into(),
+            variables: vec![],
+            accept_invalid_certs,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_self_signed_server_is_rejected_by_default() {
+        let addr = self_signed_https_server().await;
+        let manager = HttpManager::new().unwrap();
+        let url = format!("https://{addr}/");
+
+        for env in [None, Some(environment(false))] {
+            let err = manager
+                .execute(get_request(url.clone()), env.as_ref())
+                .await
+                .unwrap_err();
+            let message = crate::errors::chain(&err);
+            assert!(
+                message.starts_with(&format!("send GET {url}: ")),
+                "{message}"
+            );
+            assert!(message.contains("certificate"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environment_with_checks_off_reaches_a_self_signed_server() {
+        let addr = self_signed_https_server().await;
+        let manager = HttpManager::new().unwrap();
+
+        let response = manager
+            .execute(
+                get_request(format!("https://{addr}/")),
+                Some(&environment(true)),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!((response.status_code, response.body.as_str()), (200, "ok"));
+    }
+
+    #[test]
+    fn certificates_are_checked_unless_the_environment_turns_checks_off() {
+        let manager = HttpManager::new().unwrap();
+        let env = environment;
+
+        assert!(std::ptr::eq(manager.client(None), &manager.verified));
+        assert!(std::ptr::eq(
+            manager.client(Some(&env(false))),
+            &manager.verified
+        ));
+        assert!(std::ptr::eq(
+            manager.client(Some(&env(true))),
+            &manager.unverified
+        ));
+    }
+
     #[test]
     fn a_client_build_error_says_so_and_keeps_reqwest_as_the_cause() {
         let cause = Client::new().get("not a url").build().unwrap_err();
-        let err = ClientBuildError(cause);
+        let err = ClientBuildError {
+            accept_invalid_certs: true,
+            source: cause,
+        };
 
         assert!(
             err.to_string()
-                .starts_with("build HTTP client (accepting invalid certificates): "),
+                .starts_with("build HTTP client (certificate checks off): "),
             "{err}"
         );
         assert!(std::error::Error::source(&err).is_some_and(|s| s.is::<reqwest::Error>()));
+    }
+
+    #[test]
+    fn response_headers_keep_every_value_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, HeaderValue::from_static("a=1"));
+        headers.append(SET_COOKIE, HeaderValue::from_static("b=2"));
+        headers.append("x-request-id", HeaderValue::from_static("42"));
+
+        assert_eq!(
+            response_headers(&headers),
+            [
+                ("set-cookie".to_string(), "a=1".to_string()),
+                ("set-cookie".to_string(), "b=2".to_string()),
+                ("x-request-id".to_string(), "42".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_ascii_header_value_is_shown_not_dropped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-name", HeaderValue::from_bytes(b"caf\xe9").unwrap());
+
+        assert_eq!(
+            response_headers(&headers),
+            [("x-name".to_string(), "caf\u{FFFD}".to_string())]
+        );
     }
 
     #[test]

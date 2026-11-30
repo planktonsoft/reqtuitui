@@ -58,6 +58,7 @@ fn load_environments(storage: &StorageManager) -> Result<Vec<Environment>, Stora
         return Ok(saved);
     }
     let default_env = Environment {
+        accept_invalid_certs: false,
         id: "env_default_1".into(),
         name: "Local Dev".into(),
         variables: vec![EnvVariable {
@@ -290,7 +291,7 @@ mod tests {
     fn response(body: &str) -> ApiResponse {
         ApiResponse {
             status_code: 200,
-            headers: HashMap::new(),
+            headers: Vec::new(),
             body: body.to_string(),
             duration_ms: 1,
             new_cookies: HashMap::new(),

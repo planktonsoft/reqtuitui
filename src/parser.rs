@@ -61,6 +61,7 @@ mod tests {
 
     fn env(vars: &[(&str, &str, bool)]) -> Environment {
         Environment {
+            accept_invalid_certs: false,
             id: "e".to_string(),
             name: "E".to_string(),
             variables: vars

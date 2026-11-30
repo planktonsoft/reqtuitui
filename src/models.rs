@@ -17,6 +17,11 @@ pub struct Environment {
     pub id: String,
     pub name: String,
     pub variables: Vec<EnvVariable>,
+    /// Send this environment's requests without checking TLS certificates, for dev servers
+    /// with self-signed ones. Off unless the user turns it off for this environment; saved
+    /// environments from before the setting existed load with checks on.
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
 }
 
 // -----------------------------------------
@@ -93,7 +98,9 @@ pub struct Collection {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ApiResponse {
     pub status_code: u16,
-    pub headers: HashMap<String, String>,
+    /// Every header in the order received; a name sent more than once (e.g. two
+    /// `Set-Cookie`) appears once per value.
+    pub headers: Vec<(String, String)>,
     pub body: String,
     pub duration_ms: u128,
     pub new_cookies: HashMap<String, String>,

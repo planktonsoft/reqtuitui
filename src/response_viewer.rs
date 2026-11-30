@@ -3,6 +3,7 @@ use std::ops::Range;
 use ratatui::{
     Frame,
     layout::Rect,
+    style::{Color, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
@@ -119,18 +120,65 @@ fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
     }
 }
 
-/// The lines above the body: the state while there is no response, or Status and Time and
-/// a blank line. Each is its own `Line`: a `\n` inside one `Line` does not break it.
+/// The lines above the body: the state while there is no response; or the status, time and
+/// body size, every response header, and a blank line. Each is its own `Line`: a `\n` inside
+/// one `Line` does not break it.
 fn head_lines(is_loading: bool, response: Option<&ApiResponse>) -> Vec<Line<'static>> {
     match (is_loading, response) {
         (true, _) => vec![Line::raw("Sending request...")],
         (false, None) => vec![Line::raw("Awaiting request...")],
-        (false, Some(resp)) => vec![
-            Line::from(format!("Status: {}", resp.status_code)),
-            Line::from(format!("Time: {}ms", resp.duration_ms)),
-            Line::raw(""),
-        ],
+        (false, Some(resp)) => {
+            let mut lines = vec![
+                Line::from(status_label(resp.status_code)),
+                Line::from(format!(
+                    "Time: {}ms · Size: {}",
+                    resp.duration_ms,
+                    size_label(resp.body.len())
+                )),
+            ];
+            lines.extend(
+                resp.headers
+                    .iter()
+                    .map(|(name, value)| header_line(name, value)),
+            );
+            lines.push(Line::raw(""));
+            lines
+        }
     }
+}
+
+/// "Status: 200 OK": the code and, where HTTP defines one, its reason phrase.
+fn status_label(code: u16) -> String {
+    let reason = reqwest::StatusCode::from_u16(code)
+        .ok()
+        .and_then(|status| status.canonical_reason());
+    match reason {
+        Some(reason) => format!("Status: {code} {reason}"),
+        None => format!("Status: {code}"),
+    }
+}
+
+/// The body's size in bytes of UTF-8 text, in B, KiB or MiB. reqwest has already decoded
+/// the body to text, so this is the size of that text, not of the bytes on the wire.
+fn size_label(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * KIB;
+    // Precision loss above 2^53 bytes is irrelevant for a display label.
+    #[allow(clippy::cast_precision_loss)]
+    let scaled = |unit: usize| bytes as f64 / unit as f64;
+    match bytes {
+        b if b < KIB => format!("{b} B"),
+        b if b < MIB => format!("{:.1} KiB", scaled(KIB)),
+        _ => format!("{:.1} MiB", scaled(MIB)),
+    }
+}
+
+/// One response header, its name highlighted so names and values are easy to tell apart.
+fn header_line(name: &str, value: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{name}:"), Style::new().fg(Color::LightBlue)),
+        Span::raw(format!(" {value}")),
+    ])
 }
 
 /// The lines to draw for the rows from `scroll` down `height` rows, and the paragraph
@@ -330,7 +378,7 @@ mod tests {
 
         let response = ApiResponse {
             status_code: 200,
-            headers: HashMap::new(),
+            headers: Vec::new(),
             body: r#"{"foo": "bar"}"#.to_string(),
             duration_ms: 42,
             new_cookies: HashMap::new(),
@@ -370,7 +418,7 @@ mod tests {
     fn response(body: &str) -> ApiResponse {
         ApiResponse {
             status_code: 200,
-            headers: HashMap::new(),
+            headers: Vec::new(),
             body: body.to_string(),
             duration_ms: 1,
             new_cookies: HashMap::new(),
@@ -438,6 +486,53 @@ mod tests {
         .alignment(ratatui::layout::Alignment::Right);
 
         assert_eq!(borrow_line(&line), line);
+    }
+
+    #[test]
+    fn status_label_adds_the_reason_where_http_defines_one() {
+        assert_eq!(status_label(200), "Status: 200 OK");
+        assert_eq!(status_label(404), "Status: 404 Not Found");
+        assert_eq!(status_label(599), "Status: 599");
+    }
+
+    #[test]
+    fn size_label_picks_the_unit() {
+        assert_eq!(size_label(0), "0 B");
+        assert_eq!(size_label(1023), "1023 B");
+        assert_eq!(size_label(1024), "1.0 KiB");
+        assert_eq!(size_label(1536), "1.5 KiB");
+        assert_eq!(size_label(1024 * 1024 - 1), "1024.0 KiB");
+        assert_eq!(size_label(1024 * 1024), "1.0 MiB");
+    }
+
+    #[test]
+    fn the_pane_shows_every_response_header_in_order_above_the_body() {
+        let mut resp = response(r#"{"ok":true}"#);
+        resp.headers = vec![
+            ("set-cookie".into(), "a=1".into()),
+            ("set-cookie".into(), "b=2".into()),
+            ("content-type".into(), "application/json".into()),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let mut viewer = ResponseViewer::new();
+        terminal
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..14)
+            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let row_of = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap();
+
+        assert!(rows[1].contains("Status: 200 OK"), "{rows:#?}");
+        assert!(rows[2].contains("Time: 1ms · Size: 11 B"), "{rows:#?}");
+        assert_eq!(row_of("set-cookie: a=1"), 3);
+        assert_eq!(row_of("set-cookie: b=2"), 4);
+        assert_eq!(row_of("content-type: application/json"), 5);
+        assert!(
+            row_of("\"ok\"") > 6,
+            "the body comes after a blank line: {rows:#?}"
+        );
     }
 
     #[test]
@@ -602,8 +697,9 @@ mod tests {
 
     /// The pane as it was before the highlight cache and the row index (commit 8eaf7e1): it
     /// highlights and wraps the whole body every frame. Its `render` is the original word
-    /// for word, on a struct holding only the scroll offset. It is the spec the cached,
-    /// windowed `render` must draw the same as.
+    /// for word, on a struct holding only the scroll offset, except that the lines above the
+    /// body come from `head_lines`, so a change to what the header shows needs no change
+    /// here. It is the spec the cached, windowed `render` must draw the same as.
     struct SpecViewer {
         scroll: u16,
     }
@@ -622,13 +718,9 @@ mod tests {
                 // Run the body through our syntax highlighter
                 let mut text = format_json_response(&resp.body);
 
-                // Status and time above the body, then a blank line. Each is its own `Line`: a
-                // `\n` inside one `Line` does not break it.
-                let meta = [
-                    Line::from(format!("Status: {}", resp.status_code)),
-                    Line::from(format!("Time: {}ms", resp.duration_ms)),
-                    Line::raw(""),
-                ];
+                // What goes above the body is `head_lines`' choice, not drawing; only the
+                // drawing is under test here, so the spec takes the same lines.
+                let meta = head_lines(false, Some(resp));
                 text.lines.splice(0..0, meta);
 
                 text

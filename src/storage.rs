@@ -251,6 +251,7 @@ mod tests {
 
     fn env(id: &str) -> Environment {
         Environment {
+            accept_invalid_certs: false,
             id: id.to_string(),
             name: format!("env {id}"),
             variables: vec![EnvVariable {
@@ -439,5 +440,21 @@ mod tests {
             .unwrap();
 
         assert_eq!(collection.items.len(), 1);
+    }
+
+    #[test]
+    fn an_environment_saved_before_the_certificate_setting_loads_with_checks_on() {
+        let t = temp_storage();
+        // As saved by a version without `accept_invalid_certs`.
+        let old = br#"{"id":"env_1","name":"Prod","variables":[]}"#;
+        t.storage
+            .environments_tree
+            .insert("env_1", old.to_vec())
+            .unwrap();
+
+        let envs = t.storage.get_all_environments().unwrap();
+
+        assert_eq!(envs.len(), 1);
+        assert!(!envs[0].accept_invalid_certs);
     }
 }

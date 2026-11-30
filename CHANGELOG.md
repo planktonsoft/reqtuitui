@@ -20,9 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - cURL import: the body type follows the Content-Type curl would send (form-urlencoded by default) instead of always JSON.
 
 ### Added
+- The response pane shows every response header (a header sent twice shows twice), the status reason ("200 OK") and the body size.
 - cURL import understands `-G`, `--json`, `-u`, `-A`, `-e`, combined short options (`-sSL`, `-XPOST`), `$'…'` quoting from "Copy as cURL", a shell prompt before the command, and a pipe after it.
 
 ### Changed
+- **TLS certificates are now checked.** Requests used to accept any certificate. To reach a dev server with a self-signed certificate, select its environment in the Environments popup (`Ctrl + E`) and press `c`; the status bar shows in red while the active environment skips checks. Requests with no environment are always checked.
 - cURL import reports options it cannot honour (`@file` data, `-F`, `-T`, `-x`, unknown options) as errors instead of dropping them.
 
 ### Removed
