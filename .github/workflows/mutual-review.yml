@@ -171,7 +171,7 @@ jobs:
             or .author_association == "COLLABORATOR" or .user.login == "github-actions[bot]")'
           gh api "$pr" --jq '{title, body}' > /tmp/pr.json
           gh api "${pr}/reviews?per_page=100" \
-            --jq "[.[] | ${trusted} | select(.body != \"\") | {author: .user.login, state, submitted_at, body}]" \
+            --jq "[.[] | ${trusted} | select((.body // \"\") != \"\") | {author: .user.login, state, submitted_at, body}]" \
             > /tmp/reviews.json
           gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
             --jq "[.[] | ${trusted} | {author: .user.login, created_at, body}]" \
