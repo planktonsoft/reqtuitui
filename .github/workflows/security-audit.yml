@@ -24,6 +24,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # audit-check builds cargo-audit from source when it is missing (~3.5 minutes);
+      # a prebuilt binary on PATH makes it skip that.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: Security Audit
         uses: rustsec/audit-check@v2.0.0
         with:
