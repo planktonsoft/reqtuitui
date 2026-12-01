@@ -1,14 +1,18 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 
+use tui_input::Input;
+
 use crate::formatter::format_json_response;
+use crate::json_filter::{Filter, FilterError};
 use crate::json_tree::JsonTree;
 use crate::models::ApiResponse;
 
@@ -24,6 +28,46 @@ pub struct ResponseViewer {
     tree: Option<Parsed>,
     /// Set when the selection moves, so the next frame scrolls the selected line into view.
     follow_selection: bool,
+    /// The JSONPath filter: kept from one response to the next until the user clears it.
+    filter: Option<Filter>,
+    /// The filter's matches in the last body filtered, kept so frames do not query again.
+    filtered: Option<Filtered>,
+    /// The filter line at the bottom of the pane, while the user types a filter.
+    filter_line: Option<Input>,
+}
+
+/// A filter's matches in one body; `matches` is `None` if the body is not JSON.
+struct Filtered {
+    body: String,
+    query: String,
+    matches: Option<Matches>,
+}
+
+/// A filter's matches as the JSON array text the pane shows in place of the body. Shared,
+/// so each frame takes it without copying the text.
+#[derive(Clone)]
+struct Matches {
+    text: Rc<str>,
+    count: usize,
+}
+
+impl Matches {
+    fn of(value: &serde_json::Value) -> Self {
+        Self {
+            text: value.to_string().into(),
+            count: value.as_array().map_or(0, Vec::len),
+        }
+    }
+}
+
+/// What the filter line did, for the status line.
+#[derive(Debug, PartialEq)]
+pub enum FilterChange {
+    /// A filter is on; the text is the query.
+    Applied(String),
+    Cleared,
+    /// The line closed and the filter, if any, stayed as it was.
+    Kept,
 }
 
 /// How the response body is shown.
@@ -324,14 +368,75 @@ fn border_style(focused: bool) -> Style {
     }
 }
 
-/// The pane's title: which view, and the keys that work in it.
-fn title(view: View, focused: bool) -> &'static str {
+/// The pane's title: which view, the filter if one is on, and the keys that work there. The
+/// filter comes before the keys so a narrow pane still shows it.
+fn title(view: View, focused: bool, filter: Option<String>) -> String {
+    let (name, keys) = title_parts(view, focused);
+    format!(" {name} {}{keys} ", filter.unwrap_or_default())
+}
+
+/// The title's view name and its keys.
+fn title_parts(view: View, focused: bool) -> (&'static str, &'static str) {
     match (focused, view) {
-        (false, View::Raw) => " Response (PgUp/PgDn to scroll | Ctrl+C to copy) ",
-        (false, View::Tree) => " Response tree (Tab here to move and fold | Ctrl+C to copy) ",
-        (true, View::Raw) => " Response (j/k scroll | t tree view | Ctrl+C to copy) ",
-        (true, View::Tree) => " Response tree (j/k move | Enter fold | t raw text) ",
+        (false, View::Raw) => ("Response", "(PgUp/PgDn to scroll | Ctrl+C to copy)"),
+        (false, View::Tree) => (
+            "Response tree",
+            "(Tab here to move and fold | Ctrl+C to copy)",
+        ),
+        (true, View::Raw) => (
+            "Response",
+            "(j/k scroll | t tree | / filter | Ctrl+C to copy)",
+        ),
+        (true, View::Tree) => (
+            "Response tree",
+            "(j/k move | Enter fold | t raw | / filter)",
+        ),
     }
+}
+
+/// The matches of `filter` in `body`, from `cache` when it holds this same body and query.
+fn filter_cached(cache: &mut Option<Filtered>, filter: &Filter, body: &str) -> Option<Matches> {
+    if cache
+        .as_ref()
+        .is_some_and(|cached| cached.body != body || cached.query != filter.text())
+    {
+        *cache = None;
+    }
+    cache
+        .get_or_insert_with(|| Filtered {
+            body: body.to_string(),
+            query: filter.text().to_string(),
+            matches: filter.apply(body).as_ref().map(Matches::of),
+        })
+        .matches
+        .clone()
+}
+
+/// The title's note on the filter `query`: how many matches it has in the response shown, or
+/// that the body is not JSON and so is shown unfiltered; just the query with no response.
+fn filter_note(query: &str, response: Option<&ApiResponse>, matches: Option<&Matches>) -> String {
+    match (response, matches.map(|matches| matches.count)) {
+        (None, _) => format!("[{query}] "),
+        (Some(_), Some(1)) => format!("[{query}: 1 match] "),
+        (Some(_), Some(n)) => format!("[{query}: {n} matches] "),
+        (Some(_), None) => format!("[{query}: not JSON, unfiltered] "),
+    }
+}
+
+/// The filter line's text and where its cursor goes, scrolled so the cursor stays in
+/// `width` columns: a `/` prompt, then the query.
+fn filter_line_view(input: &Input, width: u16) -> (String, u16) {
+    // One column for the prompt and one for the cursor after the last character.
+    let room = usize::from(width.saturating_sub(2));
+    // `visual_scroll` counts columns and `skip` counts characters; they agree for the
+    // one-column characters JSONPath is written in.
+    let scroll = input.visual_scroll(room);
+    let text = format!(
+        "/{}",
+        input.value().chars().skip(scroll).collect::<String>()
+    );
+    let cursor = 1 + input.visual_cursor().saturating_sub(scroll);
+    (text, u16::try_from(cursor).unwrap_or(u16::MAX))
 }
 
 impl ResponseViewer {
@@ -342,17 +447,21 @@ impl ResponseViewer {
             view: View::Raw,
             tree: None,
             follow_selection: false,
+            filter: None,
+            filtered: None,
+            filter_line: None,
         }
     }
 
-    /// Switches between raw text and the JSON tree of `body`. A body that is not JSON
-    /// stays raw text.
+    /// Switches between raw text and the JSON tree of the response `body`, or of the filter's
+    /// matches in it. A body that is not JSON stays raw text.
     pub fn toggle_view(&mut self, body: &str) -> ViewSwitch {
         if self.view == View::Tree {
             self.view = View::Raw;
             return ViewSwitch::ToRaw;
         }
-        if self.tree_for(body).is_none() {
+        let shown = self.matches_in(body).map(|matches| matches.text);
+        if self.tree_for(shown.as_deref().unwrap_or(body)).is_none() {
             return ViewSwitch::NotJson;
         }
         self.view = View::Tree;
@@ -389,8 +498,8 @@ impl ResponseViewer {
     /// a different request's response picked in the sidebar: the old scroll offset belonged
     /// to the other body. The first body drawn keeps its offset. Checked before the caches
     /// take the new body in.
-    fn start_at_top_if_new(&mut self, response: Option<&ApiResponse>) {
-        let Some(body) = response.map(|resp| resp.body.as_str()) else {
+    fn start_at_top_if_new(&mut self, body: Option<&str>) {
+        let Some(body) = body else {
             return;
         };
         let raw = self.highlighted.as_ref().map(|h| h.body.as_str());
@@ -402,10 +511,60 @@ impl ResponseViewer {
         }
     }
 
-    /// Whether this frame draws `response` as a tree: in tree view, if it is JSON. A body
-    /// that is not JSON is drawn as raw text, and the title says raw.
-    fn shows_tree(&mut self, response: Option<&ApiResponse>) -> bool {
-        self.view == View::Tree && response.is_some_and(|resp| self.tree_for(&resp.body).is_some())
+    /// Whether this frame draws `body` as a tree: in tree view, if it is JSON. A body that
+    /// is not JSON is drawn as raw text, and the title says raw.
+    fn shows_tree(&mut self, body: Option<&str>) -> bool {
+        self.view == View::Tree && body.is_some_and(|body| self.tree_for(body).is_some())
+    }
+
+    /// Opens the filter line, holding the filter that is on so it can be edited.
+    pub fn open_filter_line(&mut self) {
+        let text = self.filter.as_ref().map_or("", |filter| filter.text());
+        self.filter_line = Some(Input::new(text.to_string()));
+    }
+
+    /// Whether the filter line is open, taking the keys.
+    pub fn is_filtering(&self) -> bool {
+        self.filter_line.is_some()
+    }
+
+    /// The filter line, while it is open.
+    pub fn filter_line(&mut self) -> Option<&mut Input> {
+        self.filter_line.as_mut()
+    }
+
+    /// Applies the query on the filter line and closes it; an empty line clears the filter.
+    /// A query that is not valid JSONPath leaves the line open with its text, and the filter
+    /// as it was.
+    pub fn apply_filter_line(&mut self) -> Result<FilterChange, FilterError> {
+        let query = self.filter_line.as_ref().map_or("", Input::value).trim();
+        let filter = match query {
+            "" => None,
+            query => Some(Filter::parse(query)?),
+        };
+        self.filter_line = None;
+        let change = match &filter {
+            Some(filter) => FilterChange::Applied(filter.text().to_string()),
+            None => FilterChange::Cleared,
+        };
+        self.filter = filter;
+        Ok(change)
+    }
+
+    /// Closes the filter line without applying it; an empty line clears the filter.
+    pub fn cancel_filter_line(&mut self) -> FilterChange {
+        let line = self.filter_line.take();
+        match line.is_some_and(|line| line.value().trim().is_empty()) {
+            true if self.filter.take().is_some() => FilterChange::Cleared,
+            _ => FilterChange::Kept,
+        }
+    }
+
+    /// The filter's matches in the response `body`, or `None` when no filter is on or the
+    /// body is not JSON: then the pane shows the body itself.
+    fn matches_in(&mut self, body: &str) -> Option<Matches> {
+        let filter = self.filter.as_ref()?;
+        filter_cached(&mut self.filtered, filter, body)
     }
 
     /// Scrolls raw text by `delta` rows, up when negative. `render` clamps the result.
@@ -444,6 +603,22 @@ impl ResponseViewer {
         self.scroll = 0;
     }
 
+    /// Draws the filter line, while it is open, on the bottom row of `inner`, with the cursor
+    /// in it when the pane is focused; returns the rows left above it for the body.
+    fn render_filter_line(&self, f: &mut Frame, inner: Rect, focused: bool) -> Rect {
+        let Some(input) = self.filter_line.as_ref().filter(|_| inner.height > 0) else {
+            return inner;
+        };
+        let [body, line] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+        let (text, cursor) = filter_line_view(input, line.width);
+        f.render_widget(Paragraph::new(text), line);
+        if focused {
+            f.set_cursor_position((line.x + cursor, line.y));
+        }
+        body
+    }
+
     /// Draws the pane. `focused` marks it as the pane that takes keys: a yellow border and a
     /// title naming the keys that work there.
     pub fn render(
@@ -455,14 +630,25 @@ impl ResponseViewer {
         focused: bool,
     ) {
         let response = active_response.filter(|_| !is_loading);
-        self.start_at_top_if_new(response);
-        let as_tree = self.shows_tree(response);
+        let matches = response.and_then(|resp| self.matches_in(&resp.body));
+        let body = matches
+            .as_ref()
+            .map(|matches| &*matches.text)
+            .or(response.map(|resp| resp.body.as_str()));
+        self.start_at_top_if_new(body);
+        let as_tree = self.shows_tree(body);
         let view = if as_tree { View::Tree } else { View::Raw };
+        let note = self
+            .filter
+            .as_ref()
+            .map(|filter| filter_note(filter.text(), response, matches.as_ref()));
         let block = Block::default()
-            .title(title(view, focused))
+            .title(title(view, focused, note))
             .borders(Borders::ALL)
             .border_style(border_style(focused));
         let inner = block.inner(area);
+        f.render_widget(block, area);
+        let inner = self.render_filter_line(f, inner, focused);
 
         let head = head_lines(is_loading, active_response);
         let head_rows: usize = head
@@ -470,17 +656,13 @@ impl ResponseViewer {
             .map(|l| wrapped_rows(l.clone(), inner.width))
             .sum();
         let tree = self.tree.as_mut().and_then(|parsed| parsed.tree.as_mut());
-        let (body, selected) = match (as_tree, tree, response) {
+        let (body, selected) = match (as_tree, tree, body) {
             (true, Some(tree), _) => {
                 let selected = tree.tree.selected();
                 (Some(tree.at_width(inner.width)), Some(selected))
             }
-            (_, _, Some(resp)) => (
-                Some(highlight_cached(
-                    &mut self.highlighted,
-                    &resp.body,
-                    inner.width,
-                )),
+            (_, _, Some(body)) => (
+                Some(highlight_cached(&mut self.highlighted, body, inner.width)),
                 None,
             ),
             _ => (None, None),
@@ -497,9 +679,8 @@ impl ResponseViewer {
         let (text, top) = window(head, head_rows, body, selected, self.scroll, inner.height);
         let paragraph = Paragraph::new(text)
             .wrap(Wrap { trim: false })
-            .scroll((top, 0))
-            .block(block);
-        f.render_widget(paragraph, area);
+            .scroll((top, 0));
+        f.render_widget(paragraph, inner);
 
         // One scrollbar position per scroll offset, so the thumb reaches the end exactly when
         // the last row is shown.
@@ -699,6 +880,229 @@ mod tests {
     }
 
     const NESTED: &str = r#"{"a":{"b":{"c":1}},"list":[1,2,3],"s":"x"}"#;
+
+    const PEOPLE: &str = r#"{"items":[{"name":"Ann"},{"name":"Bo"}]}"#;
+
+    /// Types `query` on the filter line and presses Enter.
+    fn filter(viewer: &mut ResponseViewer, query: &str) -> Result<FilterChange, FilterError> {
+        viewer.open_filter_line();
+        *viewer.filter_line().unwrap() = Input::new(query.to_string());
+        viewer.apply_filter_line()
+    }
+
+    #[test]
+    fn a_filter_shows_its_matches_as_one_array_and_counts_them_in_the_title() {
+        let mut viewer = ResponseViewer::new();
+        assert_eq!(
+            filter(&mut viewer, " $.items[*].name ").unwrap(),
+            FilterChange::Applied("$.items[*].name".to_string())
+        );
+
+        let rows = draw(&mut viewer, PEOPLE, 60, 12);
+        assert!(
+            rows[0].contains("[$.items[*].name: 2 matches]"),
+            "{rows:#?}"
+        );
+        // Head (status, time, blank) is rows 1-3; the pretty-printed array starts at row 4.
+        let body: Vec<&str> = rows[4..8]
+            .iter()
+            .map(|r| r.trim_matches(|c: char| c.is_whitespace() || "│█║".contains(c)))
+            .collect();
+        assert_eq!(body, ["[", "\"Ann\",", "\"Bo\"", "]"], "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("items\":")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_tree_view_shows_the_matches_too() {
+        let mut viewer = ResponseViewer::new();
+        filter(&mut viewer, "$.items[*].name").unwrap();
+        assert_eq!(viewer.toggle_view(PEOPLE), ViewSwitch::ToTree);
+
+        let (rows, styles) = draw_focused(&mut viewer, PEOPLE, true, (70, 12));
+        assert!(
+            rows[0].contains("Response tree [$.items[*].name: 2 matches] (j/k move"),
+            "{rows:#?}"
+        );
+        // The tree of the matches, its first line selected.
+        assert_eq!(rows[4].split_whitespace().next(), Some("│["), "{rows:#?}");
+        assert!(styles[4].add_modifier.contains(Modifier::REVERSED));
+        assert!(rows[5].contains("\"Ann\""), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_filter_stays_on_for_the_next_response_and_skips_a_body_that_is_not_json() {
+        let mut viewer = ResponseViewer::new();
+        filter(&mut viewer, "$.a").unwrap();
+        let rows = draw(&mut viewer, r#"{"a":7}"#, 60, 10);
+        assert!(rows[0].contains("[$.a: 1 match]"), "{rows:#?}");
+        assert!(rows[4].contains('['), "{rows:#?}");
+
+        let rows = draw(&mut viewer, "<html>", 60, 10);
+        assert!(rows[0].contains("[$.a: not JSON, unfiltered]"), "{rows:#?}");
+        assert!(rows[4].contains("<html>"), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_filter_note_names_the_query_and_its_matches() {
+        let resp = response("{}");
+        let count = |count| Matches {
+            text: "[]".into(),
+            count,
+        };
+        assert_eq!(filter_note("$.a", None, Some(&count(3))), "[$.a] ");
+        assert_eq!(
+            filter_note("$.a", Some(&resp), Some(&count(0))),
+            "[$.a: 0 matches] "
+        );
+        assert_eq!(
+            filter_note("$.a", Some(&resp), Some(&count(1))),
+            "[$.a: 1 match] "
+        );
+        assert_eq!(
+            filter_note("$.a", Some(&resp), Some(&count(2))),
+            "[$.a: 2 matches] "
+        );
+        assert_eq!(
+            filter_note("$.a", Some(&resp), None),
+            "[$.a: not JSON, unfiltered] "
+        );
+        assert_eq!(
+            title(View::Raw, false, Some("[$.a] ".to_string())),
+            " Response [$.a] (PgUp/PgDn to scroll | Ctrl+C to copy) "
+        );
+    }
+
+    #[test]
+    fn an_invalid_query_keeps_the_line_and_the_filter_that_was_on() {
+        let mut viewer = ResponseViewer::new();
+        filter(&mut viewer, "$.a").unwrap();
+        let err = filter(&mut viewer, "$.items[").unwrap_err();
+
+        assert!(
+            err.to_string().starts_with(r#"JSONPath "$.items[""#),
+            "{err}"
+        );
+        assert_eq!(viewer.filter_line().unwrap().value(), "$.items[");
+        assert_eq!(viewer.filter.as_ref().unwrap().text(), "$.a");
+    }
+
+    #[test]
+    fn the_line_opens_with_the_filter_that_is_on() {
+        let mut viewer = ResponseViewer::new();
+        viewer.open_filter_line();
+        assert_eq!(viewer.filter_line().unwrap().value(), "");
+        assert_eq!(viewer.cancel_filter_line(), FilterChange::Kept);
+
+        filter(&mut viewer, "$.a").unwrap();
+        viewer.open_filter_line();
+        assert_eq!(viewer.filter_line().unwrap().value(), "$.a");
+    }
+
+    #[test]
+    fn an_empty_line_clears_the_filter_on_enter_or_esc() {
+        let mut viewer = ResponseViewer::new();
+        filter(&mut viewer, "$.a").unwrap();
+        assert_eq!(filter(&mut viewer, "  ").unwrap(), FilterChange::Cleared);
+        assert!(viewer.filter.is_none());
+        assert!(viewer.filter_line().is_none());
+
+        filter(&mut viewer, "$.a").unwrap();
+        viewer.open_filter_line();
+        *viewer.filter_line().unwrap() = Input::default();
+        assert_eq!(viewer.cancel_filter_line(), FilterChange::Cleared);
+        assert!(viewer.filter.is_none());
+    }
+
+    #[test]
+    fn esc_with_text_closes_the_line_and_keeps_the_filter() {
+        let mut viewer = ResponseViewer::new();
+        filter(&mut viewer, "$.a").unwrap();
+        viewer.open_filter_line();
+        *viewer.filter_line().unwrap() = Input::new("$.b".to_string());
+
+        assert_eq!(viewer.cancel_filter_line(), FilterChange::Kept);
+        assert!(viewer.filter_line().is_none());
+        assert_eq!(viewer.filter.as_ref().unwrap().text(), "$.a");
+        assert_eq!(viewer.cancel_filter_line(), FilterChange::Kept);
+    }
+
+    #[test]
+    fn matches_are_queried_once_per_body_and_filter() {
+        let mut viewer = ResponseViewer::new();
+        filter(&mut viewer, "$.a").unwrap();
+        let first = viewer.matches_in(r#"{"a":1}"#).unwrap();
+        let again = viewer.matches_in(r#"{"a":1}"#).unwrap();
+        assert!(Rc::ptr_eq(&first.text, &again.text));
+
+        let other_body = viewer.matches_in(r#"{"a":2}"#).unwrap();
+        assert_eq!(&*other_body.text, "[2]");
+        filter(&mut viewer, "$.b").unwrap();
+        assert_eq!(&*viewer.matches_in(r#"{"a":2}"#).unwrap().text, "[]");
+    }
+
+    /// Draws `viewer` focused or not; returns its rows and where the cursor is after the
+    /// frame. A frame that puts no cursor leaves it where it started, at (0, 0).
+    fn draw_with_cursor(
+        viewer: &mut ResponseViewer,
+        body: &str,
+        focused: bool,
+        size: (u16, u16),
+    ) -> (Vec<String>, (u16, u16)) {
+        let (width, height) = size;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let resp = response(body);
+        terminal
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp), focused))
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        let cursor = (cursor.x, cursor.y);
+        let buffer = terminal.backend().buffer();
+        let rows = (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        (rows, cursor)
+    }
+
+    #[test]
+    fn the_open_filter_line_is_the_bottom_row_with_the_cursor_after_the_text() {
+        let mut viewer = ResponseViewer::new();
+        viewer.open_filter_line();
+        *viewer.filter_line().unwrap() = Input::new("$.it".to_string());
+        let long = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let (rows, cursor) = draw_with_cursor(&mut viewer, &long, true, (30, 8));
+        assert_eq!(
+            rows[6][..rows[6].len() - "║".len()],
+            *"│/$.it                       ",
+            "{rows:#?}"
+        );
+        assert_eq!(cursor, (6, 6));
+        // The body fills the rows above the line: head rows 1-3, then lines 0 and 1.
+        assert!(rows[5].contains("line 1"), "{rows:#?}");
+
+        let (_, cursor) = draw_with_cursor(&mut viewer, &long, false, (30, 8));
+        assert_eq!(cursor, (0, 0));
+
+        // A pane with no inner rows draws no line.
+        let (rows, cursor) = draw_with_cursor(&mut viewer, &long, true, (30, 2));
+        assert!(!rows.iter().any(|r| r.contains("/$")), "{rows:#?}");
+        assert_eq!(cursor, (0, 0));
+    }
+
+    #[test]
+    fn the_filter_line_scrolls_to_keep_the_cursor_in_view() {
+        let input = Input::new("$.abcdefgh".to_string());
+        assert_eq!(
+            filter_line_view(&input, 20),
+            ("/$.abcdefgh".to_string(), 11)
+        );
+        assert_eq!(filter_line_view(&input, 6), ("/efgh".to_string(), 5));
+        let input = input.with_cursor(3);
+        assert_eq!(filter_line_view(&input, 6), ("/$.abcdefgh".to_string(), 4));
+    }
 
     #[test]
     fn t_switches_a_json_body_to_a_folded_tree_and_back() {

@@ -4,6 +4,7 @@ mod errors;
 mod formatter;
 mod importer;
 mod input;
+mod json_filter;
 mod json_tree;
 mod models;
 mod parser;

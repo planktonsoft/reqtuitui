@@ -80,6 +80,8 @@ When the response pane is focused (`Tab` to it):
 - **`t`**: Switch a JSON response between raw text and a tree. The tree opens with the top two levels unfolded; deeper objects and arrays show as one line, e.g. `"items": [… 12 items]`.
 - **`Up` / `k`** and **`Down` / `j`**: Move the tree's selection (in raw text, scroll by a line)
 - **`Enter` / `Space`**: Fold or unfold the selected object or array (on a closing `}` or `]`, its container)
+- **`/`**: Filter a JSON response with a [JSONPath](https://www.rfc-editor.org/rfc/rfc9535) query, typed on a line at the bottom of the pane. `Enter` applies it; the pane then shows every match, in order, as one JSON array (in the raw or the tree view), and the title shows the query and how many matches it found. The filter stays on for the next responses until you clear it: press `/` again, empty the line, and press `Enter` or `Esc`. `Esc` with text on the line closes it and keeps the filter as it was. A query that is not valid JSONPath leaves the line open and the status line says where it broke. A response that is not JSON is shown unfiltered. `Ctrl + C` still copies the whole response.
+  - Examples: `$.items[*].name`, `$..id`, `$.items[?@.price > 10]`
 - **`Esc`**: Return to the sidebar
 
 #### Environments Popup (`Ctrl + E`)
