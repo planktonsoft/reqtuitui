@@ -3,12 +3,13 @@ use std::ops::Range;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
 
 use crate::formatter::format_json_response;
+use crate::json_tree::JsonTree;
 use crate::models::ApiResponse;
 
 pub struct ResponseViewer {
@@ -17,6 +18,69 @@ pub struct ResponseViewer {
     pub scroll: u16,
     /// The last body shown, kept so frames neither re-highlight nor re-wrap it.
     highlighted: Option<Highlighted>,
+    /// How the body is shown: the user's choice, kept from one response to the next.
+    view: View,
+    /// The JSON tree of the last body shown as a tree, with its folds and selection.
+    tree: Option<TreeBody>,
+    /// Set when the selection moves, so the next frame scrolls the selected line into view.
+    follow_selection: bool,
+}
+
+/// How the response body is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum View {
+    /// Syntax-highlighted text, scrolled by row.
+    Raw,
+    /// A JSON tree whose objects and arrays fold, with a selected line.
+    Tree,
+}
+
+/// What switching the view did, for the status line.
+#[derive(Debug, PartialEq)]
+pub enum ViewSwitch {
+    ToTree,
+    ToRaw,
+    /// The body is not JSON, so it stays raw text.
+    NotJson,
+}
+
+/// A body shown as a tree: the tree, its lines, and their row index at the last width drawn.
+/// The lines and index are rebuilt when a fold changes them.
+struct TreeBody {
+    body: String,
+    tree: JsonTree,
+    text: Text<'static>,
+    rows: Option<RowIndex>,
+}
+
+impl TreeBody {
+    /// `body` as a tree, or `None` if it is not JSON.
+    fn parse(body: &str) -> Option<Self> {
+        let value = serde_json::from_str(body).ok()?;
+        let tree = JsonTree::new(value);
+        Some(Self {
+            body: body.to_string(),
+            text: Text::from(tree.lines()),
+            tree,
+            rows: None,
+        })
+    }
+
+    fn refold(&mut self) {
+        self.text = Text::from(self.tree.lines());
+        self.rows = None;
+    }
+
+    /// The lines and their row index at `width`, building the index if it is stale.
+    fn at_width(&mut self, width: u16) -> (&Text<'static>, &RowIndex) {
+        if self.rows.as_ref().is_some_and(|rows| rows.width != width) {
+            self.rows = None;
+        }
+        let rows = self
+            .rows
+            .get_or_insert_with(|| RowIndex::new(&self.text, width));
+        (&self.text, rows)
+    }
 }
 
 /// A response body, its syntax-highlighted text, and where each of its lines starts once
@@ -183,11 +247,13 @@ fn header_line(name: &str, value: &str) -> Line<'static> {
 
 /// The lines to draw for the rows from `scroll` down `height` rows, and the paragraph
 /// scroll that puts row `scroll` at the top. Only lines in view are passed on, so a frame
-/// costs the same however long the body is.
+/// costs the same however long the body is. The body line `selected`, if any, is drawn
+/// reversed.
 fn window<'a>(
     head: Vec<Line<'a>>,
     head_rows: usize,
     body: Option<(&'a Text<'static>, &RowIndex)>,
+    selected: Option<usize>,
     scroll: u16,
     height: u16,
 ) -> (Text<'a>, u16) {
@@ -201,7 +267,13 @@ fn window<'a>(
         true => (head, scroll),
         false => (Vec::new(), skip),
     };
-    lines.extend(text.lines[range].iter().map(borrow_line));
+    lines.extend(range.map(|i| {
+        let line = borrow_line(&text.lines[i]);
+        match Some(i) == selected {
+            true => line.patch_style(Style::new().add_modifier(Modifier::REVERSED)),
+            false => line,
+        }
+    }));
     (Text::from(lines), u16::try_from(top).unwrap_or(u16::MAX))
 }
 
@@ -211,12 +283,123 @@ fn max_scroll(rows: usize, viewport_rows: u16) -> u16 {
     u16::try_from(rows.saturating_sub(usize::from(viewport_rows))).unwrap_or(u16::MAX)
 }
 
+/// The scroll offset nearest `scroll` that shows rows `top..bottom` in a viewport `height`
+/// rows tall: unchanged if they are already in view. If they do not fit, their top is shown.
+fn scroll_to_show(scroll: u16, top: usize, bottom: usize, height: u16) -> u16 {
+    // The lowest offset that shows the rows puts their bottom at the viewport's bottom, or
+    // their top at its top if they are taller than the viewport; the highest puts their top
+    // at the viewport's top.
+    let lowest = top.min(bottom.saturating_sub(usize::from(height)));
+    let shown = usize::from(scroll).clamp(lowest, top);
+    u16::try_from(shown).unwrap_or(u16::MAX)
+}
+
+/// The scroll offset that keeps the selected body `line` in view, given where the body's lines
+/// start (`rows`) below `head_rows` of head. Unchanged when nothing is selected.
+fn follow(
+    scroll: u16,
+    line: Option<usize>,
+    rows: Option<&RowIndex>,
+    head_rows: usize,
+    height: u16,
+) -> u16 {
+    let (Some(line), Some(rows)) = (line, rows) else {
+        return scroll;
+    };
+    let top = head_rows + rows.starts[line];
+    let bottom = head_rows + rows.starts[line + 1];
+    scroll_to_show(scroll, top, bottom, height)
+}
+
+/// Yellow for the pane that takes keys, as for the other panes.
+fn border_style(focused: bool) -> Style {
+    match focused {
+        true => Style::default().fg(Color::Yellow),
+        false => Style::default(),
+    }
+}
+
+/// The pane's title: which view, and the keys that work in it.
+fn title(view: View, focused: bool) -> &'static str {
+    match (focused, view) {
+        (false, View::Raw) => " Response (PgUp/PgDn to scroll | Ctrl+C to copy) ",
+        (false, View::Tree) => " Response tree (Tab here to move and fold | Ctrl+C to copy) ",
+        (true, View::Raw) => " Response (j/k scroll | t tree view | Ctrl+C to copy) ",
+        (true, View::Tree) => " Response tree (j/k move | Enter fold | t raw text) ",
+    }
+}
+
 impl ResponseViewer {
     pub fn new() -> Self {
         Self {
             scroll: 0,
             highlighted: None,
+            view: View::Raw,
+            tree: None,
+            follow_selection: false,
         }
+    }
+
+    /// Switches between raw text and the JSON tree of `body`. A body that is not JSON
+    /// stays raw text.
+    pub fn toggle_view(&mut self, body: &str) -> ViewSwitch {
+        if self.view == View::Tree {
+            self.view = View::Raw;
+            return ViewSwitch::ToRaw;
+        }
+        if self.tree_for(body).is_none() {
+            return ViewSwitch::NotJson;
+        }
+        self.view = View::Tree;
+        self.follow_selection = true;
+        ViewSwitch::ToTree
+    }
+
+    /// Moves the tree's selection by `delta` lines; in raw text, scrolls by `delta` rows.
+    pub fn move_selection(&mut self, delta: isize) {
+        match (self.view, self.tree.as_mut()) {
+            (View::Tree, Some(tree)) => {
+                tree.tree.move_selection(delta);
+                self.follow_selection = true;
+            }
+            _ => self.scroll_by(delta),
+        }
+    }
+
+    /// Folds or unfolds the selected container in the tree; returns whether anything changed.
+    pub fn toggle_fold(&mut self) -> bool {
+        let Some(tree) = self.tree.as_mut().filter(|_| self.view == View::Tree) else {
+            return false;
+        };
+        let changed = tree.tree.toggle_fold();
+        if changed {
+            tree.refold();
+            self.follow_selection = true;
+        }
+        changed
+    }
+
+    /// Whether this frame draws `response` as a tree: in tree view, if it is JSON. A body
+    /// that is not JSON is drawn as raw text, and the title says raw.
+    fn shows_tree(&mut self, response: Option<&ApiResponse>) -> bool {
+        self.view == View::Tree && response.is_some_and(|resp| self.tree_for(&resp.body).is_some())
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        let amount = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
+        match delta < 0 {
+            true => self.scroll_up(amount),
+            false => self.scroll_down(amount),
+        }
+    }
+
+    /// The tree of `body`, kept if it is the body already shown as a tree, or `None` if the
+    /// body is not JSON. A new body starts with fresh folds and the first line selected.
+    fn tree_for(&mut self, body: &str) -> Option<&mut TreeBody> {
+        if self.tree.as_ref().is_none_or(|tree| tree.body != body) {
+            self.tree = TreeBody::parse(body);
+        }
+        self.tree.as_mut()
     }
 
     pub fn scroll_up(&mut self, amount: u16) {
@@ -231,16 +414,23 @@ impl ResponseViewer {
         self.scroll = 0;
     }
 
+    /// Draws the pane. `focused` marks it as the pane that takes keys: a yellow border and a
+    /// title naming the keys that work there.
     pub fn render(
         &mut self,
         f: &mut Frame,
         area: Rect,
         is_loading: bool,
         active_response: Option<&ApiResponse>,
+        focused: bool,
     ) {
+        let response = active_response.filter(|_| !is_loading);
+        let as_tree = self.shows_tree(response);
+        let view = if as_tree { View::Tree } else { View::Raw };
         let block = Block::default()
-            .title(" Response (PgUp/PgDn to scroll | Ctrl+C to copy) ")
-            .borders(Borders::ALL);
+            .title(title(view, focused))
+            .borders(Borders::ALL)
+            .border_style(border_style(focused));
         let inner = block.inner(area);
 
         let head = head_lines(is_loading, active_response);
@@ -248,15 +438,31 @@ impl ResponseViewer {
             .iter()
             .map(|l| wrapped_rows(l.clone(), inner.width))
             .sum();
-        let body = active_response
-            .filter(|_| !is_loading)
-            .map(|resp| highlight_cached(&mut self.highlighted, &resp.body, inner.width));
+        let (body, selected) = match (as_tree, self.tree.as_mut(), response) {
+            (true, Some(tree), _) => {
+                let selected = tree.tree.selected();
+                (Some(tree.at_width(inner.width)), Some(selected))
+            }
+            (_, _, Some(resp)) => (
+                Some(highlight_cached(
+                    &mut self.highlighted,
+                    &resp.body,
+                    inner.width,
+                )),
+                None,
+            ),
+            _ => (None, None),
+        };
         let body_rows = body.map_or(0, |(_, rows)| rows.rows());
 
+        if std::mem::take(&mut self.follow_selection) {
+            let rows = body.map(|(_, rows)| rows);
+            self.scroll = follow(self.scroll, selected, rows, head_rows, inner.height);
+        }
         let max = max_scroll(head_rows + body_rows, inner.height);
         self.scroll = self.scroll.min(max);
 
-        let (text, top) = window(head, head_rows, body, self.scroll, inner.height);
+        let (text, top) = window(head, head_rows, body, selected, self.scroll, inner.height);
         let paragraph = Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .scroll((top, 0))
@@ -316,7 +522,7 @@ mod tests {
 
         terminal
             .draw(|f| {
-                viewer.render(f, f.area(), true, None);
+                viewer.render(f, f.area(), true, None, false);
             })
             .unwrap();
 
@@ -347,7 +553,7 @@ mod tests {
 
         terminal
             .draw(|f| {
-                viewer.render(f, f.area(), false, None);
+                viewer.render(f, f.area(), false, None, false);
             })
             .unwrap();
 
@@ -386,7 +592,7 @@ mod tests {
 
         terminal
             .draw(|f| {
-                viewer.render(f, f.area(), false, Some(&response));
+                viewer.render(f, f.area(), false, Some(&response), false);
             })
             .unwrap();
 
@@ -430,12 +636,181 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let resp = response(body);
         terminal
-            .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp), false))
             .unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    /// A frame drawn with the pane focused or not: its rows, and the style of each row's first
+    /// body cell (column 1, inside the border).
+    fn draw_focused(
+        viewer: &mut ResponseViewer,
+        body: &str,
+        focused: bool,
+        size: (u16, u16),
+    ) -> (Vec<String>, Vec<Style>) {
+        let (width, height) = size;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let resp = response(body);
+        terminal
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp), focused))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let styles = (0..height).map(|y| buffer[(1, y)].style()).collect();
+        (rows, styles)
+    }
+
+    const NESTED: &str = r#"{"a":{"b":{"c":1}},"list":[1,2,3],"s":"x"}"#;
+
+    #[test]
+    fn t_switches_a_json_body_to_a_folded_tree_and_back() {
+        let mut viewer = ResponseViewer::new();
+        assert_eq!(viewer.toggle_view(NESTED), ViewSwitch::ToTree);
+
+        let (rows, _) = draw_focused(&mut viewer, NESTED, true, (50, 16));
+        assert!(rows[0].contains("Response tree (j/k move"), "{rows:#?}");
+        // Head (status, time, blank) is rows 1-3; the tree starts at row 4.
+        assert_eq!(rows[4].split_whitespace().next(), Some("│{"), "{rows:#?}");
+        assert!(rows[6].contains("\"b\": {… 1 key}"), "{rows:#?}");
+
+        assert_eq!(viewer.toggle_view(NESTED), ViewSwitch::ToRaw);
+        let (rows, _) = draw_focused(&mut viewer, NESTED, true, (50, 16));
+        assert!(
+            rows[0].contains("Response (j/k scroll | t tree"),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_stays_raw() {
+        let mut viewer = ResponseViewer::new();
+        assert_eq!(viewer.toggle_view("<html>"), ViewSwitch::NotJson);
+        assert_eq!(viewer.view, View::Raw);
+    }
+
+    #[test]
+    fn the_selected_line_is_drawn_reversed_and_moves_with_j() {
+        let mut viewer = ResponseViewer::new();
+        viewer.toggle_view(NESTED);
+        let reversed =
+            |styles: &[Style], row: usize| styles[row].add_modifier.contains(Modifier::REVERSED);
+
+        let (_, styles) = draw_focused(&mut viewer, NESTED, true, (50, 16));
+        assert!(reversed(&styles, 4) && !reversed(&styles, 5));
+
+        viewer.move_selection(1);
+        let (_, styles) = draw_focused(&mut viewer, NESTED, true, (50, 16));
+        assert!(!reversed(&styles, 4) && reversed(&styles, 5));
+    }
+
+    #[test]
+    fn enter_folds_the_selected_container() {
+        let mut viewer = ResponseViewer::new();
+        viewer.toggle_view(NESTED);
+        viewer.move_selection(1); // "a": {
+        assert!(viewer.toggle_fold());
+
+        let (rows, _) = draw_focused(&mut viewer, NESTED, true, (50, 16));
+        assert!(rows[5].contains("\"a\": {… 1 key},"), "{rows:#?}");
+        assert!(rows[6].contains("\"list\": ["), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_pane_scrolls_to_keep_the_selection_in_view() {
+        let body = serde_json::to_string(&(0..40).collect::<Vec<_>>()).unwrap();
+        let mut viewer = ResponseViewer::new();
+        viewer.toggle_view(&body);
+        draw_focused(&mut viewer, &body, true, (30, 12));
+
+        viewer.move_selection(30); // the line "  29,"
+        let (rows, styles) = draw_focused(&mut viewer, &body, true, (30, 12));
+        let shown = (0..12).find(|&y| styles[y].add_modifier.contains(Modifier::REVERSED));
+        let shown = shown.expect("the selected line is on screen");
+        assert!(rows[shown].contains("29,"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_new_response_gets_a_fresh_tree_and_non_json_falls_back_to_raw() {
+        let mut viewer = ResponseViewer::new();
+        viewer.toggle_view(NESTED);
+        viewer.move_selection(3);
+        draw_focused(&mut viewer, NESTED, true, (50, 16));
+
+        let (_, styles) = draw_focused(&mut viewer, "[1,2]", true, (50, 16));
+        assert!(
+            styles[4].add_modifier.contains(Modifier::REVERSED),
+            "first line selected"
+        );
+
+        let (rows, _) = draw_focused(&mut viewer, "plain text", true, (50, 16));
+        assert!(rows[0].contains("Response (j/k scroll"), "{rows:#?}");
+        assert!(rows[4].contains("plain text"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_focused_pane_has_a_yellow_border() {
+        let mut viewer = ResponseViewer::new();
+        let (_, focused) = draw_focused(&mut viewer, "{}", true, (30, 8));
+        let (_, unfocused) = draw_focused(&mut viewer, "{}", false, (30, 8));
+        let border = |styles: &[Style]| styles[0].fg; // row 0, column 1: the top border
+        assert_eq!(border(&focused), Some(Color::Yellow));
+        assert_ne!(border(&unfocused), Some(Color::Yellow));
+    }
+
+    #[test]
+    fn j_and_k_scroll_raw_text_by_a_row() {
+        let mut viewer = ResponseViewer::new();
+        viewer.move_selection(3);
+        assert_eq!(viewer.scroll, 3);
+        viewer.move_selection(-5);
+        assert_eq!(viewer.scroll, 0);
+        assert!(!viewer.toggle_fold(), "nothing folds in raw text");
+    }
+
+    #[test]
+    fn follow_puts_the_selected_line_inside_the_viewport_below_the_head() {
+        // Ten one-row lines below a 3-row head, in a 5-row viewport.
+        let rows = index(&(0..=10).collect::<Vec<_>>());
+        // Line 8 is screen row 11: scrolled so it is the bottom row of the viewport.
+        assert_eq!(follow(0, Some(8), Some(&rows), 3, 5), 7);
+        // Line 1 is screen row 4: scrolled back up to it.
+        assert_eq!(follow(9, Some(1), Some(&rows), 3, 5), 4);
+        assert_eq!(follow(6, None, Some(&rows), 3, 5), 6, "nothing selected");
+    }
+
+    #[test]
+    fn the_tree_rewraps_when_the_pane_gets_narrower() {
+        let body = format!(r#"{{"k":"{}"}}"#, "word ".repeat(30));
+        let mut viewer = ResponseViewer::new();
+        viewer.toggle_view(&body);
+        draw_focused(&mut viewer, &body, true, (80, 10));
+
+        viewer.scroll_down(u16::MAX);
+        let (rows, _) = draw_focused(&mut viewer, &body, true, (20, 10));
+        // The closing `}` is the tree's last line; scrolled to the end it is on screen.
+        assert!(
+            rows.iter()
+                .any(|r| r.split_whitespace().next() == Some("│}")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn scroll_to_show_moves_only_as_far_as_needed() {
+        assert_eq!(scroll_to_show(5, 6, 7, 10), 5, "already in view");
+        assert_eq!(scroll_to_show(5, 2, 3, 10), 2, "above: its top at the top");
+        assert_eq!(
+            scroll_to_show(5, 20, 21, 10),
+            11,
+            "below: its bottom at the bottom"
+        );
+        assert_eq!(scroll_to_show(0, 20, 40, 10), 20, "too tall: its top");
     }
 
     fn index(starts: &[usize]) -> RowIndex {
@@ -463,12 +838,12 @@ mod tests {
         let head = || vec![Line::raw("h0"), Line::raw("h1")];
 
         // Scrolled exactly past the 2 head rows: only body lines, from the top.
-        let (shown, top) = window(head(), 2, Some((&text, &rows)), 2, 5);
+        let (shown, top) = window(head(), 2, Some((&text, &rows)), None, 2, 5);
         assert_eq!(shown.lines.len(), 2);
         assert_eq!(top, 0);
 
         // One row into the head: the head is kept, scrolled by one row.
-        let (shown, top) = window(head(), 2, Some((&text, &rows)), 1, 5);
+        let (shown, top) = window(head(), 2, Some((&text, &rows)), None, 1, 5);
         assert_eq!(shown.lines.len(), 4);
         assert_eq!(top, 1);
     }
@@ -516,7 +891,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
         let mut viewer = ResponseViewer::new();
         terminal
-            .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp), false))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let rows: Vec<String> = (0..14)
@@ -679,12 +1054,12 @@ mod tests {
             let mut viewer = ResponseViewer::new();
             viewer.scroll_down(scroll);
             terminal
-                .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+                .draw(|f| viewer.render(f, f.area(), false, Some(&resp), false))
                 .unwrap(); // warm up
             let start = Instant::now();
             for _ in 0..frames {
                 terminal
-                    .draw(|f| viewer.render(f, f.area(), false, Some(&resp)))
+                    .draw(|f| viewer.render(f, f.area(), false, Some(&resp), false))
                     .unwrap();
             }
             eprintln!(
@@ -801,7 +1176,7 @@ mod tests {
                     viewer.scroll_down(amount);
                     spec.scroll = spec.scroll.saturating_add(amount);
                 }
-                let got = frames(&mut |f, r| viewer.render(f, f.area(), false, Some(r)), &resp, *width, *height);
+                let got = frames(&mut |f, r| viewer.render(f, f.area(), false, Some(r), false), &resp, *width, *height);
                 let want = frames(&mut |f, r| spec.render(f, f.area(), false, Some(r)), &resp, *width, *height);
                 prop_assert_eq!(got, want);
                 prop_assert_eq!(viewer.scroll, spec.scroll);

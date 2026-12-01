@@ -49,7 +49,7 @@ reqtuitui
 `reqtuitui` is heavily keyboard-driven. Here are the primary shortcuts to navigate and use the application efficiently:
 
 #### Global Shortcuts
-- **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body)
+- **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body -> Response)
 - **`Ctrl + N`**: Create a new request
 - **`Ctrl + F`**: Create a new folder
 - **`Ctrl + S`**: Save the current request/collection (or save within the Cookie Jar popup)
@@ -74,6 +74,13 @@ When the sidebar is focused:
 - **`e`**: Edit the URL of the selected request
 - **`Delete` / `Backspace`**: Delete the selected item
 - **`q`**: Quit application
+
+#### Response Pane
+When the response pane is focused (`Tab` to it):
+- **`t`**: Switch a JSON response between raw text and a tree. The tree opens with the top two levels unfolded; deeper objects and arrays show as one line, e.g. `"items": [… 12 items]`.
+- **`Up` / `k`** and **`Down` / `j`**: Move the tree's selection (in raw text, scroll by a line)
+- **`Enter` / `Space`**: Fold or unfold the selected object or array (on a closing `}` or `]`, its container)
+- **`Esc`**: Return to the sidebar
 
 #### Environments Popup (`Ctrl + E`)
 - **`Up` / `k`** and **`Down` / `j`**: Move selection ("No Environment" is the first row)

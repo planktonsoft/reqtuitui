@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The response pane can show a JSON response as a tree: `Tab` to the pane and press `t`. Objects and arrays fold with `Enter` or `Space`, `j`/`k` move the selection, and the top two levels start unfolded. Raw text stays the default view.
+
 ## [0.3.0] - 2026-11-30
 
 ### Fixed
