@@ -21,12 +21,14 @@ pub struct VisibleNode {
     pub node_type: NodeType,
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Focus {
     Sidebar,
     UrlBar,
     HeadersEditor,
     BodyEditor,
+    /// The response pane, where keys move and fold the JSON tree.
+    Response,
 }
 
 pub enum CurrentScreen {

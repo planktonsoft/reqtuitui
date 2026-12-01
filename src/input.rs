@@ -16,6 +16,7 @@ use crate::importer;
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
+use crate::response_viewer::ViewSwitch;
 use crate::vim::{VimMode, apply_vim_style, handle_vim_key};
 
 // -----------------------------------------
@@ -179,7 +180,39 @@ pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Focus::Sidebar => sidebar_key(app, key),
         Focus::UrlBar => url_bar_key(app, key),
         Focus::HeadersEditor | Focus::BodyEditor => editor_key(app, key),
+        Focus::Response => response_key(app, key),
     }
+}
+
+/// Keys in the response pane: `j`/`k` or the arrows move the tree's selection (or scroll raw
+/// text by a row), `Enter` or `Space` folds and unfolds, `t` switches between the tree and
+/// raw text, and `Esc` returns to the sidebar.
+fn response_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => app.response_viewer.move_selection(1),
+        KeyCode::Up | KeyCode::Char('k') => app.response_viewer.move_selection(-1),
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            app.response_viewer.toggle_fold();
+        }
+        KeyCode::Char('t') => switch_response_view(app),
+        KeyCode::Esc => app.focus = Focus::Sidebar,
+        _ => {}
+    }
+    vec![]
+}
+
+/// `t` in the response pane, with the outcome in the status line.
+fn switch_response_view(app: &mut App) {
+    let Some(response) = &app.active_response else {
+        set_status(app, "⚠️ No response to show as a tree.");
+        return;
+    };
+    let message = match app.response_viewer.toggle_view(&response.body) {
+        ViewSwitch::ToTree => "🌳 Tree view: j/k move, Enter folds, t for raw text",
+        ViewSwitch::ToRaw => "📄 Raw text view",
+        ViewSwitch::NotJson => "⚠️ Not JSON: the response stays as raw text.",
+    };
+    set_status(app, message);
 }
 
 fn is_ctrl(key: KeyEvent, c: char) -> bool {
@@ -457,7 +490,8 @@ fn next_focus(focus: &Focus) -> Focus {
         Focus::Sidebar => Focus::UrlBar,
         Focus::UrlBar => Focus::HeadersEditor,
         Focus::HeadersEditor => Focus::BodyEditor,
-        Focus::BodyEditor => Focus::Sidebar,
+        Focus::BodyEditor => Focus::Response,
+        Focus::Response => Focus::Sidebar,
     }
 }
 
@@ -1464,13 +1498,91 @@ mod tests {
         let mut app = app();
         app.zoom_editor_open = true;
         let mut seen = vec![];
-        for _ in 0..4 {
+        for _ in 0..5 {
             step(&mut app, key(KeyCode::Tab));
-            seen.push(format!("{:?}", matches!(app.focus, Focus::Sidebar)));
+            seen.push(format!("{:?}", app.focus));
             assert!(!app.zoom_editor_open);
         }
+        assert_eq!(
+            seen,
+            [
+                "UrlBar",
+                "HeadersEditor",
+                "BodyEditor",
+                "Response",
+                "Sidebar"
+            ]
+        );
+    }
+
+    #[test]
+    fn t_in_the_response_pane_switches_to_the_tree_and_reports_it() {
+        let mut app = app();
+        app.focus = Focus::Response;
+
+        step(&mut app, ch('t'));
+        assert_eq!(status(&app), "⚠️ No response to show as a tree.");
+
+        app.active_response = Some(response("<html>", &[]));
+        step(&mut app, ch('t'));
+        assert_eq!(status(&app), "⚠️ Not JSON: the response stays as raw text.");
+
+        app.active_response = Some(response(r#"{"a":1}"#, &[]));
+        step(&mut app, ch('t'));
+        assert_eq!(
+            status(&app),
+            "🌳 Tree view: j/k move, Enter folds, t for raw text"
+        );
+        step(&mut app, ch('t'));
+        assert_eq!(status(&app), "📄 Raw text view");
+    }
+
+    #[test]
+    fn response_pane_keys_move_fold_and_leave() {
+        let mut app = app();
+        app.focus = Focus::Response;
+        // Raw text: j/k scroll by a row.
+        step(&mut app, ch('j'));
+        step(&mut app, key(KeyCode::Down));
+        assert_eq!(app.response_viewer.scroll, 2);
+        step(&mut app, key(KeyCode::Up));
+        step(&mut app, ch('k'));
+        assert_eq!(app.response_viewer.scroll, 0);
+        step(&mut app, key(KeyCode::Esc));
         assert!(app.focus == Focus::Sidebar);
-        assert_eq!(seen, ["false", "false", "false", "true"]);
+    }
+
+    /// The response pane's body as drawn, one string per row.
+    fn response_pane(app: &mut App) -> Vec<String> {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        let response = app.active_response.clone();
+        terminal
+            .draw(|f| {
+                app.response_viewer
+                    .render(f, f.area(), false, response.as_ref(), true)
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..10)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn enter_and_space_fold_the_selected_tree_line() {
+        let mut app = app();
+        app.focus = Focus::Response;
+        app.active_response = Some(response(r#"{"a":1}"#, &[]));
+        step(&mut app, ch('t'));
+        response_pane(&mut app);
+
+        for (k, folded) in [(key(KeyCode::Enter), true), (ch(' '), false)] {
+            assert!(step(&mut app, k).is_empty());
+            let rows = response_pane(&mut app);
+            let root = rows.iter().any(|r| r.contains("{… 1 key}"));
+            assert_eq!(root, folded, "{rows:#?}");
+        }
     }
 
     #[test]

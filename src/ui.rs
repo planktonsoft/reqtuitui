@@ -459,8 +459,13 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
     f.render_widget(&app.body_input, chunks[2]);
 
     // Bottom: Response Area
-    app.response_viewer
-        .render(f, chunks[3], app.is_loading, app.active_response.as_ref());
+    app.response_viewer.render(
+        f,
+        chunks[3],
+        app.is_loading,
+        app.active_response.as_ref(),
+        app.focus == Focus::Response,
+    );
 }
 
 /// The instructions shown when a folder is selected.
@@ -748,5 +753,14 @@ mod tests {
             );
             assert_eq!(bg, Color::Blue);
         }
+    }
+
+    #[test]
+    fn the_response_pane_shows_its_keys_only_when_focused() {
+        let mut app = sample_app();
+        app.focus = Focus::Response;
+        assert!(draw(&mut app).contains("j/k scroll | t tree"));
+        app.focus = Focus::Sidebar;
+        assert!(!draw(&mut app).contains("j/k scroll | t tree"));
     }
 }

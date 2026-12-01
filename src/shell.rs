@@ -500,8 +500,11 @@ mod tests {
             None,
             Some(key(KeyCode::Char('n'), KeyModifiers::CONTROL)),
         ];
+        // Running out of keys is an error, so a `q` that stops quitting fails the test
+        // instead of looping forever.
         run(&mut terminal, &mut app, &shell, &mut messages, || {
-            Ok(keys.pop().flatten())
+            keys.pop()
+                .ok_or_else(|| io::Error::other("the test ran out of keys before the app quit"))
         })
         .await
         .unwrap();
