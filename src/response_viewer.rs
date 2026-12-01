@@ -385,12 +385,11 @@ impl ResponseViewer {
         self.view == View::Tree && response.is_some_and(|resp| self.tree_for(&resp.body).is_some())
     }
 
+    /// Scrolls raw text by `delta` rows, up when negative. `render` clamps the result.
     fn scroll_by(&mut self, delta: isize) {
-        let amount = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
-        match delta < 0 {
-            true => self.scroll_up(amount),
-            false => self.scroll_down(amount),
-        }
+        // Clamped into i16 first, so the cast cannot truncate.
+        let delta = delta.clamp(isize::from(i16::MIN), isize::from(i16::MAX)) as i16;
+        self.scroll = self.scroll.saturating_add_signed(delta);
     }
 
     /// The tree of `body`, kept if it is the body already shown as a tree, or `None` if the
