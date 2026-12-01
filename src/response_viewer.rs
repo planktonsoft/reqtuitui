@@ -20,8 +20,8 @@ pub struct ResponseViewer {
     highlighted: Option<Highlighted>,
     /// How the body is shown: the user's choice, kept from one response to the next.
     view: View,
-    /// The JSON tree of the last body shown as a tree, with its folds and selection.
-    tree: Option<TreeBody>,
+    /// The last body looked at for the tree view, and its tree if it is JSON.
+    tree: Option<Parsed>,
     /// Set when the selection moves, so the next frame scrolls the selected line into view.
     follow_selection: bool,
 }
@@ -44,10 +44,16 @@ pub enum ViewSwitch {
     NotJson,
 }
 
-/// A body shown as a tree: the tree, its lines, and their row index at the last width drawn.
+/// A body looked at for the tree view, and its tree, or `None` if it is not JSON. A body
+/// that is not JSON is remembered too, so it is parsed once, not again on every frame.
+struct Parsed {
+    body: String,
+    tree: Option<TreeBody>,
+}
+
+/// A JSON body's tree: the tree, its lines, and their row index at the last width drawn.
 /// The lines and index are rebuilt when a fold changes them.
 struct TreeBody {
-    body: String,
     tree: JsonTree,
     text: Text<'static>,
     rows: Option<RowIndex>,
@@ -59,7 +65,6 @@ impl TreeBody {
         let value = serde_json::from_str(body).ok()?;
         let tree = JsonTree::new(value);
         Some(Self {
-            body: body.to_string(),
             text: Text::from(tree.lines()),
             tree,
             rows: None,
@@ -357,7 +362,7 @@ impl ResponseViewer {
 
     /// Moves the tree's selection by `delta` lines; in raw text, scrolls by `delta` rows.
     pub fn move_selection(&mut self, delta: isize) {
-        match (self.view, self.tree.as_mut()) {
+        match (self.view, self.parsed_tree()) {
             (View::Tree, Some(tree)) => {
                 tree.tree.move_selection(delta);
                 self.follow_selection = true;
@@ -368,7 +373,8 @@ impl ResponseViewer {
 
     /// Folds or unfolds the selected container in the tree; returns whether anything changed.
     pub fn toggle_fold(&mut self) -> bool {
-        let Some(tree) = self.tree.as_mut().filter(|_| self.view == View::Tree) else {
+        let in_tree_view = self.view == View::Tree;
+        let Some(tree) = self.parsed_tree().filter(|_| in_tree_view) else {
             return false;
         };
         let changed = tree.tree.toggle_fold();
@@ -395,10 +401,18 @@ impl ResponseViewer {
     /// The tree of `body`, kept if it is the body already shown as a tree, or `None` if the
     /// body is not JSON. A new body starts with fresh folds and the first line selected.
     fn tree_for(&mut self, body: &str) -> Option<&mut TreeBody> {
-        if self.tree.as_ref().is_none_or(|tree| tree.body != body) {
-            self.tree = TreeBody::parse(body);
+        if self.tree.as_ref().is_none_or(|parsed| parsed.body != body) {
+            self.tree = Some(Parsed {
+                body: body.to_string(),
+                tree: TreeBody::parse(body),
+            });
         }
-        self.tree.as_mut()
+        self.parsed_tree()
+    }
+
+    /// The tree of the body last looked at, if it was JSON.
+    fn parsed_tree(&mut self) -> Option<&mut TreeBody> {
+        self.tree.as_mut().and_then(|parsed| parsed.tree.as_mut())
     }
 
     pub fn scroll_up(&mut self, amount: u16) {
@@ -437,7 +451,8 @@ impl ResponseViewer {
             .iter()
             .map(|l| wrapped_rows(l.clone(), inner.width))
             .sum();
-        let (body, selected) = match (as_tree, self.tree.as_mut(), response) {
+        let tree = self.tree.as_mut().and_then(|parsed| parsed.tree.as_mut());
+        let (body, selected) = match (as_tree, tree, response) {
             (true, Some(tree), _) => {
                 let selected = tree.tree.selected();
                 (Some(tree.at_width(inner.width)), Some(selected))
@@ -750,6 +765,28 @@ mod tests {
         let (rows, _) = draw_focused(&mut viewer, "plain text", true, (50, 16));
         assert!(rows[0].contains("Response (j/k scroll"), "{rows:#?}");
         assert!(rows[4].contains("plain text"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_is_parsed_once_not_every_frame() {
+        let mut viewer = ResponseViewer::new();
+        viewer.toggle_view(NESTED);
+        draw_focused(&mut viewer, "plain text", true, (50, 16));
+        let parsed = viewer.tree.as_ref().expect("the attempt is remembered");
+        assert_eq!(parsed.body, "plain text");
+        assert!(parsed.tree.is_none());
+        // A re-parse would store a freshly allocated copy of the body; it is still the
+        // first one.
+        let first = parsed.body.as_ptr();
+
+        draw_focused(&mut viewer, "plain text", true, (50, 16));
+        assert_eq!(viewer.tree.as_ref().unwrap().body.as_ptr(), first);
+
+        let (rows, _) = draw_focused(&mut viewer, NESTED, true, (50, 16));
+        assert!(
+            rows[0].contains("Response tree"),
+            "a JSON body is a tree again"
+        );
     }
 
     #[test]
