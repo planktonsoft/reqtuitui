@@ -108,7 +108,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: coverage
+          shared-key: gates
 
       - name: Install cargo-llvm-cov and cargo-crap
         uses: taiki-e/install-action@v2
