@@ -385,6 +385,23 @@ impl ResponseViewer {
         changed
     }
 
+    /// Starts at the top when the pane switches from a body it has drawn to another, such as
+    /// a different request's response picked in the sidebar: the old scroll offset belonged
+    /// to the other body. The first body drawn keeps its offset. Checked before the caches
+    /// take the new body in.
+    fn start_at_top_if_new(&mut self, response: Option<&ApiResponse>) {
+        let Some(body) = response.map(|resp| resp.body.as_str()) else {
+            return;
+        };
+        let raw = self.highlighted.as_ref().map(|h| h.body.as_str());
+        let tree = self.tree.as_ref().map(|parsed| parsed.body.as_str());
+        let drawn_before = raw.or(tree).is_some();
+        if drawn_before && raw != Some(body) && tree != Some(body) {
+            self.scroll = 0;
+            self.follow_selection = true;
+        }
+    }
+
     /// Whether this frame draws `response` as a tree: in tree view, if it is JSON. A body
     /// that is not JSON is drawn as raw text, and the title says raw.
     fn shows_tree(&mut self, response: Option<&ApiResponse>) -> bool {
@@ -438,6 +455,7 @@ impl ResponseViewer {
         focused: bool,
     ) {
         let response = active_response.filter(|_| !is_loading);
+        self.start_at_top_if_new(response);
         let as_tree = self.shows_tree(response);
         let view = if as_tree { View::Tree } else { View::Raw };
         let block = Block::default()
@@ -787,6 +805,38 @@ mod tests {
             rows[0].contains("Response tree"),
             "a JSON body is a tree again"
         );
+    }
+
+    #[test]
+    fn another_response_starts_at_the_top_in_either_view() {
+        let long = serde_json::to_string(&(0..60).collect::<Vec<_>>()).unwrap();
+        // Long too, so the usual clamp to the last row cannot bring the scroll back to 0.
+        let other = serde_json::to_string(&(100..160).collect::<Vec<_>>()).unwrap();
+        let other = other.as_str();
+        for tree_view in [false, true] {
+            let mut viewer = ResponseViewer::new();
+            if tree_view {
+                viewer.toggle_view(&long);
+            }
+            draw_focused(&mut viewer, &long, true, (40, 12));
+            viewer.scroll_down(30);
+            draw_focused(&mut viewer, &long, true, (40, 12));
+            assert!(viewer.scroll > 0, "scrolled down first");
+
+            let (rows, _) = draw_focused(&mut viewer, other, true, (40, 12));
+            assert_eq!(viewer.scroll, 0, "tree view: {tree_view}");
+            assert!(rows[1].contains("Status: 200"), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn the_same_response_keeps_its_scroll() {
+        let long = serde_json::to_string(&(0..60).collect::<Vec<_>>()).unwrap();
+        let mut viewer = ResponseViewer::new();
+        draw_focused(&mut viewer, &long, true, (40, 12));
+        viewer.scroll_down(10);
+        draw_focused(&mut viewer, &long, true, (40, 12));
+        assert_eq!(viewer.scroll, 10);
     }
 
     #[test]
