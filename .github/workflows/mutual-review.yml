@@ -104,8 +104,11 @@ jobs:
         with:
           components: rustfmt, clippy, llvm-tools-preview
 
+      # Restores the Test workflow's cache from main: a PR-scoped cache never reaches another PR.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gates
 
       - name: Install cargo-llvm-cov and cargo-crap
         uses: taiki-e/install-action@v2
@@ -126,9 +129,11 @@ jobs:
 
           details_file="/tmp/gate-details.md"
           : > "$details_file"
-          for gate in fmt lint test crap; do
+          # run_gate <name> <command...>: runs one gate and records its row and failing output.
+          run_gate() {
+            gate="$1"; shift
             log="/tmp/gate-${gate}.log"
-            make "$gate" >"$log" 2>&1
+            "$@" >"$log" 2>&1
             rc=$?
             if [ "$rc" -eq 0 ]; then
               echo "| \`make ${gate}\` | PASS |" >> .mutual-review-gates.md
@@ -143,7 +148,19 @@ jobs:
                 echo '```'
               } >> "$details_file"
             fi
-          done
+            return "$rc"
+          }
+
+          run_gate fmt make fmt
+          run_gate lint make lint
+          # `make crap` runs the whole suite under coverage, so the test gate runs it once that
+          # way and the crap gate scores the same lcov.info: one test build instead of two.
+          # The crate has no doctests, so this runs the same tests as `cargo test`.
+          if run_gate test cargo llvm-cov --workspace --lcov --output-path lcov.info; then
+            run_gate crap cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above
+          else
+            echo "| \`make crap\` | SKIPPED (no coverage: tests failed) |" >> .mutual-review-gates.md
+          fi
 
           if [ -s "$details_file" ]; then
             cat "$details_file" >> .mutual-review-gates.md

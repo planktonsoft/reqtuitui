@@ -24,10 +24,19 @@ jobs:
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
       with:
-        components: llvm-tools-preview
+        components: clippy, llvm-tools-preview
 
+    # Shared with the mutual-review job, which runs only on PRs: PR caches are scoped to
+    # their own ref, so without this key every review starts from a cold build. The lint
+    # step below also puts clippy's build in this cache for the review's lint gate.
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: gates
+
+    # Same gate as `make lint` and the pre-commit hook; before the tests, as it fails faster.
+    - name: Lint
+      run: cargo clippy --all-targets --all-features -- -D warnings
 
     - name: Install cargo-llvm-cov and cargo-crap
       uses: taiki-e/install-action@v2
