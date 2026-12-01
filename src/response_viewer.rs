@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
@@ -609,15 +609,8 @@ impl ResponseViewer {
         let Some(input) = self.filter_line.as_ref().filter(|_| inner.height > 0) else {
             return inner;
         };
-        let body = Rect {
-            height: inner.height - 1,
-            ..inner
-        };
-        let line = Rect {
-            y: body.bottom(),
-            height: 1,
-            ..inner
-        };
+        let [body, line] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
         let (text, cursor) = filter_line_view(input, line.width);
         f.render_widget(Paragraph::new(text), line);
         if focused {
@@ -1094,8 +1087,9 @@ mod tests {
         assert_eq!(cursor, (0, 0));
 
         // A pane with no inner rows draws no line.
-        let (rows, _) = draw_with_cursor(&mut viewer, &long, true, (30, 2));
+        let (rows, cursor) = draw_with_cursor(&mut viewer, &long, true, (30, 2));
         assert!(!rows.iter().any(|r| r.contains("/$")), "{rows:#?}");
+        assert_eq!(cursor, (0, 0));
     }
 
     #[test]
