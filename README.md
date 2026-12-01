@@ -15,17 +15,8 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 
 ### Using Homebrew (macOS/Linux)
 
-Install from the `planktonsoft/reqtuitui` tap:
-
 ```bash
-brew install planktonsoft/reqtuitui/reqtuitui
-```
-
-Or add the tap once, then install and upgrade by the formula name alone:
-
-```bash
-brew tap planktonsoft/reqtuitui
-brew install reqtuitui
+brew install planktonsoft/tap/reqtuitui
 ```
 
 ### Using Cargo
