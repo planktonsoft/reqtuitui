@@ -13,10 +13,11 @@ use uuid::Uuid;
 use crate::app::{App, CurrentScreen, Focus, NodeType, UiMessage, VisibleNode};
 use crate::errors;
 use crate::importer;
+use crate::json_filter::FilterError;
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
-use crate::response_viewer::ViewSwitch;
+use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::vim::{VimMode, apply_vim_style, handle_vim_key};
 
 // -----------------------------------------
@@ -140,6 +141,7 @@ const POPUPS: &[Popup] = &[
     (|app| app.env_var_popup_open, env_var_popup_key),
     (|app| app.env_popup_open, env_popup_key),
     (|app| app.rename_popup_open, rename_popup_key),
+    (|app| app.response_viewer.is_filtering(), filter_line_key),
 ];
 
 /// Shortcuts that work from any pane, checked in order. They win over the focused pane's keys.
@@ -186,7 +188,7 @@ pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 
 /// Keys in the response pane: `j`/`k` or the arrows move the tree's selection (or scroll raw
 /// text by a row), `Enter` or `Space` folds and unfolds, `t` switches between the tree and
-/// raw text, and `Esc` returns to the sidebar.
+/// raw text, `/` opens the filter line, and `Esc` returns to the sidebar.
 fn response_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => app.response_viewer.move_selection(1),
@@ -195,10 +197,42 @@ fn response_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             app.response_viewer.toggle_fold();
         }
         KeyCode::Char('t') => switch_response_view(app),
+        KeyCode::Char('/') => app.response_viewer.open_filter_line(),
         KeyCode::Esc => app.focus = Focus::Sidebar,
         _ => {}
     }
     vec![]
+}
+
+/// Keys on the filter line, which takes every key while it is open: `Enter` applies the
+/// JSONPath query (an empty one clears the filter), `Esc` closes the line (clearing the filter
+/// if the line is empty), and the rest edit the text.
+fn filter_line_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    let change = match key.code {
+        KeyCode::Enter => app.response_viewer.apply_filter_line(),
+        KeyCode::Esc => Ok(app.response_viewer.cancel_filter_line()),
+        _ => {
+            if let Some(line) = app.response_viewer.filter_line() {
+                line.handle_event(&Event::Key(key));
+            }
+            return vec![];
+        }
+    };
+    if let Some(message) = filter_status(change) {
+        set_status(app, message);
+    }
+    vec![]
+}
+
+/// The status line after the filter line closes or fails: a query that does not parse says
+/// why and keeps the line open. Closing it with the filter as it was says nothing.
+fn filter_status(change: Result<FilterChange, FilterError>) -> Option<String> {
+    match change {
+        Ok(FilterChange::Applied(query)) => Some(format!("🔎 Filter on: {query}")),
+        Ok(FilterChange::Cleared) => Some("Filter cleared".to_string()),
+        Ok(FilterChange::Kept) => None,
+        Err(e) => Some(format!("⚠️ {e}")),
+    }
 }
 
 /// `t` in the response pane, with the outcome in the status line.
@@ -1548,6 +1582,10 @@ mod tests {
         step(&mut app, key(KeyCode::Up));
         step(&mut app, ch('k'));
         assert_eq!(app.response_viewer.scroll, 0);
+        // A key the pane does not use changes nothing.
+        assert!(step(&mut app, ch('x')).is_empty());
+        assert!(app.focus == Focus::Response);
+        assert!(!app.response_viewer.is_filtering());
         step(&mut app, key(KeyCode::Esc));
         assert!(app.focus == Focus::Sidebar);
     }
@@ -1583,6 +1621,76 @@ mod tests {
             let root = rows.iter().any(|r| r.contains("{… 1 key}"));
             assert_eq!(root, folded, "{rows:#?}");
         }
+    }
+
+    #[test]
+    fn slash_opens_a_filter_line_that_takes_the_keys_until_enter() {
+        let mut app = app();
+        app.focus = Focus::Response;
+        app.active_response = Some(response(r#"{"a":[1,2],"t":3}"#, &[]));
+
+        step(&mut app, ch('/'));
+        // `t`, `j` and Backspace edit the line instead of switching or scrolling.
+        type_text(&mut app, "$.tj");
+        assert!(step(&mut app, key(KeyCode::Backspace)).is_empty());
+        assert_eq!(app.response_viewer.filter_line().unwrap().value(), "$.t");
+        assert_eq!(app.response_viewer.scroll, 0);
+        // Shortcuts wait too: Tab does not move focus away from an open line.
+        step(&mut app, key(KeyCode::Tab));
+        assert!(app.focus == Focus::Response);
+        assert_eq!(status(&app), "");
+
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(status(&app), "🔎 Filter on: $.t");
+        assert!(app.response_viewer.filter_line().is_none());
+        let rows = response_pane(&mut app);
+        assert!(rows[0].contains("[$.t: 1 match]"), "{rows:#?}");
+
+        // With the line closed, keys work the pane again.
+        step(&mut app, key(KeyCode::Esc));
+        assert!(app.focus == Focus::Sidebar);
+    }
+
+    #[test]
+    fn an_invalid_filter_says_why_and_keeps_the_line_open() {
+        let mut app = app();
+        app.focus = Focus::Response;
+        step(&mut app, ch('/'));
+        type_text(&mut app, "$.a[");
+
+        step(&mut app, key(KeyCode::Enter));
+        assert!(
+            status(&app).starts_with(r#"⚠️ JSONPath "$.a[": "#),
+            "{}",
+            status(&app)
+        );
+        assert_eq!(app.response_viewer.filter_line().unwrap().value(), "$.a[");
+        assert!(app.focus == Focus::Response);
+    }
+
+    #[test]
+    fn esc_on_the_filter_line_clears_an_emptied_filter_and_keeps_a_typed_one() {
+        let mut app = app();
+        app.focus = Focus::Response;
+        step(&mut app, ch('/'));
+        type_text(&mut app, "$.a");
+        step(&mut app, key(KeyCode::Enter));
+
+        // Esc with text: the line closes, the filter and status stay.
+        step(&mut app, ch('/'));
+        type_text(&mut app, "x");
+        step(&mut app, key(KeyCode::Esc));
+        assert!(app.response_viewer.filter_line().is_none());
+        assert!(app.focus == Focus::Response);
+        assert_eq!(status(&app), "🔎 Filter on: $.a");
+
+        // Esc on an emptied line clears the filter.
+        step(&mut app, ch('/'));
+        for _ in 0.."$.a".len() {
+            step(&mut app, key(KeyCode::Backspace));
+        }
+        step(&mut app, key(KeyCode::Esc));
+        assert_eq!(status(&app), "Filter cleared");
     }
 
     #[test]

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - The response pane can show a JSON response as a tree: `Tab` to the pane and press `t`. Objects and arrays fold with `Enter` or `Space`, `j`/`k` move the selection, and the top two levels start unfolded. Raw text stays the default view.
+- The response pane can filter a JSON response with a JSONPath (RFC 9535) query: `Tab` to the pane and press `/`, type the query, and press `Enter`. The matches replace the body as one JSON array, in either view, and the pane's title shows the query and the match count. The filter stays on for later responses until it is cleared with an empty line.
 
 ## [0.3.0] - 2026-11-30
 
