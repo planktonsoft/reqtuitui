@@ -74,7 +74,7 @@ When the sidebar is focused:
 - **`Down` / `j`**: Move selection down
 - **`Enter`**: Toggle folder expansion or execute the selected request
 - **`e`**: Edit the URL of the selected request
-- **`Delete` / `Backspace`**: Delete the selected item
+- **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
 - **`q`**: Quit application
 
 #### Response Pane

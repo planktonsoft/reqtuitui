@@ -1,8 +1,8 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Position, Rect},
+    layout::{Constraint, Direction, Flex, Layout, Position, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap},
 };
 
 use crate::app::{App, Focus, NodeType};
@@ -54,6 +54,10 @@ const POPUPS: &[Popup] = &[
     (
         |app| app.zoom_editor_open,
         |f, app| render_zoomed_editor(f, app),
+    ),
+    (
+        |app| app.pending_delete.is_some(),
+        |f, app| render_delete_popup(f, app),
     ),
 ];
 
@@ -240,6 +244,38 @@ fn render_new_env_popup(f: &mut Frame, app: &App) {
         x: area.x + 1 + app.new_env_input.visual_cursor() as u16,
         y: area.y + 1,
     });
+}
+
+/// The question before a delete: what goes, and the keys that answer. Red, as it cannot be
+/// undone once confirmed.
+fn render_delete_popup(f: &mut Frame, app: &App) {
+    let Some(pending) = &app.pending_delete else {
+        return;
+    };
+    let question = format!("Delete {}?", pending.what);
+    // The question, wrapped in the box: 2 columns of border and 2 of padding.
+    let width = f.area().width.min(60);
+    let rows = Paragraph::new(question.as_str())
+        .wrap(Wrap { trim: true })
+        .line_count(width.saturating_sub(4));
+    let height = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2);
+    let [area] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(f.area());
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(area);
+
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .title(" Delete? (y or Enter to delete, n or Esc to keep) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .padding(Padding::horizontal(1));
+    let paragraph = Paragraph::new(question)
+        .wrap(Wrap { trim: true })
+        .block(block);
+    f.render_widget(paragraph, area);
 }
 
 fn render_rename_popup(f: &mut Frame, app: &App) {
@@ -490,6 +526,7 @@ fn render_folder_panel(f: &mut Frame, name: &str, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::PendingDelete;
     use crate::models::Collection;
     use ratatui::{Terminal, backend::TestBackend};
 
@@ -600,8 +637,46 @@ mod tests {
     }
 
     #[test]
+    fn the_delete_prompt_asks_about_the_node_and_wraps_a_long_name() {
+        let mut app = sample_app();
+        let what = "folder \"Old payment provider callbacks from the 2025 integration \
+                    and its retries\" and the 12 items in it";
+        app.pending_delete = Some(PendingDelete {
+            id: "f1".into(),
+            what: what.into(),
+        });
+        let screen = draw(&mut app);
+        let rows: Vec<&str> = screen.lines().collect();
+
+        let title = "┌ Delete? (y or Enter to delete, n or Esc to keep) ";
+        let top = rows.iter().position(|r| r.contains(title)).expect("title");
+        let left = rows[top].chars().position(|c| c == '┌');
+        let bottom = top
+            + rows[top..]
+                .iter()
+                .position(|r| r.chars().position(|c| c == '└') == left)
+                .expect("bottom edge");
+        // The text inside the box's side borders, a row at a time.
+        let inside = |row: &str| -> String {
+            let text: String = row.chars().skip(left.unwrap() + 1).take(58).collect();
+            text.trim().to_string()
+        };
+        let question: Vec<String> = rows[top + 1..bottom].iter().map(|r| inside(r)).collect();
+
+        assert_eq!(question.join(" "), format!("Delete {what}?"), "{screen}");
+        assert!(question.len() > 1, "the question wraps: {screen}");
+        // Centred in the 120 x 40 screen, 60 columns wide and just tall enough.
+        assert_eq!(left, Some(30), "{screen}");
+        let below = 40 - 1 - bottom;
+        assert!(
+            top.abs_diff(below) <= 1,
+            "{top} rows above, {below} below: {screen}"
+        );
+    }
+
+    #[test]
     fn render_draws_each_open_popup() {
-        let setters: [fn(&mut App); 7] = [
+        let setters: [fn(&mut App); 8] = [
             |a| a.env_popup_open = true,
             |a| a.rename_popup_open = true,
             |a| a.new_env_popup_open = true,
@@ -611,6 +686,12 @@ mod tests {
             |a| {
                 a.zoom_editor_open = true;
                 a.focus = Focus::BodyEditor;
+            },
+            |a| {
+                a.pending_delete = Some(PendingDelete {
+                    id: "r1".into(),
+                    what: "request \"List users\"".into(),
+                })
             },
         ];
         let base = draw(&mut sample_app());

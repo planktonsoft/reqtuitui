@@ -10,7 +10,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
-use crate::app::{App, CurrentScreen, Focus, NodeType, UiMessage, VisibleNode};
+use crate::app::{App, CurrentScreen, Focus, NodeType, PendingDelete, UiMessage, VisibleNode};
 use crate::errors;
 use crate::importer;
 use crate::json_filter::FilterError;
@@ -185,6 +185,7 @@ const POPUPS: &[Popup] = &[
         filter_line_key,
         Some(PasteInto::Line(TextLine::Filter)),
     ),
+    (|app| app.pending_delete.is_some(), confirm_delete_key, None),
 ];
 
 /// Shortcuts that work from any pane, checked in order. They win over the focused pane's keys.
@@ -905,7 +906,7 @@ fn sidebar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Up | KeyCode::Char('k') => select_previous(app),
         KeyCode::Enter => return activate_selected(app),
         KeyCode::Char('e') => app.focus = Focus::UrlBar,
-        KeyCode::Delete | KeyCode::Backspace => return delete_selected(app),
+        KeyCode::Delete | KeyCode::Backspace => ask_to_delete_selected(app),
         _ => {}
     }
     vec![]
@@ -997,18 +998,54 @@ fn cookie_pairs(header: &str) -> impl Iterator<Item = (String, String)> + '_ {
         })
 }
 
-fn delete_selected(app: &mut App) -> Vec<Effect> {
-    let Some(node) = selected_node(app) else {
-        return vec![];
-    };
-    app.delete_node(&node.id);
+/// `Delete` or `Backspace` in the sidebar: asks before deleting the selected node, since a
+/// delete is saved at once and a folder takes everything in it along.
+fn ask_to_delete_selected(app: &mut App) {
+    if let Some(node) = selected_node(app) {
+        let what = describe_node(&node, app.items_inside(&node.id));
+        app.pending_delete = Some(PendingDelete { id: node.id, what });
+    }
+}
+
+/// A node in words, for the delete prompt and the status line.
+fn describe_node(node: &VisibleNode, items_inside: usize) -> String {
+    let name = &node.name;
+    match (&node.node_type, items_inside) {
+        (NodeType::Request(_), _) => format!("request \"{name}\""),
+        (NodeType::Folder { .. }, 0) => format!("empty folder \"{name}\""),
+        (NodeType::Folder { .. }, 1) => format!("folder \"{name}\" and the 1 item in it"),
+        (NodeType::Folder { .. }, n) => format!("folder \"{name}\" and the {n} items in it"),
+    }
+}
+
+/// Keys while a delete waits for confirmation: `y` or `Enter` deletes, `n` or `Esc` keeps
+/// the node, and other keys do nothing, so a second `Backspace` cannot delete.
+fn confirm_delete_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Char('y') | KeyCode::Enter => match app.pending_delete.take() {
+            Some(pending) => delete(app, pending),
+            None => vec![],
+        },
+        KeyCode::Char('n') | KeyCode::Esc => {
+            if let Some(pending) = app.pending_delete.take() {
+                set_status(app, format!("Kept {}.", pending.what));
+            }
+            vec![]
+        }
+        _ => vec![],
+    }
+}
+
+/// Deletes the confirmed node and saves; the status line names what went.
+fn delete(app: &mut App, pending: PendingDelete) -> Vec<Effect> {
+    app.delete_node(&pending.id);
     // Keep the cursor on a row that still exists.
     let last = app.get_visible_nodes().len().saturating_sub(1);
     app.selected_node_idx = app.selected_node_idx.min(last);
     app.sync_ui_to_selected_node();
     vec![Effect::report(
         Io::SaveCollection,
-        "🗑️ Item deleted.",
+        format!("🗑️ Deleted {}.", pending.what),
         "❌ Failed to save after delete: ",
     )]
 }
@@ -2368,20 +2405,102 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_delete_removes_and_keeps_cursor_in_range() {
-        for k in [key(KeyCode::Delete), key(KeyCode::Backspace)] {
+    fn delete_asks_first_and_y_or_enter_deletes_and_names_what_went() {
+        for (ask, confirm) in [
+            (key(KeyCode::Delete), ch('y')),
+            (key(KeyCode::Backspace), key(KeyCode::Enter)),
+        ] {
             let mut app = app();
             app.selected_node_idx = 1;
-            let effect = only(step(&mut app, k));
+            assert!(step(&mut app, ask).is_empty());
+            assert_eq!(
+                app.get_visible_nodes().len(),
+                2,
+                "nothing goes before confirming"
+            );
+            assert_eq!(
+                app.pending_delete,
+                Some(PendingDelete {
+                    id: "f1".into(),
+                    what: "folder \"Folder\" and the 1 item in it".into()
+                })
+            );
+
+            let effect = only(step(&mut app, confirm));
             assert_report(
                 &effect,
-                "🗑️ Item deleted.",
+                "🗑️ Deleted folder \"Folder\" and the 1 item in it.",
                 "❌ Failed to save after delete: ",
             );
             assert_eq!(app.get_visible_nodes().len(), 1);
             assert_eq!(app.selected_node_idx, 0);
+            assert_eq!(app.pending_delete, None);
         }
-        assert!(step(&mut empty_app(), key(KeyCode::Delete)).is_empty());
+        let mut empty = empty_app();
+        assert!(step(&mut empty, key(KeyCode::Delete)).is_empty());
+        assert_eq!(empty.pending_delete, None);
+    }
+
+    #[test]
+    fn n_or_esc_keeps_the_node_and_other_keys_wait() {
+        for keep in [ch('n'), key(KeyCode::Esc)] {
+            let mut app = app();
+            step(&mut app, key(KeyCode::Backspace));
+
+            // A second Backspace, or any other key, neither deletes nor answers.
+            for other in [
+                key(KeyCode::Backspace),
+                key(KeyCode::Delete),
+                ch('q'),
+                ch('j'),
+            ] {
+                assert!(step(&mut app, other).is_empty());
+            }
+            assert!(app.pending_delete.is_some());
+            assert!(!matches!(app.current_screen, CurrentScreen::Exiting));
+            assert_eq!(app.selected_node_idx, 0);
+
+            assert!(step(&mut app, keep).is_empty());
+            assert_eq!(app.pending_delete, None);
+            assert_eq!(app.get_visible_nodes().len(), 2);
+            assert_eq!(status(&app), "Kept request \"One\".");
+        }
+    }
+
+    #[test]
+    fn a_confirm_key_with_nothing_pending_does_nothing() {
+        let mut app = app();
+        assert!(confirm_delete_key(&mut app, ch('y')).is_empty());
+        assert!(confirm_delete_key(&mut app, ch('n')).is_empty());
+        assert_eq!(app.get_visible_nodes().len(), 2);
+        assert_eq!(status(&app), "");
+    }
+
+    #[test]
+    fn a_node_is_described_by_kind_name_and_what_is_inside() {
+        let node = |node_type| VisibleNode {
+            id: "x".into(),
+            name: "Users".into(),
+            depth: 0,
+            node_type,
+        };
+        let folder = || node(NodeType::Folder { expanded: false });
+        let req = node(NodeType::Request(Box::new(request(
+            "x",
+            "Users",
+            HttpMethod::GET,
+            BodyType::None,
+        ))));
+        assert_eq!(describe_node(&req, 0), "request \"Users\"");
+        assert_eq!(describe_node(&folder(), 0), "empty folder \"Users\"");
+        assert_eq!(
+            describe_node(&folder(), 1),
+            "folder \"Users\" and the 1 item in it"
+        );
+        assert_eq!(
+            describe_node(&folder(), 3),
+            "folder \"Users\" and the 3 items in it"
+        );
     }
 
     #[test]
