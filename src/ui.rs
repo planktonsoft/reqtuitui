@@ -674,6 +674,27 @@ mod tests {
         );
     }
 
+    /// Text the app draws holds no emoji variation selector (U+FE0F). It turns a one-column
+    /// character such as ⚠ into a two-column emoji, and terminals disagree on that width:
+    /// some keep one column, and tmux widens the cell after drawing it, leaving a stray
+    /// character behind in the status line. Emoji that are wide by default, such as ❗,
+    /// are two columns everywhere.
+    #[test]
+    fn no_source_file_uses_an_emoji_variation_selector() {
+        for entry in std::fs::read_dir("src").unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                assert!(
+                    !line.contains('\u{FE0F}'),
+                    "{}:{}: U+FE0F in {line:?}",
+                    path.display(),
+                    n + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn render_draws_each_open_popup() {
         let setters: [fn(&mut App); 8] = [

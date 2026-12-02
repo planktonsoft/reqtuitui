@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Ctrl + Y` cycles through all seven HTTP methods, OPTIONS and HEAD included. They could not be chosen from the keyboard before, and cycling from them (in a request imported from cURL) jumped back to GET.
 - Pasted text arrives as one edit instead of as keystrokes. A pasted newline no longer acts as `Enter`, and pasted letters no longer run as Vim commands or shortcuts. Multi-line cURL commands paste straight into the import popup. Bracketed paste is turned on at start and off on exit, also after a crash.
 - Deleting in the sidebar asks first. `Delete` or `Backspace` names the request or folder (and how many items are inside a folder); `y` or `Enter` deletes it and `n` or `Esc` keeps it. A stray `Backspace` no longer deletes a folder and everything in it, and the status line names what was deleted.
+- The status line no longer shows a stray character after a warning or delete message. Those used `⚠️` and `🗑️`, which some terminals (tmux among them) draw a different width than the app expects; they are now `❗` and `🚮`, the same width everywhere.
 
 ## [0.4.0] - 2026-12-01
 

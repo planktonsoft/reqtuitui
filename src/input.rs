@@ -275,20 +275,20 @@ fn filter_status(change: Result<FilterChange, FilterError>) -> Option<String> {
         Ok(FilterChange::Applied(query)) => Some(format!("🔎 Filter on: {query}")),
         Ok(FilterChange::Cleared) => Some("Filter cleared".to_string()),
         Ok(FilterChange::Kept) => None,
-        Err(e) => Some(format!("⚠️ {e}")),
+        Err(e) => Some(format!("❗ {e}")),
     }
 }
 
 /// `t` in the response pane, with the outcome in the status line.
 fn switch_response_view(app: &mut App) {
     let Some(response) = &app.active_response else {
-        set_status(app, "⚠️ No response to show as a tree.");
+        set_status(app, "❗ No response to show as a tree.");
         return;
     };
     let message = match app.response_viewer.toggle_view(&response.body) {
         ViewSwitch::ToTree => "🌳 Tree view: j/k move, Enter folds, t for raw text",
         ViewSwitch::ToRaw => "📄 Raw text view",
-        ViewSwitch::NotJson => "⚠️ Not JSON: the response stays as raw text.",
+        ViewSwitch::NotJson => "❗ Not JSON: the response stays as raw text.",
     };
     set_status(app, message);
 }
@@ -339,7 +339,7 @@ fn paste(app: &mut App, text: &str) -> Vec<Effect> {
                 type_line(field, &one_line(&text));
             }
         }
-        None => set_status(app, "⚠️ Nothing here takes pasted text."),
+        None => set_status(app, "❗ Nothing here takes pasted text."),
     }
     vec![]
 }
@@ -570,7 +570,7 @@ fn move_env_selection(app: &mut App, code: KeyCode) {
 /// and saves it. "No Environment" has no setting: requests without one are always checked.
 fn toggle_cert_checks(app: &mut App) -> Vec<Effect> {
     let Some(env_idx) = app.env_popup_selected_idx.checked_sub(1) else {
-        set_status(app, "⚠️ 'No Environment' always checks certificates.");
+        set_status(app, "❗ 'No Environment' always checks certificates.");
         return vec![];
     };
     let env = &mut app.environments[env_idx];
@@ -594,7 +594,7 @@ fn open_new_env_popup(app: &mut App) {
 
 fn open_env_var_popup(app: &mut App) {
     let Some(env_idx) = app.env_popup_selected_idx.checked_sub(1) else {
-        set_status(app, "⚠️ Cannot edit variables for 'No Environment'.");
+        set_status(app, "❗ Cannot edit variables for 'No Environment'.");
         return;
     };
     let lines = app.environments[env_idx]
@@ -794,7 +794,7 @@ fn cycle_method(app: &mut App) -> Vec<Effect> {
             req.body.body_type = body_type_for(&req.method, req.body.body_type.clone());
             format!("🔄 Method changed to {:?}", req.method)
         },
-        "⚠️ Cannot change HTTP method of a folder.",
+        "❗ Cannot change HTTP method of a folder.",
     )
 }
 
@@ -805,7 +805,7 @@ fn cycle_body_type(app: &mut App) -> Vec<Effect> {
             req.body.body_type = next_body_type(&req.body.body_type);
             format!("🔄 Body type changed to {:?}", req.body.body_type)
         },
-        "⚠️ Cannot change body type of a folder.",
+        "❗ Cannot change body type of a folder.",
     )
 }
 
@@ -863,14 +863,14 @@ fn toggle_zoom(app: &mut App) -> Vec<Effect> {
     if matches!(app.focus, Focus::HeadersEditor | Focus::BodyEditor) {
         app.zoom_editor_open = !app.zoom_editor_open;
     } else {
-        set_status(app, "⚠️ You can only zoom the Headers or Body editors.");
+        set_status(app, "❗ You can only zoom the Headers or Body editors.");
     }
     vec![]
 }
 
 fn format_body(app: &mut App) -> Vec<Effect> {
     if app.focus != Focus::BodyEditor {
-        set_status(app, "⚠️ You must be in the Body Editor to format JSON.");
+        set_status(app, "❗ You must be in the Body Editor to format JSON.");
         return vec![];
     }
     let raw = app.body_input.lines().join("\n");
@@ -1045,7 +1045,7 @@ fn delete(app: &mut App, pending: PendingDelete) -> Vec<Effect> {
     app.sync_ui_to_selected_node();
     vec![Effect::report(
         Io::SaveCollection,
-        format!("🗑️ Deleted {}.", pending.what),
+        format!("🚮 Deleted {}.", pending.what),
         "❌ Failed to save after delete: ",
     )]
 }
@@ -1548,7 +1548,7 @@ mod tests {
 
         assert_eq!(
             status(&app),
-            "⚠️ 'No Environment' always checks certificates."
+            "❗ 'No Environment' always checks certificates."
         );
         assert!(app.environments.iter().all(|e| !e.accept_invalid_certs));
     }
@@ -1614,7 +1614,7 @@ mod tests {
         assert!(!app.env_var_popup_open);
         assert_eq!(
             status(&app),
-            "⚠️ Cannot edit variables for 'No Environment'."
+            "❗ Cannot edit variables for 'No Environment'."
         );
     }
 
@@ -1748,11 +1748,11 @@ mod tests {
         app.focus = Focus::Response;
 
         step(&mut app, ch('t'));
-        assert_eq!(status(&app), "⚠️ No response to show as a tree.");
+        assert_eq!(status(&app), "❗ No response to show as a tree.");
 
         app.active_response = Some(response("<html>", &[]));
         step(&mut app, ch('t'));
-        assert_eq!(status(&app), "⚠️ Not JSON: the response stays as raw text.");
+        assert_eq!(status(&app), "❗ Not JSON: the response stays as raw text.");
 
         app.active_response = Some(response(r#"{"a":1}"#, &[]));
         step(&mut app, ch('t'));
@@ -1853,7 +1853,7 @@ mod tests {
 
         step(&mut app, key(KeyCode::Enter));
         assert!(
-            status(&app).starts_with(r#"⚠️ JSONPath "$.a[": "#),
+            status(&app).starts_with(r#"❗ JSONPath "$.a[": "#),
             "{}",
             status(&app)
         );
@@ -2019,18 +2019,18 @@ mod tests {
         // As keys in the sidebar, `n` would do nothing but `q` would quit.
         paste_text(&mut app, "q");
         assert!(!matches!(app.current_screen, CurrentScreen::Exiting));
-        assert_eq!(status(&app), "⚠️ Nothing here takes pasted text.");
+        assert_eq!(status(&app), "❗ Nothing here takes pasted text.");
 
         let mut app = super::tests::app();
         app.focus = Focus::Response;
         paste_text(&mut app, "t");
-        assert_eq!(status(&app), "⚠️ Nothing here takes pasted text.");
+        assert_eq!(status(&app), "❗ Nothing here takes pasted text.");
 
         let mut app = super::tests::app();
         step(&mut app, ctrl('e'));
         paste_text(&mut app, "n");
         assert!(app.env_popup_open && !app.new_env_popup_open);
-        assert_eq!(status(&app), "⚠️ Nothing here takes pasted text.");
+        assert_eq!(status(&app), "❗ Nothing here takes pasted text.");
     }
 
     #[test]
@@ -2203,9 +2203,9 @@ mod tests {
         let mut app = app();
         app.selected_node_idx = 1;
         assert!(step(&mut app, ctrl('y')).is_empty());
-        assert_eq!(status(&app), "⚠️ Cannot change HTTP method of a folder.");
+        assert_eq!(status(&app), "❗ Cannot change HTTP method of a folder.");
         assert!(step(&mut app, ctrl('b')).is_empty());
-        assert_eq!(status(&app), "⚠️ Cannot change body type of a folder.");
+        assert_eq!(status(&app), "❗ Cannot change body type of a folder.");
 
         let mut empty = empty_app();
         assert!(step(&mut empty, ctrl('y')).is_empty());
@@ -2219,7 +2219,7 @@ mod tests {
         assert!(!app.zoom_editor_open);
         assert_eq!(
             status(&app),
-            "⚠️ You can only zoom the Headers or Body editors."
+            "❗ You can only zoom the Headers or Body editors."
         );
         for focus in [Focus::HeadersEditor, Focus::BodyEditor] {
             app.focus = focus;
@@ -2236,7 +2236,7 @@ mod tests {
         step(&mut app, key(KeyCode::F(3)));
         assert_eq!(
             status(&app),
-            "⚠️ You must be in the Body Editor to format JSON."
+            "❗ You must be in the Body Editor to format JSON."
         );
 
         app.focus = Focus::BodyEditor;
@@ -2429,7 +2429,7 @@ mod tests {
             let effect = only(step(&mut app, confirm));
             assert_report(
                 &effect,
-                "🗑️ Deleted folder \"Folder\" and the 1 item in it.",
+                "🚮 Deleted folder \"Folder\" and the 1 item in it.",
                 "❌ Failed to save after delete: ",
             );
             assert_eq!(app.get_visible_nodes().len(), 1);
