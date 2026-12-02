@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `Ctrl + Y` cycles through all seven HTTP methods, OPTIONS and HEAD included. They could not be chosen from the keyboard before, and cycling from them (in a request imported from cURL) jumped back to GET.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

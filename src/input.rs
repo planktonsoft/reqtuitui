@@ -596,15 +596,22 @@ fn new_folder(app: &mut App) -> Vec<Effect> {
     )]
 }
 
-/// Ctrl+Y order of methods. HEAD and OPTIONS, which can't be reached this way, go back to GET.
+/// The order `Ctrl+Y` steps through: every method, most used first.
+const METHOD_CYCLE: [HttpMethod; 7] = [
+    HttpMethod::GET,
+    HttpMethod::POST,
+    HttpMethod::PUT,
+    HttpMethod::DELETE,
+    HttpMethod::PATCH,
+    HttpMethod::OPTIONS,
+    HttpMethod::HEAD,
+];
+
+/// The method after `method` in [`METHOD_CYCLE`], wrapping from the last to the first.
 fn next_method(method: &HttpMethod) -> HttpMethod {
-    match method {
-        HttpMethod::GET => HttpMethod::POST,
-        HttpMethod::POST => HttpMethod::PUT,
-        HttpMethod::PUT => HttpMethod::DELETE,
-        HttpMethod::DELETE => HttpMethod::PATCH,
-        _ => HttpMethod::GET,
-    }
+    // Every method is in the cycle (a test checks it), so the position is always found.
+    let at = METHOD_CYCLE.iter().position(|m| m == method).unwrap_or(0);
+    METHOD_CYCLE[(at + 1) % METHOD_CYCLE.len()].clone()
 }
 
 /// The body type a request gets when its method changes: methods with a body keep theirs
@@ -1743,7 +1750,7 @@ mod tests {
     fn ctrl_y_cycles_methods_and_fixes_body_type() {
         let mut app = app();
         let mut seen = vec![];
-        for _ in 0..5 {
+        for _ in 0..7 {
             let effect = only(step(&mut app, ctrl('y')));
             after(&mut app, effect.then, Ok(()));
             let r = tree_request(&app, "r1");
@@ -1756,16 +1763,56 @@ mod tests {
                 "PUT/RawJson",
                 "DELETE/None",
                 "PATCH/RawJson",
+                "OPTIONS/None",
+                "HEAD/None",
                 "GET/None"
             ]
         );
         assert_eq!(status(&app), "🔄 Method changed to GET");
     }
 
+    /// Every method, so a method added to the model must be added here, and then fails
+    /// `the_method_cycle_holds_every_method_once` until it joins the cycle too.
+    fn every_method() -> Vec<HttpMethod> {
+        use HttpMethod::*;
+        let all = vec![GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD];
+        for m in &all {
+            // Not run for its value: the match stops compiling when a variant is added.
+            match m {
+                GET | POST | PUT | DELETE | PATCH | OPTIONS | HEAD => {}
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn the_method_cycle_holds_every_method_once() {
+        for method in every_method() {
+            let count = METHOD_CYCLE.iter().filter(|m| **m == method).count();
+            assert_eq!(count, 1, "{method:?}");
+        }
+        assert_eq!(METHOD_CYCLE.len(), every_method().len());
+    }
+
+    #[test]
+    fn seven_steps_visit_every_method_and_return_to_the_start() {
+        for start in every_method() {
+            let mut visited = vec![start.clone()];
+            for _ in 0..METHOD_CYCLE.len() {
+                visited.push(next_method(visited.last().unwrap()));
+            }
+            assert_eq!(visited.last(), Some(&start), "from {start:?}");
+            for method in every_method() {
+                assert!(visited.contains(&method), "{method:?} from {start:?}");
+            }
+        }
+    }
+
     #[test]
     fn method_and_body_type_rules() {
+        assert!(next_method(&HttpMethod::PATCH) == HttpMethod::OPTIONS);
+        assert!(next_method(&HttpMethod::OPTIONS) == HttpMethod::HEAD);
         assert!(next_method(&HttpMethod::HEAD) == HttpMethod::GET);
-        assert!(next_method(&HttpMethod::OPTIONS) == HttpMethod::GET);
         assert!(body_type_for(&HttpMethod::POST, BodyType::FormData) == BodyType::FormData);
         assert!(body_type_for(&HttpMethod::HEAD, BodyType::RawText) == BodyType::None);
     }
