@@ -63,9 +63,21 @@ async fn run_with_paste(
     shell: &Shell<'_>,
     from_worker: &mut mpsc::Receiver<UiMessage>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    shell::enable_paste()?;
+    turn_off_paste_on_panic();
+    shell::enable_paste(&mut io::stdout())?;
     let ran = shell::run(terminal, app, shell, from_worker, read_input).await;
-    ran.and(shell::disable_paste().map_err(Into::into))
+    ran.and(shell::disable_paste(&mut io::stdout()).map_err(Into::into))
+}
+
+/// Makes a panic turn bracketed paste off before the panic hook already set runs, which is
+/// `ratatui::init`'s: it restores the rest of the terminal.
+fn turn_off_paste_on_panic() {
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Already panicking: if the terminal will not take this, nothing is left to try.
+        shell::disable_paste(&mut io::stdout()).ok();
+        restore(info);
+    }));
 }
 
 /// The next key press or paste, or `None` if there was none within one tick or the event

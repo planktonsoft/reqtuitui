@@ -210,25 +210,18 @@ impl Error for PasteModeError {
     }
 }
 
-/// Turns on bracketed paste, so a paste arrives as one [`Event::Paste`] instead of as
-/// keystrokes, and turns it off again if the app panics. Call after `ratatui::init`, whose
-/// own panic hook then still restores the rest of the terminal.
-pub fn enable_paste() -> Result<(), PasteModeError> {
-    let restore = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // Already panicking: if the terminal will not take this, nothing is left to try.
-        execute!(io::stdout(), DisableBracketedPaste).ok();
-        restore(info);
-    }));
-    execute!(io::stdout(), EnableBracketedPaste).map_err(|source| PasteModeError {
+/// Turns on bracketed paste in the terminal `out` writes to, so a paste arrives as one
+/// [`Event::Paste`] instead of as keystrokes.
+pub fn enable_paste(out: &mut impl io::Write) -> Result<(), PasteModeError> {
+    execute!(out, EnableBracketedPaste).map_err(|source| PasteModeError {
         action: "turn on",
         source,
     })
 }
 
 /// Turns bracketed paste off, so the shell the app returns to gets pasted text as usual.
-pub fn disable_paste() -> Result<(), PasteModeError> {
-    execute!(io::stdout(), DisableBracketedPaste).map_err(|source| PasteModeError {
+pub fn disable_paste(out: &mut impl io::Write) -> Result<(), PasteModeError> {
+    execute!(out, DisableBracketedPaste).map_err(|source| PasteModeError {
         action: "turn off",
         source,
     })
@@ -595,6 +588,34 @@ mod tests {
             Some(UserInput::Paste("a\nb".into()))
         );
         assert_eq!(user_input(Event::FocusGained), None);
+    }
+
+    /// A terminal that takes no output.
+    struct Closed;
+
+    impl io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("terminal closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn paste_mode_is_turned_on_and_off_with_the_terminal_codes() {
+        let mut out = Vec::new();
+        enable_paste(&mut out).unwrap();
+        disable_paste(&mut out).unwrap();
+        assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
+    }
+
+    #[test]
+    fn a_terminal_that_refuses_paste_mode_is_an_error() {
+        let on = enable_paste(&mut Closed).unwrap_err();
+        assert_eq!(on.to_string(), "turn on bracketed paste: terminal closed");
+        let off = disable_paste(&mut Closed).unwrap_err();
+        assert_eq!(off.to_string(), "turn off bracketed paste: terminal closed");
     }
 
     #[test]
