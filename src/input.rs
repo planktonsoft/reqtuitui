@@ -1,4 +1,4 @@
-//! The pure core of the TUI: how a key press or a worker message changes the [`App`].
+//! The pure core of the TUI: how a key press, a paste or a worker message changes the [`App`].
 //!
 //! Nothing here touches the terminal, the database, the clipboard or the network. Each handler
 //! updates the in-memory `App` and returns the I/O still to be done as [`Effect`]s. The shell
@@ -10,7 +10,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
-use crate::app::{App, CurrentScreen, Focus, NodeType, UiMessage, VisibleNode};
+use crate::app::{App, CurrentScreen, Focus, NodeType, PendingDelete, UiMessage, VisibleNode};
 use crate::errors;
 use crate::importer;
 use crate::json_filter::FilterError;
@@ -129,19 +129,63 @@ fn add_environment(app: &mut App, env: Environment, result: Result<(), String>) 
 // Key presses
 // -----------------------------------------
 
+/// Something the user did at the terminal that the app acts on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UserInput {
+    Key(KeyEvent),
+    /// Text pasted into the terminal, whole: bracketed paste delivers it as one event
+    /// instead of as keystrokes.
+    Paste(String),
+}
+
+/// Applies one key press or paste.
+pub fn handle(app: &mut App, input: UserInput) -> Vec<Effect> {
+    match input {
+        UserInput::Key(key) => step(app, key),
+        UserInput::Paste(text) => paste(app, &text),
+    }
+}
+
 type KeyHandler = fn(&mut App, KeyEvent) -> Vec<Effect>;
-type Popup = (fn(&App) -> bool, KeyHandler);
+/// An open popup: whether it is open, what its keys do, and where pasted text goes in it.
+type Popup = (fn(&App) -> bool, KeyHandler, Option<PasteInto>);
 type Shortcut = (fn(KeyEvent) -> bool, fn(&mut App) -> Vec<Effect>);
 
-/// Open popups take every key. When several are open, the first in this list wins.
+/// Open popups take every key and every paste. When several are open, the first in this
+/// list wins.
 const POPUPS: &[Popup] = &[
-    (|app| app.cookie_popup_open, cookie_popup_key),
-    (|app| app.import_popup_open, import_popup_key),
-    (|app| app.new_env_popup_open, new_env_popup_key),
-    (|app| app.env_var_popup_open, env_var_popup_key),
-    (|app| app.env_popup_open, env_popup_key),
-    (|app| app.rename_popup_open, rename_popup_key),
-    (|app| app.response_viewer.is_filtering(), filter_line_key),
+    (
+        |app| app.cookie_popup_open,
+        cookie_popup_key,
+        Some(PasteInto::Lines(TextBox::CookieJar)),
+    ),
+    (
+        |app| app.import_popup_open,
+        import_popup_key,
+        Some(PasteInto::Lines(TextBox::Import)),
+    ),
+    (
+        |app| app.new_env_popup_open,
+        new_env_popup_key,
+        Some(PasteInto::Line(TextLine::NewEnvironment)),
+    ),
+    (
+        |app| app.env_var_popup_open,
+        env_var_popup_key,
+        Some(PasteInto::Lines(TextBox::Variables)),
+    ),
+    (|app| app.env_popup_open, env_popup_key, None),
+    (
+        |app| app.rename_popup_open,
+        rename_popup_key,
+        Some(PasteInto::Line(TextLine::Rename)),
+    ),
+    (
+        |app| app.response_viewer.is_filtering(),
+        filter_line_key,
+        Some(PasteInto::Line(TextLine::Filter)),
+    ),
+    (|app| app.pending_delete.is_some(), confirm_delete_key, None),
 ];
 
 /// Shortcuts that work from any pane, checked in order. They win over the focused pane's keys.
@@ -172,7 +216,7 @@ const SHORTCUTS: &[Shortcut] = &[
 
 /// Applies one key press: the open popup gets it, else a global shortcut, else the focused pane.
 pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    if let Some((_, handle)) = POPUPS.iter().find(|(is_open, _)| is_open(app)) {
+    if let Some((_, handle, _)) = POPUPS.iter().find(|(is_open, ..)| is_open(app)) {
         return handle(app, key);
     }
     if let Some((_, handle)) = SHORTCUTS.iter().find(|(matches, _)| matches(key)) {
@@ -231,22 +275,129 @@ fn filter_status(change: Result<FilterChange, FilterError>) -> Option<String> {
         Ok(FilterChange::Applied(query)) => Some(format!("🔎 Filter on: {query}")),
         Ok(FilterChange::Cleared) => Some("Filter cleared".to_string()),
         Ok(FilterChange::Kept) => None,
-        Err(e) => Some(format!("⚠️ {e}")),
+        Err(e) => Some(format!("❗ {e}")),
     }
 }
 
 /// `t` in the response pane, with the outcome in the status line.
 fn switch_response_view(app: &mut App) {
     let Some(response) = &app.active_response else {
-        set_status(app, "⚠️ No response to show as a tree.");
+        set_status(app, "❗ No response to show as a tree.");
         return;
     };
     let message = match app.response_viewer.toggle_view(&response.body) {
         ViewSwitch::ToTree => "🌳 Tree view: j/k move, Enter folds, t for raw text",
         ViewSwitch::ToRaw => "📄 Raw text view",
-        ViewSwitch::NotJson => "⚠️ Not JSON: the response stays as raw text.",
+        ViewSwitch::NotJson => "❗ Not JSON: the response stays as raw text.",
     };
     set_status(app, message);
+}
+
+// -----------------------------------------
+// Pasting
+// -----------------------------------------
+
+/// Where pasted text goes: a text box takes it as it is, line breaks and all; a one-line
+/// field takes it as one line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PasteInto {
+    Lines(TextBox),
+    Line(TextLine),
+}
+
+/// The text boxes that take several lines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TextBox {
+    CookieJar,
+    Import,
+    Variables,
+    Headers,
+    Body,
+}
+
+/// The one-line fields.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TextLine {
+    NewEnvironment,
+    Rename,
+    Filter,
+    Url,
+}
+
+/// Pastes `text` where typing would go, as one edit: an open popup's field, else the
+/// focused pane's. In the editors it goes in as text in any Vim mode, so pasted letters never
+/// run as Vim commands. Panes that take no text, such as the sidebar, ignore it, so pasted
+/// text never runs as their key commands either.
+fn paste(app: &mut App, text: &str) -> Vec<Effect> {
+    let text = unix_line_breaks(text);
+    match paste_target(app) {
+        Some(PasteInto::Lines(text_box)) => {
+            text_area(app, text_box).insert_str(&text);
+        }
+        Some(PasteInto::Line(line)) => {
+            if let Some(field) = text_line(app, line) {
+                type_line(field, &one_line(&text));
+            }
+        }
+        None => set_status(app, "❗ Nothing here takes pasted text."),
+    }
+    vec![]
+}
+
+/// Where a paste goes now: the open popup's field (`None` for a popup without one), else
+/// the focused pane's.
+fn paste_target(app: &App) -> Option<PasteInto> {
+    if let Some((.., into)) = POPUPS.iter().find(|(is_open, ..)| is_open(app)) {
+        return *into;
+    }
+    match app.focus {
+        Focus::UrlBar => Some(PasteInto::Line(TextLine::Url)),
+        Focus::HeadersEditor => Some(PasteInto::Lines(TextBox::Headers)),
+        Focus::BodyEditor => Some(PasteInto::Lines(TextBox::Body)),
+        Focus::Sidebar | Focus::Response => None,
+    }
+}
+
+/// The text box that `text_box` names.
+fn text_area<'t, 'a>(
+    app: &'t mut App<'a>,
+    text_box: TextBox,
+) -> &'t mut tui_textarea::TextArea<'a> {
+    match text_box {
+        TextBox::CookieJar => &mut app.cookie_input,
+        TextBox::Import => &mut app.import_input,
+        TextBox::Variables => &mut app.env_var_input,
+        TextBox::Headers => &mut app.headers_input,
+        TextBox::Body => &mut app.body_input,
+    }
+}
+
+/// The one-line field; `None` for the filter line once it has closed.
+fn text_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_input::Input> {
+    match line {
+        TextLine::NewEnvironment => Some(&mut app.new_env_input),
+        TextLine::Rename => Some(&mut app.rename_input),
+        TextLine::Url => Some(&mut app.url_input),
+        TextLine::Filter => app.response_viewer.filter_line(),
+    }
+}
+
+/// Types `text` into `field` at its cursor.
+fn type_line(field: &mut tui_input::Input, text: &str) {
+    for c in text.chars() {
+        field.handle(tui_input::InputRequest::InsertChar(c));
+    }
+}
+
+/// `text` with every line break as `\n`: terminals send a pasted newline as `\r` or `\r\n`.
+fn unix_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// `text` as one line for a one-line field: line breaks at either end dropped (a copied URL
+/// often ends with one), and those inside turned into spaces.
+fn one_line(text: &str) -> String {
+    text.trim_matches('\n').replace('\n', " ")
 }
 
 fn is_ctrl(key: KeyEvent, c: char) -> bool {
@@ -420,7 +571,7 @@ fn move_env_selection(app: &mut App, code: KeyCode) {
 /// and saves it. "No Environment" has no setting: requests without one are always checked.
 fn toggle_cert_checks(app: &mut App) -> Vec<Effect> {
     let Some(env_idx) = app.env_popup_selected_idx.checked_sub(1) else {
-        set_status(app, "⚠️ 'No Environment' always checks certificates.");
+        set_status(app, "❗ 'No Environment' always checks certificates.");
         return vec![];
     };
     let env = &mut app.environments[env_idx];
@@ -444,7 +595,7 @@ fn open_new_env_popup(app: &mut App) {
 
 fn open_env_var_popup(app: &mut App) {
     let Some(env_idx) = app.env_popup_selected_idx.checked_sub(1) else {
-        set_status(app, "⚠️ Cannot edit variables for 'No Environment'.");
+        set_status(app, "❗ Cannot edit variables for 'No Environment'.");
         return;
     };
     let lines = app.environments[env_idx]
@@ -644,7 +795,7 @@ fn cycle_method(app: &mut App) -> Vec<Effect> {
             req.body.body_type = body_type_for(&req.method, req.body.body_type.clone());
             format!("🔄 Method changed to {:?}", req.method)
         },
-        "⚠️ Cannot change HTTP method of a folder.",
+        "❗ Cannot change HTTP method of a folder.",
     )
 }
 
@@ -655,7 +806,7 @@ fn cycle_body_type(app: &mut App) -> Vec<Effect> {
             req.body.body_type = next_body_type(&req.body.body_type);
             format!("🔄 Body type changed to {:?}", req.body.body_type)
         },
-        "⚠️ Cannot change body type of a folder.",
+        "❗ Cannot change body type of a folder.",
     )
 }
 
@@ -713,14 +864,14 @@ fn toggle_zoom(app: &mut App) -> Vec<Effect> {
     if matches!(app.focus, Focus::HeadersEditor | Focus::BodyEditor) {
         app.zoom_editor_open = !app.zoom_editor_open;
     } else {
-        set_status(app, "⚠️ You can only zoom the Headers or Body editors.");
+        set_status(app, "❗ You can only zoom the Headers or Body editors.");
     }
     vec![]
 }
 
 fn format_body(app: &mut App) -> Vec<Effect> {
     if app.focus != Focus::BodyEditor {
-        set_status(app, "⚠️ You must be in the Body Editor to format JSON.");
+        set_status(app, "❗ You must be in the Body Editor to format JSON.");
         return vec![];
     }
     let raw = app.body_input.lines().join("\n");
@@ -756,7 +907,7 @@ fn sidebar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Up | KeyCode::Char('k') => select_previous(app),
         KeyCode::Enter => return activate_selected(app),
         KeyCode::Char('e') => app.focus = Focus::UrlBar,
-        KeyCode::Delete | KeyCode::Backspace => return delete_selected(app),
+        KeyCode::Delete | KeyCode::Backspace => ask_to_delete_selected(app),
         _ => {}
     }
     vec![]
@@ -848,18 +999,55 @@ fn cookie_pairs(header: &str) -> impl Iterator<Item = (String, String)> + '_ {
         })
 }
 
-fn delete_selected(app: &mut App) -> Vec<Effect> {
-    let Some(node) = selected_node(app) else {
-        return vec![];
-    };
-    app.delete_node(&node.id);
+/// `Delete` or `Backspace` in the sidebar: asks before deleting the selected node, since a
+/// delete is saved at once and a folder takes everything in it along.
+fn ask_to_delete_selected(app: &mut App) {
+    if let Some(node) = selected_node(app) {
+        let what = describe_node(&node, app.items_inside(&node.id));
+        app.pending_delete = Some(PendingDelete { id: node.id, what });
+    }
+}
+
+/// A node in words, for the delete prompt and the status line.
+fn describe_node(node: &VisibleNode, items_inside: usize) -> String {
+    let name = &node.name;
+    match (&node.node_type, items_inside) {
+        (NodeType::Request(_), _) => format!("request \"{name}\""),
+        (NodeType::Folder { .. }, 0) => format!("empty folder \"{name}\""),
+        (NodeType::Folder { .. }, 1) => format!("folder \"{name}\" and the 1 item in it"),
+        (NodeType::Folder { .. }, n) => format!("folder \"{name}\" and the {n} items in it"),
+    }
+}
+
+/// Keys while a delete waits for confirmation: `y` or `Enter` deletes, `n` or `Esc` keeps
+/// the node (either case, so Caps Lock does not matter), and other keys do nothing, so a
+/// second `Backspace` cannot delete.
+fn confirm_delete_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    match key.code {
+        KeyCode::Char('y' | 'Y') | KeyCode::Enter => match app.pending_delete.take() {
+            Some(pending) => delete(app, pending),
+            None => vec![],
+        },
+        KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+            if let Some(pending) = app.pending_delete.take() {
+                set_status(app, format!("Kept {}.", pending.what));
+            }
+            vec![]
+        }
+        _ => vec![],
+    }
+}
+
+/// Deletes the confirmed node and saves; the status line names what went.
+fn delete(app: &mut App, pending: PendingDelete) -> Vec<Effect> {
+    app.delete_node(&pending.id);
     // Keep the cursor on a row that still exists.
     let last = app.get_visible_nodes().len().saturating_sub(1);
     app.selected_node_idx = app.selected_node_idx.min(last);
     app.sync_ui_to_selected_node();
     vec![Effect::report(
         Io::SaveCollection,
-        "🗑️ Item deleted.",
+        format!("🚮 Deleted {}.", pending.what),
         "❌ Failed to save after delete: ",
     )]
 }
@@ -1362,7 +1550,7 @@ mod tests {
 
         assert_eq!(
             status(&app),
-            "⚠️ 'No Environment' always checks certificates."
+            "❗ 'No Environment' always checks certificates."
         );
         assert!(app.environments.iter().all(|e| !e.accept_invalid_certs));
     }
@@ -1428,7 +1616,7 @@ mod tests {
         assert!(!app.env_var_popup_open);
         assert_eq!(
             status(&app),
-            "⚠️ Cannot edit variables for 'No Environment'."
+            "❗ Cannot edit variables for 'No Environment'."
         );
     }
 
@@ -1562,11 +1750,11 @@ mod tests {
         app.focus = Focus::Response;
 
         step(&mut app, ch('t'));
-        assert_eq!(status(&app), "⚠️ No response to show as a tree.");
+        assert_eq!(status(&app), "❗ No response to show as a tree.");
 
         app.active_response = Some(response("<html>", &[]));
         step(&mut app, ch('t'));
-        assert_eq!(status(&app), "⚠️ Not JSON: the response stays as raw text.");
+        assert_eq!(status(&app), "❗ Not JSON: the response stays as raw text.");
 
         app.active_response = Some(response(r#"{"a":1}"#, &[]));
         step(&mut app, ch('t'));
@@ -1667,7 +1855,7 @@ mod tests {
 
         step(&mut app, key(KeyCode::Enter));
         assert!(
-            status(&app).starts_with(r#"⚠️ JSONPath "$.a[": "#),
+            status(&app).starts_with(r#"❗ JSONPath "$.a[": "#),
             "{}",
             status(&app)
         );
@@ -1698,6 +1886,188 @@ mod tests {
         }
         step(&mut app, key(KeyCode::Esc));
         assert_eq!(status(&app), "Filter cleared");
+    }
+
+    fn paste_text(app: &mut App, text: &str) -> Vec<Effect> {
+        handle(app, UserInput::Paste(text.to_string()))
+    }
+
+    #[test]
+    fn a_multi_line_curl_pasted_into_import_arrives_whole_and_triggers_nothing() {
+        let mut app = app();
+        step(&mut app, ctrl('o'));
+        // Terminals send a pasted newline as \r; as a key, \r would be Enter.
+        let curl = "curl -X POST https://api.test/items \\\r  -H 'X: 1' \\\r\n  -d '{\"a\":1}'";
+
+        assert!(paste_text(&mut app, curl).is_empty());
+        assert!(app.import_popup_open);
+        assert_eq!(
+            app.import_input.lines(),
+            [
+                "curl -X POST https://api.test/items \\",
+                "  -H 'X: 1' \\",
+                "  -d '{\"a\":1}'"
+            ]
+        );
+        assert_eq!(status(&app), "");
+    }
+
+    #[test]
+    fn a_paste_into_an_editor_is_text_in_any_vim_mode() {
+        for mode in [VimMode::Normal, VimMode::Insert] {
+            let mut app = app();
+            step(&mut app, key(KeyCode::F(4)));
+            app.vim_mode = mode;
+            app.focus = Focus::BodyEditor;
+            app.body_input = tui_textarea::TextArea::default();
+
+            // In Normal mode, typed, `dd` would delete a line and `x` a character.
+            paste_text(&mut app, "dd\nx");
+            assert_eq!(app.body_input.lines(), ["dd", "x"], "{mode:?}");
+            assert_eq!(app.vim_mode, mode);
+            assert!(app.focus == Focus::BodyEditor);
+        }
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_field_that_takes_typing() {
+        /// A field: its name, how to open it empty, and how to read it back.
+        type Case = (&'static str, fn(&mut App), fn(&mut App) -> String);
+        let cases: [Case; 7] = [
+            (
+                "headers",
+                |app| {
+                    app.focus = Focus::HeadersEditor;
+                    app.headers_input = tui_textarea::TextArea::default();
+                },
+                |app| app.headers_input.lines().join("|"),
+            ),
+            (
+                "cookie jar",
+                |app| {
+                    open_cookies(app);
+                    app.cookie_input = tui_textarea::TextArea::default();
+                },
+                |app| app.cookie_input.lines().join("|"),
+            ),
+            (
+                "variables",
+                |app| {
+                    app.env_var_popup_open = true;
+                    app.env_var_input = tui_textarea::TextArea::default();
+                },
+                |app| app.env_var_input.lines().join("|"),
+            ),
+            (
+                "URL",
+                |app| {
+                    app.focus = Focus::UrlBar;
+                    app.url_input = tui_input::Input::default();
+                },
+                |app| app.url_input.value().to_string(),
+            ),
+            (
+                "rename",
+                |app| {
+                    open_rename(app);
+                    app.rename_input = tui_input::Input::default();
+                },
+                |app| app.rename_input.value().to_string(),
+            ),
+            ("new environment", open_new_env_popup, |app| {
+                app.new_env_input.value().to_string()
+            }),
+            (
+                "filter",
+                |app| {
+                    app.focus = Focus::Response;
+                    app.response_viewer.open_filter_line();
+                },
+                |app| {
+                    app.response_viewer
+                        .filter_line()
+                        .unwrap()
+                        .value()
+                        .to_string()
+                },
+            ),
+        ];
+        for (name, open, read) in cases {
+            let mut app = app();
+            open(&mut app);
+            assert!(paste_text(&mut app, "a\r\nb").is_empty(), "{name}");
+            let want = match read(&mut app).contains('|') {
+                true => "a|b",
+                false => "a b",
+            };
+            assert_eq!(read(&mut app), want, "{name}");
+            assert_eq!(status(&app), "", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_one_line_field_drops_line_breaks_at_the_ends_and_keeps_its_cursor() {
+        let mut app = app();
+        app.focus = Focus::UrlBar;
+        app.url_input = tui_input::Input::default().with_value("https://".into());
+        paste_text(&mut app, "\napi.test/items\n");
+        assert_eq!(app.url_input.value(), "https://api.test/items");
+        assert_eq!(app.url_input.cursor(), "https://api.test/items".len());
+    }
+
+    #[test]
+    fn a_paste_where_nothing_takes_text_runs_no_keys() {
+        let mut app = super::tests::app();
+        // As keys in the sidebar, `n` would do nothing but `q` would quit.
+        paste_text(&mut app, "q");
+        assert!(!matches!(app.current_screen, CurrentScreen::Exiting));
+        assert_eq!(status(&app), "❗ Nothing here takes pasted text.");
+
+        let mut app = super::tests::app();
+        app.focus = Focus::Response;
+        paste_text(&mut app, "t");
+        assert_eq!(status(&app), "❗ Nothing here takes pasted text.");
+
+        let mut app = super::tests::app();
+        step(&mut app, ctrl('e'));
+        paste_text(&mut app, "n");
+        assert!(app.env_popup_open && !app.new_env_popup_open);
+        assert_eq!(status(&app), "❗ Nothing here takes pasted text.");
+    }
+
+    #[test]
+    fn a_key_still_goes_through_step() {
+        let mut app = app();
+        handle(&mut app, UserInput::Key(ch('q')));
+        assert!(matches!(app.current_screen, CurrentScreen::Exiting));
+    }
+
+    proptest! {
+        /// Every line break comes out as `\n`, and the text between them is kept. (A `\r`
+        /// right before a `\n` is one break, so the parts between breaks are not empty.)
+        #[test]
+        fn line_breaks_become_newlines(
+            parts in prop::collection::vec("[a-z ]{1,5}", 1..5),
+            breaks in prop::collection::vec(prop_oneof![Just("\n"), Just("\r"), Just("\r\n")], 4),
+        ) {
+            let text: String = parts
+                .iter()
+                .zip(breaks.iter().cycle())
+                .map(|(part, line_break)| format!("{part}{line_break}"))
+                .collect();
+            let unix = unix_line_breaks(&text);
+            prop_assert!(!unix.contains('\r'));
+            let want: String = parts.iter().map(|part| format!("{part}\n")).collect();
+            prop_assert_eq!(unix, want);
+        }
+
+        /// One line has no line break, and only line breaks became spaces or went.
+        #[test]
+        fn one_line_has_no_line_breaks(text in "[a-z \n]{0,20}") {
+            let line = one_line(&text);
+            prop_assert!(!line.contains('\n'));
+            prop_assert_eq!(line.replace(' ', ""), text.replace([' ', '\n'], ""));
+        }
     }
 
     #[test]
@@ -1835,9 +2205,9 @@ mod tests {
         let mut app = app();
         app.selected_node_idx = 1;
         assert!(step(&mut app, ctrl('y')).is_empty());
-        assert_eq!(status(&app), "⚠️ Cannot change HTTP method of a folder.");
+        assert_eq!(status(&app), "❗ Cannot change HTTP method of a folder.");
         assert!(step(&mut app, ctrl('b')).is_empty());
-        assert_eq!(status(&app), "⚠️ Cannot change body type of a folder.");
+        assert_eq!(status(&app), "❗ Cannot change body type of a folder.");
 
         let mut empty = empty_app();
         assert!(step(&mut empty, ctrl('y')).is_empty());
@@ -1851,7 +2221,7 @@ mod tests {
         assert!(!app.zoom_editor_open);
         assert_eq!(
             status(&app),
-            "⚠️ You can only zoom the Headers or Body editors."
+            "❗ You can only zoom the Headers or Body editors."
         );
         for focus in [Focus::HeadersEditor, Focus::BodyEditor] {
             app.focus = focus;
@@ -1868,7 +2238,7 @@ mod tests {
         step(&mut app, key(KeyCode::F(3)));
         assert_eq!(
             status(&app),
-            "⚠️ You must be in the Body Editor to format JSON."
+            "❗ You must be in the Body Editor to format JSON."
         );
 
         app.focus = Focus::BodyEditor;
@@ -2037,20 +2407,103 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_delete_removes_and_keeps_cursor_in_range() {
-        for k in [key(KeyCode::Delete), key(KeyCode::Backspace)] {
+    fn delete_asks_first_and_y_or_enter_deletes_and_names_what_went() {
+        for (ask, confirm) in [
+            (key(KeyCode::Delete), ch('y')),
+            (key(KeyCode::Delete), ch('Y')),
+            (key(KeyCode::Backspace), key(KeyCode::Enter)),
+        ] {
             let mut app = app();
             app.selected_node_idx = 1;
-            let effect = only(step(&mut app, k));
+            assert!(step(&mut app, ask).is_empty());
+            assert_eq!(
+                app.get_visible_nodes().len(),
+                2,
+                "nothing goes before confirming"
+            );
+            assert_eq!(
+                app.pending_delete,
+                Some(PendingDelete {
+                    id: "f1".into(),
+                    what: "folder \"Folder\" and the 1 item in it".into()
+                })
+            );
+
+            let effect = only(step(&mut app, confirm));
             assert_report(
                 &effect,
-                "🗑️ Item deleted.",
+                "🚮 Deleted folder \"Folder\" and the 1 item in it.",
                 "❌ Failed to save after delete: ",
             );
             assert_eq!(app.get_visible_nodes().len(), 1);
             assert_eq!(app.selected_node_idx, 0);
+            assert_eq!(app.pending_delete, None);
         }
-        assert!(step(&mut empty_app(), key(KeyCode::Delete)).is_empty());
+        let mut empty = empty_app();
+        assert!(step(&mut empty, key(KeyCode::Delete)).is_empty());
+        assert_eq!(empty.pending_delete, None);
+    }
+
+    #[test]
+    fn n_or_esc_keeps_the_node_and_other_keys_wait() {
+        for keep in [ch('n'), ch('N'), key(KeyCode::Esc)] {
+            let mut app = app();
+            step(&mut app, key(KeyCode::Backspace));
+
+            // A second Backspace, or any other key, neither deletes nor answers.
+            for other in [
+                key(KeyCode::Backspace),
+                key(KeyCode::Delete),
+                ch('q'),
+                ch('j'),
+            ] {
+                assert!(step(&mut app, other).is_empty());
+            }
+            assert!(app.pending_delete.is_some());
+            assert!(!matches!(app.current_screen, CurrentScreen::Exiting));
+            assert_eq!(app.selected_node_idx, 0);
+
+            assert!(step(&mut app, keep).is_empty());
+            assert_eq!(app.pending_delete, None);
+            assert_eq!(app.get_visible_nodes().len(), 2);
+            assert_eq!(status(&app), "Kept request \"One\".");
+        }
+    }
+
+    #[test]
+    fn a_confirm_key_with_nothing_pending_does_nothing() {
+        let mut app = app();
+        assert!(confirm_delete_key(&mut app, ch('y')).is_empty());
+        assert!(confirm_delete_key(&mut app, ch('n')).is_empty());
+        assert_eq!(app.get_visible_nodes().len(), 2);
+        assert_eq!(status(&app), "");
+    }
+
+    #[test]
+    fn a_node_is_described_by_kind_name_and_what_is_inside() {
+        let node = |node_type| VisibleNode {
+            id: "x".into(),
+            name: "Users".into(),
+            depth: 0,
+            node_type,
+        };
+        let folder = || node(NodeType::Folder { expanded: false });
+        let req = node(NodeType::Request(Box::new(request(
+            "x",
+            "Users",
+            HttpMethod::GET,
+            BodyType::None,
+        ))));
+        assert_eq!(describe_node(&req, 0), "request \"Users\"");
+        assert_eq!(describe_node(&folder(), 0), "empty folder \"Users\"");
+        assert_eq!(
+            describe_node(&folder(), 1),
+            "folder \"Users\" and the 1 item in it"
+        );
+        assert_eq!(
+            describe_node(&folder(), 3),
+            "folder \"Users\" and the 3 items in it"
+        );
     }
 
     #[test]

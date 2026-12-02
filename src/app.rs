@@ -13,6 +13,14 @@ pub enum NodeType {
     Request(Box<ApiRequest>),
 }
 
+/// A node to delete once the user confirms: its id, and what it is in words for the prompt
+/// and the status line, such as `folder "Users" and the 3 items in it`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDelete {
+    pub id: String,
+    pub what: String,
+}
+
 // Represents one visible line in the sidebar
 pub struct VisibleNode {
     pub id: String,
@@ -74,6 +82,9 @@ pub struct App<'a> {
     pub rename_popup_open: bool,
     pub rename_input: Input,
 
+    /// A delete asked for in the sidebar and waiting for the user to confirm it.
+    pub pending_delete: Option<PendingDelete>,
+
     // --- Tree State ---
     pub root_collection: Collection,
     pub expanded_folders: HashSet<String>, // Stores IDs of open Folders
@@ -127,6 +138,7 @@ impl<'a> App<'a> {
             env_popup_selected_idx: 0,
             rename_popup_open: false,
             rename_input: Input::default(),
+            pending_delete: None,
             new_env_popup_open: false,
             new_env_input: Input::default(),
             env_var_popup_open: false,
@@ -314,6 +326,15 @@ impl<'a> App<'a> {
             .is_some()
     }
 
+    /// How many requests and folders are inside the node `id`, at any depth: zero for a
+    /// request, an empty folder, or an id not in the tree.
+    pub fn items_inside(&self, id: &str) -> usize {
+        match find(&self.root_collection.items, id) {
+            Some(CollectionItem::Folder(folder)) => count_items(&folder.items),
+            _ => 0,
+        }
+    }
+
     pub fn rename_node(&mut self, target_id: &str, new_name: &str) {
         Self::rename_recursive(&mut self.root_collection.items, target_id, new_name);
     }
@@ -355,6 +376,26 @@ fn set_name(item: &mut CollectionItem, name: &str) {
         CollectionItem::Request(r) => r.name = name.to_string(),
         CollectionItem::Folder(f) => f.name = name.to_string(),
     }
+}
+
+/// The node whose id is `id`, searching each node before its children.
+fn find<'a>(items: &'a [CollectionItem], id: &str) -> Option<&'a CollectionItem> {
+    items.iter().find_map(|item| match item {
+        _ if item_id(item) == id => Some(item),
+        CollectionItem::Folder(folder) => find(&folder.items, id),
+        CollectionItem::Request(_) => None,
+    })
+}
+
+/// The requests and folders in `items`, and in every folder among them.
+fn count_items(items: &[CollectionItem]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            CollectionItem::Folder(folder) => 1 + count_items(&folder.items),
+            CollectionItem::Request(_) => 1,
+        })
+        .sum()
 }
 
 /// The first node, in display order (each node before its children), that `is_target`
@@ -674,6 +715,59 @@ mod tests {
                 serde_json::to_value(&spec).unwrap()
             );
         }
+    }
+
+    /// An app holding `items` with every folder open, so every node has a row.
+    fn fully_open(items: Vec<CollectionItem>) -> App<'static> {
+        let root = Collection {
+            id: "root".to_string(),
+            name: "Root".to_string(),
+            description: None,
+            items,
+        };
+        let mut app = App::new(root, Vec::new());
+        app.expanded_folders = (0..5).map(|n| format!("n{n}")).collect();
+        app
+    }
+
+    proptest! {
+        /// With every folder open, what is inside a node is the rows indented below it,
+        /// up to the next row at its depth or above: none for a request.
+        #[test]
+        fn items_inside_are_the_rows_below_an_open_folder(
+            items in collection_items(),
+            target in node_id(),
+        ) {
+            let app = fully_open(items);
+            let rows = app.get_visible_nodes();
+            let want = match rows.iter().position(|row| row.id == target) {
+                Some(at) if matches!(rows[at].node_type, NodeType::Folder { .. }) => rows[at + 1..]
+                    .iter()
+                    .take_while(|row| row.depth > rows[at].depth)
+                    .count(),
+                _ => 0,
+            };
+            prop_assert_eq!(app.items_inside(&target), want);
+        }
+    }
+
+    #[test]
+    fn items_inside_counts_every_depth() {
+        let mut inner = sample_folder("n1", "inner");
+        inner
+            .items
+            .push(CollectionItem::Request(sample_request("n2", "a")));
+        let mut outer = sample_folder("n0", "outer");
+        outer.items.push(CollectionItem::Folder(inner));
+        outer
+            .items
+            .push(CollectionItem::Request(sample_request("n3", "b")));
+        let app = fully_open(vec![CollectionItem::Folder(outer)]);
+
+        assert_eq!(app.items_inside("n0"), 3);
+        assert_eq!(app.items_inside("n1"), 1);
+        assert_eq!(app.items_inside("n2"), 0);
+        assert_eq!(app.items_inside("missing"), 0);
     }
 
     // The four tree walks below are the versions from before `find_mut` and

@@ -6,19 +6,21 @@
 //! `Terminal` backend, an executor), so the loop and the worker run under test as well.
 
 use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyEvent};
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::execute;
 use ratatui::{Terminal, backend::Backend};
 use tokio::sync::mpsc;
 
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
 use crate::engine::HttpManager;
 use crate::errors;
-use crate::input::{self, Effect, Io};
+use crate::input::{self, Effect, Io, UserInput};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
@@ -156,19 +158,19 @@ impl Shell<'_> {
     }
 }
 
-/// The event loop: draw, apply at most one key from `next_key`, then apply every finished
-/// network message, until the app asks to exit.
+/// The event loop: draw, apply at most one key press or paste from `next_input`, then apply
+/// every finished network message, until the app asks to exit.
 pub async fn run<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App<'_>,
     shell: &Shell<'_>,
     worker_messages: &mut mpsc::Receiver<UiMessage>,
-    mut next_key: impl FnMut() -> io::Result<Option<KeyEvent>>,
+    mut next_input: impl FnMut() -> io::Result<Option<UserInput>>,
 ) -> Result<(), Box<dyn Error>> {
     while !matches!(app.current_screen, CurrentScreen::Exiting) {
         terminal.draw(|f| ui::render(f, app))?;
-        if let Some(key) = next_key()? {
-            let effects = input::step(app, key);
+        if let Some(input) = next_input()? {
+            let effects = input::handle(app, input);
             shell.run_effects(app, effects).await?;
         }
         while let Ok(message) = worker_messages.try_recv() {
@@ -179,12 +181,50 @@ pub async fn run<B: Backend>(
     Ok(())
 }
 
-/// The key in a terminal event; `None` for mouse, resize, paste and focus events.
-pub fn key_event(event: Event) -> Option<KeyEvent> {
+/// The key press or paste in a terminal event; `None` for mouse, resize and focus events.
+pub fn user_input(event: Event) -> Option<UserInput> {
     match event {
-        Event::Key(key) => Some(key),
+        Event::Key(key) => Some(UserInput::Key(key)),
+        Event::Paste(text) => Some(UserInput::Paste(text)),
         _ => None,
     }
+}
+
+/// The terminal refused to turn bracketed paste on or off.
+#[derive(Debug)]
+pub struct PasteModeError {
+    /// "turn on" or "turn off".
+    action: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for PasteModeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bracketed paste: {}", self.action, self.source)
+    }
+}
+
+impl Error for PasteModeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Turns on bracketed paste in the terminal `out` writes to, so a paste arrives as one
+/// [`Event::Paste`] instead of as keystrokes.
+pub fn enable_paste(out: &mut impl io::Write) -> Result<(), PasteModeError> {
+    execute!(out, EnableBracketedPaste).map_err(|source| PasteModeError {
+        action: "turn on",
+        source,
+    })
+}
+
+/// Turns bracketed paste off, so the shell the app returns to gets pasted text as usual.
+pub fn disable_paste(out: &mut impl io::Write) -> Result<(), PasteModeError> {
+    execute!(out, DisableBracketedPaste).map_err(|source| PasteModeError {
+        action: "turn off",
+        source,
+    })
 }
 
 /// A future that runs one request.
@@ -241,7 +281,7 @@ pub async fn run_worker<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use std::collections::HashMap;
 
@@ -496,9 +536,14 @@ mod tests {
             .await
             .unwrap();
         let mut keys = vec![
-            Some(key(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Some(UserInput::Key(key(KeyCode::Char('q'), KeyModifiers::NONE))),
             None,
-            Some(key(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+            // A paste in the sidebar types nothing: its `q` would otherwise quit here.
+            Some(UserInput::Paste("q".into())),
+            Some(UserInput::Key(key(
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL,
+            ))),
         ];
         // Running out of keys is an error, so a `q` that stops quitting fails the test
         // instead of looping forever.
@@ -535,10 +580,52 @@ mod tests {
     }
 
     #[test]
-    fn key_event_keeps_only_keys() {
+    fn user_input_keeps_keys_and_pastes() {
         let k = key(KeyCode::Char('a'), KeyModifiers::NONE);
-        assert_eq!(key_event(Event::Key(k)), Some(k));
-        assert_eq!(key_event(Event::FocusGained), None);
+        assert_eq!(user_input(Event::Key(k)), Some(UserInput::Key(k)));
+        assert_eq!(
+            user_input(Event::Paste("a\nb".into())),
+            Some(UserInput::Paste("a\nb".into()))
+        );
+        assert_eq!(user_input(Event::FocusGained), None);
+    }
+
+    /// A terminal that takes no output.
+    struct Closed;
+
+    impl io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("terminal closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn paste_mode_is_turned_on_and_off_with_the_terminal_codes() {
+        let mut out = Vec::new();
+        enable_paste(&mut out).unwrap();
+        disable_paste(&mut out).unwrap();
+        assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
+    }
+
+    #[test]
+    fn a_terminal_that_refuses_paste_mode_is_an_error() {
+        let on = enable_paste(&mut Closed).unwrap_err();
+        assert_eq!(on.to_string(), "turn on bracketed paste: terminal closed");
+        let off = disable_paste(&mut Closed).unwrap_err();
+        assert_eq!(off.to_string(), "turn off bracketed paste: terminal closed");
+    }
+
+    #[test]
+    fn a_paste_mode_error_names_the_change_and_keeps_its_cause() {
+        let e = PasteModeError {
+            action: "turn on",
+            source: io::Error::other("not a tty"),
+        };
+        assert_eq!(e.to_string(), "turn on bracketed paste: not a tty");
+        assert_eq!(e.source().unwrap().to_string(), "not a tty");
     }
 
     fn echo(req: ApiRequest, _env: Option<Environment>) -> Execution {

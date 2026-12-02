@@ -48,6 +48,8 @@ reqtuitui
 
 `reqtuitui` is heavily keyboard-driven. Here are the primary shortcuts to navigate and use the application efficiently:
 
+**Pasting:** Text you paste with your terminal's paste shortcut arrives whole, as one edit, in the field that takes typing (the editors in any Vim mode, the URL bar, and the popups' text fields). A multi-line cURL command can be pasted straight into the import popup (`Ctrl + O`). Pasted text never runs as shortcuts; where no field takes text, such as the sidebar, the status line says so. This needs a terminal that supports bracketed paste, as most current terminals and tmux do.
+
 #### Global Shortcuts
 - **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body -> Response)
 - **`Ctrl + N`**: Create a new request
@@ -72,7 +74,7 @@ When the sidebar is focused:
 - **`Down` / `j`**: Move selection down
 - **`Enter`**: Toggle folder expansion or execute the selected request
 - **`e`**: Edit the URL of the selected request
-- **`Delete` / `Backspace`**: Delete the selected item
+- **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
 - **`q`**: Quit application
 
 #### Response Pane
