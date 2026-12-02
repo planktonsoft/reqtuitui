@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `Ctrl + Y` cycles through all seven HTTP methods, OPTIONS and HEAD included. They could not be chosen from the keyboard before, and cycling from them (in a request imported from cURL) jumped back to GET.
+- Pasted text arrives as one edit instead of as keystrokes. A pasted newline no longer acts as `Enter`, and pasted letters no longer run as Vim commands or shortcuts. Multi-line cURL commands paste straight into the import popup. Bracketed paste is turned on at start and off on exit, also after a crash.
 
 ## [0.4.0] - 2026-12-01
 

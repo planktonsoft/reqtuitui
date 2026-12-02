@@ -17,10 +17,11 @@ mod vim;
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{self, KeyEvent};
+use crossterm::event;
 use tokio::sync::mpsc;
 
 use crate::app::{UiMessage, WorkMessage};
+use crate::input::UserInput;
 use crate::shell::Shell;
 
 const DB_PATH: &str = ".reqtuitui_db";
@@ -49,16 +50,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Panics if the terminal can't be set up; also restores the terminal on any later panic.
     let mut terminal = ratatui::init();
-    let result = shell::run(&mut terminal, &mut app, &shell, &mut from_worker, read_key).await;
+    let result = run_with_paste(&mut terminal, &mut app, &shell, &mut from_worker).await;
     ratatui::restore();
     result
 }
 
-/// The next key press, or `None` if there was none within one tick or the event wasn't a key.
-fn read_key() -> io::Result<Option<KeyEvent>> {
+/// Runs the app with bracketed paste on, turning it off again even when the run fails; a
+/// run error is the one reported.
+async fn run_with_paste(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut app::App<'_>,
+    shell: &Shell<'_>,
+    from_worker: &mut mpsc::Receiver<UiMessage>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    shell::enable_paste()?;
+    let ran = shell::run(terminal, app, shell, from_worker, read_input).await;
+    ran.and(shell::disable_paste().map_err(Into::into))
+}
+
+/// The next key press or paste, or `None` if there was none within one tick or the event
+/// was neither.
+fn read_input() -> io::Result<Option<UserInput>> {
     event::poll(TICK)
         .and_then(|ready| ready.then(event::read).transpose())
-        .map(|event| event.and_then(shell::key_event))
+        .map(|event| event.and_then(shell::user_input))
 }
 
 fn copy_to_clipboard(text: String) -> Result<(), String> {
