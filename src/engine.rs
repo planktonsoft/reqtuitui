@@ -278,7 +278,7 @@ mod tests {
     use super::*;
     use crate::models::{BodyType, HttpMethod, RequestBody};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     #[test]
     fn test_map_method() {
@@ -576,13 +576,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_send_names_method_and_url_and_keeps_the_cause() {
-        // Bind then drop a listener: its port is now closed, so connect is refused.
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let url = format!("http://{}/users", addr);
+        // A port bound but never listened on refuses connections. It stays bound until the
+        // test ends, so a test running alongside cannot be handed it. Binding and dropping a
+        // listener instead freed the port, and a parallel test's server could take it and
+        // answer, which failed this test now and then.
+        let closed = TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}/users", closed.local_addr().unwrap());
 
         let err = HttpManager::new()
             .unwrap()
@@ -591,7 +591,8 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().starts_with(&format!("send GET {url}: ")));
-        assert!(std::error::Error::source(&err).is_some());
+        let chain = crate::errors::chain(&err);
+        assert!(chain.contains("Connection refused"), "{chain}");
     }
 
     #[tokio::test]
