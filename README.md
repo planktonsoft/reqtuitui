@@ -56,7 +56,7 @@ reqtuitui
 - **`Ctrl + E`**: Open Environment variables popup
 - **`Ctrl + G`**: Open the Global Cookie Jar popup editor
 - **`Ctrl + O`**: Import cURL command
-- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH)
+- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD)
 - **`Ctrl + B`**: Cycle request body type (None, RawJson, RawText, FormData)
 - **`Ctrl + R`**: Rename selected folder or request
 - **`F2`**: Toggle Zen Mode (zoom/unzoom) for Headers and Body editors
