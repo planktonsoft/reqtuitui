@@ -358,6 +358,7 @@ fn paste_target(app: &App) -> Option<PasteInto> {
     }
 }
 
+/// The text box that `text_box` names.
 fn text_area<'t, 'a>(
     app: &'t mut App<'a>,
     text_box: TextBox,
@@ -1019,14 +1020,15 @@ fn describe_node(node: &VisibleNode, items_inside: usize) -> String {
 }
 
 /// Keys while a delete waits for confirmation: `y` or `Enter` deletes, `n` or `Esc` keeps
-/// the node, and other keys do nothing, so a second `Backspace` cannot delete.
+/// the node (either case, so Caps Lock does not matter), and other keys do nothing, so a
+/// second `Backspace` cannot delete.
 fn confirm_delete_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     match key.code {
-        KeyCode::Char('y') | KeyCode::Enter => match app.pending_delete.take() {
+        KeyCode::Char('y' | 'Y') | KeyCode::Enter => match app.pending_delete.take() {
             Some(pending) => delete(app, pending),
             None => vec![],
         },
-        KeyCode::Char('n') | KeyCode::Esc => {
+        KeyCode::Char('n' | 'N') | KeyCode::Esc => {
             if let Some(pending) = app.pending_delete.take() {
                 set_status(app, format!("Kept {}.", pending.what));
             }
@@ -2408,6 +2410,7 @@ mod tests {
     fn delete_asks_first_and_y_or_enter_deletes_and_names_what_went() {
         for (ask, confirm) in [
             (key(KeyCode::Delete), ch('y')),
+            (key(KeyCode::Delete), ch('Y')),
             (key(KeyCode::Backspace), key(KeyCode::Enter)),
         ] {
             let mut app = app();
@@ -2443,7 +2446,7 @@ mod tests {
 
     #[test]
     fn n_or_esc_keeps_the_node_and_other_keys_wait() {
-        for keep in [ch('n'), key(KeyCode::Esc)] {
+        for keep in [ch('n'), ch('N'), key(KeyCode::Esc)] {
             let mut app = app();
             step(&mut app, key(KeyCode::Backspace));
 

@@ -681,8 +681,9 @@ mod tests {
     /// are two columns everywhere.
     #[test]
     fn no_source_file_uses_an_emoji_variation_selector() {
-        for entry in std::fs::read_dir("src").unwrap() {
-            let path = entry.unwrap().path();
+        let files = rust_files(std::path::Path::new("src"));
+        assert!(files.iter().any(|f| f.ends_with("ui.rs")), "{files:?}");
+        for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
             for (n, line) in text.lines().enumerate() {
                 assert!(
@@ -693,6 +694,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every `.rs` file under `dir`, in its subfolders too.
+    fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| match path.is_dir() {
+                true => rust_files(&path),
+                false => vec![path]
+                    .into_iter()
+                    .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+                    .collect(),
+            })
+            .collect()
     }
 
     #[test]
