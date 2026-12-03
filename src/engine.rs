@@ -1,10 +1,11 @@
 use std::{collections::HashMap, str::FromStr, time::Instant};
 
 use reqwest::{
-    Client, Method,
-    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, SET_COOKIE},
+    Client, Method, Url,
+    header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue},
 };
 
+use crate::cookies::{CookieJar, cookie_header, unix_now};
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
 use crate::parser::TemplateParser;
 
@@ -92,17 +93,20 @@ fn response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
-    let mut extracted_cookies = HashMap::new();
-    for cookie_header in headers.get_all(SET_COOKIE) {
-        if let Ok(c_str) = cookie_header.to_str()
-            && let Some(first_part) = c_str.split(';').next()
-            && let Some((k, v)) = first_part.split_once('=')
-        {
-            extracted_cookies.insert(k.trim().to_string(), v.trim().to_string());
-        }
+/// Adds the jar's cookies for `url` to the request's own `Cookie` header; on a name clash
+/// the request's cookie wins, as it was written for this request.
+fn add_jar_cookies(headers: &mut HeaderMap, jar: &CookieJar, url: &Url, now: i64) {
+    let explicit = match headers.get(COOKIE).map(HeaderValue::to_str) {
+        // A Cookie header that is not visible ASCII is sent as the user wrote it.
+        Some(Err(_)) => return,
+        Some(Ok(value)) => Some(value),
+        None => None,
+    };
+    if let Some(value) = cookie_header(explicit, &jar.cookies_for(url, now))
+        .and_then(|merged| HeaderValue::from_str(&merged).ok())
+    {
+        headers.insert(COOKIE, value);
     }
-    extracted_cookies
 }
 
 /// An HTTP client could not be built; names which certificate setting it was for and
@@ -209,10 +213,13 @@ impl HttpManager {
         }
     }
 
+    /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
+    /// `cookie_jar` that belong to the resolved URL.
     pub async fn execute(
         &self,
         req_data: ApiRequest,
         active_env: Option<&Environment>,
+        cookie_jar: &CookieJar,
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
@@ -223,13 +230,17 @@ impl HttpManager {
             url: parsed_url.clone(),
             source,
         };
-        let headers = build_headers(
+        let mut headers = build_headers(
             req_data.headers,
             &req_data.body.body_type,
             &self.parser,
             active_env,
         )
         .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
+        // A URL that does not parse gets no cookies; sending it fails below with its own error.
+        if let Ok(url) = Url::parse(&parsed_url) {
+            add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
+        }
 
         let mut request_builder = self
             .client(active_env)
@@ -249,7 +260,7 @@ impl HttpManager {
             .map_err(|e| error(RequestStage::Send, e.into()))?;
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
-        let new_cookies = extract_cookies(response.headers());
+        let final_url = response.url().to_string();
         let headers = response_headers(response.headers());
 
         // An unreadable body is an error, not a placeholder body that would look
@@ -268,7 +279,7 @@ impl HttpManager {
             headers,
             body: body_text,
             duration_ms,
-            new_cookies,
+            url: final_url,
         })
     }
 }
@@ -277,6 +288,7 @@ impl HttpManager {
 mod tests {
     use super::*;
     use crate::models::{BodyType, HttpMethod, RequestBody};
+    use reqwest::header::SET_COOKIE;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpSocket};
 
@@ -352,7 +364,7 @@ mod tests {
 
         let err = HttpManager::new()
             .unwrap()
-            .execute(req, None)
+            .execute(req, None, &CookieJar::default())
             .await
             .unwrap_err()
             .to_string();
@@ -418,7 +430,11 @@ mod tests {
 
         for env in [None, Some(environment(false))] {
             let err = manager
-                .execute(get_request(url.clone()), env.as_ref())
+                .execute(
+                    get_request(url.clone()),
+                    env.as_ref(),
+                    &CookieJar::default(),
+                )
                 .await
                 .unwrap_err();
             let message = crate::errors::chain(&err);
@@ -439,6 +455,7 @@ mod tests {
             .execute(
                 get_request(format!("https://{addr}/")),
                 Some(&environment(true)),
+                &CookieJar::default(),
             )
             .await
             .unwrap();
@@ -506,21 +523,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_extract_cookies() {
-        let mut headers = HeaderMap::new();
-        headers.append(
-            SET_COOKIE,
-            HeaderValue::from_str("session_id=12345; Path=/; HttpOnly").unwrap(),
-        );
-        headers.append(
-            SET_COOKIE,
-            HeaderValue::from_str("theme=dark; Secure").unwrap(),
-        );
+    fn jar_for(origin: &str, set_cookies: &[&str]) -> CookieJar {
+        let set_cookies: Vec<String> = set_cookies.iter().map(|h| h.to_string()).collect();
+        CookieJar::default()
+            .store_response_cookies(&set_cookies, origin, unix_now())
+            .unwrap()
+    }
 
-        let cookies = extract_cookies(&headers);
-        assert_eq!(cookies.get("session_id"), Some(&"12345".to_string()));
-        assert_eq!(cookies.get("theme"), Some(&"dark".to_string()));
+    #[test]
+    fn jar_cookies_join_the_requests_own_for_matching_urls_only() {
+        let jar = jar_for("https://api.example.com/", &["a=1", "b=2"]);
+        let url = Url::parse("https://api.example.com/x").unwrap();
+        let now = unix_now();
+
+        let mut headers = HeaderMap::new();
+        add_jar_cookies(&mut headers, &jar, &url, now);
+        assert_eq!(headers.get(COOKIE).unwrap(), "a=1; b=2");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static("a=mine"));
+        add_jar_cookies(&mut headers, &jar, &url, now);
+        assert_eq!(headers.get(COOKIE).unwrap(), "a=mine; b=2");
+
+        let mut headers = HeaderMap::new();
+        let other = Url::parse("https://evil.test/").unwrap();
+        add_jar_cookies(&mut headers, &jar, &other, now);
+        assert!(headers.get(COOKIE).is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_bytes(b"x=\xff").unwrap());
+        add_jar_cookies(&mut headers, &jar, &url, now);
+        assert_eq!(headers.get(COOKIE).unwrap().as_bytes(), b"x=\xff");
     }
 
     #[tokio::test]
@@ -531,8 +564,19 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
-                let response = "HTTP/1.1 200 OK\r\nSet-Cookie: user=bob; Path=/\r\nContent-Length: 13\r\n\r\nHello, World!";
+                let n = socket.read(&mut buf).await.unwrap();
+                // Echo the request's Cookie header back as the body.
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let cookie = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("cookie: "))
+                    .unwrap_or("none")
+                    .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: user=bob; Path=/\r\nContent-Length: {}\r\n\r\n{}",
+                    cookie.len(),
+                    cookie
+                );
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
@@ -551,12 +595,28 @@ mod tests {
             },
         };
 
-        let result = manager.execute(req, None).await;
+        let origin = format!("http://{}/", addr);
+        let jar = jar_for(&origin, &["sid=1"]).store(
+            crate::cookies::parse_set_cookie(
+                "other=2",
+                &Url::parse("http://other.test/").unwrap(),
+                unix_now(),
+            )
+            .unwrap(),
+            unix_now(),
+        );
+
+        let result = manager.execute(req, None, &jar).await;
         assert!(result.is_ok());
         let resp = result.unwrap();
         assert_eq!(resp.status_code, 200);
-        assert_eq!(resp.body, "Hello, World!");
-        assert_eq!(resp.new_cookies.get("user"), Some(&"bob".to_string()));
+        // Only the cookie this host set is sent.
+        assert_eq!(resp.body, "sid=1");
+        assert_eq!(resp.url, origin);
+        assert!(
+            resp.headers
+                .contains(&("set-cookie".to_string(), "user=bob; Path=/".to_string()))
+        );
     }
 
     fn get_request(url: String) -> ApiRequest {
@@ -586,7 +646,7 @@ mod tests {
 
         let err = HttpManager::new()
             .unwrap()
-            .execute(get_request(url.clone()), None)
+            .execute(get_request(url.clone()), None, &CookieJar::default())
             .await
             .unwrap_err();
 
@@ -614,7 +674,7 @@ mod tests {
 
         let err = HttpManager::new()
             .unwrap()
-            .execute(get_request(url.clone()), None)
+            .execute(get_request(url.clone()), None, &CookieJar::default())
             .await
             .unwrap_err();
 

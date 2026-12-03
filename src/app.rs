@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::cookies::CookieJar;
 use crate::models::{ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder};
 use crate::response_viewer::ResponseViewer;
 use crate::vim::VimMode;
@@ -46,7 +47,9 @@ pub enum CurrentScreen {
 
 /// Messages sent from the TUI to the background HTTP worker
 pub enum WorkMessage {
-    RunRequest(ApiRequest, Option<Environment>),
+    /// The jar is a snapshot: the worker only reads it, and the UI thread
+    /// stores the response's cookies, so two requests in flight can't lose updates.
+    RunRequest(ApiRequest, Option<Environment>, CookieJar),
 }
 
 /// Messages sent from the background HTTP worker back to the TUI
@@ -105,7 +108,10 @@ pub struct App<'a> {
     // --- Cookie Jar State ---
     pub cookie_popup_open: bool,
     pub cookie_input: tui_textarea::TextArea<'a>,
-    pub global_cookies: HashMap<String, String>,
+    pub cookie_jar: CookieJar,
+    /// Unix seconds, set by the shell before each key or worker message: the core reads no
+    /// clock, so cookie expiry is decided from this value.
+    pub clock: i64,
 
     // --- Zen Mode State ---
     pub zoom_editor_open: bool,
@@ -149,7 +155,8 @@ impl<'a> App<'a> {
 
             cookie_popup_open: false,
             cookie_input: tui_textarea::TextArea::default(),
-            global_cookies: HashMap::new(),
+            cookie_jar: CookieJar::default(),
+            clock: 0,
 
             zoom_editor_open: false,
 

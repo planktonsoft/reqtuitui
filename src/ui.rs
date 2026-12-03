@@ -114,12 +114,12 @@ fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
 }
 
 fn render_cookie_popup(f: &mut Frame, app: &mut App) {
-    let area = centered_rect(50, 50, f.area());
+    let area = centered_rect(70, 50, f.area());
     f.render_widget(Clear, area);
 
     app.cookie_input.set_block(
         Block::default()
-            .title(" 🍪 Global Cookie Jar (Format: key=value, Ctrl+S to save) ")
+            .title(" 🍪 Cookie Jar (host name=value; Path=/; Domain=..., Ctrl+S to save) ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Magenta)),
     );
@@ -608,7 +608,7 @@ mod tests {
             headers: Vec::new(),
             body: "{\"ok\":true}".to_string(),
             duration_ms: 12,
-            new_cookies: HashMap::new(),
+            url: "http://localhost/".to_string(),
         });
         assert!(draw(&mut app).contains("200"));
     }

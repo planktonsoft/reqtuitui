@@ -1,4 +1,6 @@
+use crate::cookies::{CookieJar, StoredCookie};
 use crate::models::{ApiRequest, Collection, Environment};
+use serde::{Deserialize, Serialize};
 use sled::{Db, IVec, Tree};
 use std::{collections::HashMap, error::Error, fmt};
 
@@ -36,7 +38,29 @@ fn context<E: Error + Send + Sync + 'static>(
     }
 }
 
-const GLOBAL_COOKIES_KEY: &str = "global_cookies";
+const COOKIE_JAR_KEY: &str = "cookie_jar";
+/// Before the jar's version 1, cookies were a flat `name -> value` map with no host.
+const LEGACY_COOKIES_KEY: &str = "global_cookies";
+const COOKIE_JAR_VERSION: u32 = 1;
+
+/// The saved form of the cookie jar. `version` lets a later format migrate it.
+#[derive(Serialize, Deserialize)]
+struct CookieJarRecord {
+    version: u32,
+    cookies: Vec<StoredCookie>,
+}
+
+/// Cookies and saved auth headers live in the database, so only its owner may open it.
+#[cfg(unix)]
+fn restrict_to_owner(path: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &str) -> std::io::Result<()> {
+    Ok(())
+}
 
 pub struct StorageManager {
     _db: Db, // Keep the root db alive
@@ -50,9 +74,10 @@ pub struct StorageManager {
 }
 
 impl StorageManager {
-    /// Opens or creates a new sled database at the given path
+    /// Opens or creates a new sled database at the given path, readable by its owner only
     pub fn new(path: &str) -> Result<Self, StorageError> {
         let db = sled::open(path).map_err(context("open database", path))?;
+        restrict_to_owner(path).map_err(context("restrict database to its owner", path))?;
 
         // Create isolated namespaces (trees) for different data types
         let open_tree = |name: &str| {
@@ -197,32 +222,74 @@ impl StorageManager {
             .map_err(context("delete request", id))
     }
 
-    pub fn get_global_cookies(&self) -> Result<HashMap<String, String>, StorageError> {
+    /// The saved cookie jar, or an empty one if none was saved.
+    pub fn load_cookie_jar(&self) -> Result<CookieJar, StorageError> {
         const OP: &str = "load cookies";
         let found = self
             .collections_tree
-            .get(GLOBAL_COOKIES_KEY)
-            .map_err(context(OP, GLOBAL_COOKIES_KEY))?;
-        match found {
-            Some(data) => serde_json::from_slice(&data).map_err(context(OP, GLOBAL_COOKIES_KEY)),
-            None => Ok(HashMap::new()),
+            .get(COOKIE_JAR_KEY)
+            .map_err(context(OP, COOKIE_JAR_KEY))?;
+        let Some(data) = found else {
+            return Ok(CookieJar::default());
+        };
+        let record: CookieJarRecord =
+            serde_json::from_slice(&data).map_err(context(OP, COOKIE_JAR_KEY))?;
+        if record.version != COOKIE_JAR_VERSION {
+            return Err(StorageError {
+                operation: OP,
+                key: COOKIE_JAR_KEY.to_string(),
+                source: format!(
+                    "format version {} is not supported (expected {COOKIE_JAR_VERSION})",
+                    record.version
+                )
+                .into(),
+            });
         }
+        Ok(CookieJar::from_cookies(record.cookies))
     }
 
-    pub fn save_global_cookies(
-        &self,
-        cookies: &HashMap<String, String>,
-    ) -> Result<(), StorageError> {
+    pub fn save_cookie_jar(&self, jar: &CookieJar) -> Result<(), StorageError> {
         const OP: &str = "save cookies";
-        let data = serde_json::to_vec(cookies).map_err(context(OP, GLOBAL_COOKIES_KEY))?;
+        let record = CookieJarRecord {
+            version: COOKIE_JAR_VERSION,
+            cookies: jar.cookies().to_vec(),
+        };
+        let data = serde_json::to_vec(&record).map_err(context(OP, COOKIE_JAR_KEY))?;
         self.collections_tree
-            .insert(GLOBAL_COOKIES_KEY, data)
-            .map_err(context(OP, GLOBAL_COOKIES_KEY))?;
+            .insert(COOKIE_JAR_KEY, data)
+            .map_err(context(OP, COOKIE_JAR_KEY))?;
         // Flush like every other save: without it a crash loses the cookie jar.
         self.collections_tree
             .flush()
-            .map_err(context(OP, GLOBAL_COOKIES_KEY))?;
+            .map_err(context(OP, COOKIE_JAR_KEY))?;
         Ok(())
+    }
+
+    /// Removes cookies saved before they were bound to hosts, returning their names.
+    ///
+    /// They can't be migrated: nothing records which host set them, and sending them to
+    /// every host was the bug. The caller tells the user to add them again.
+    pub fn take_legacy_cookie_names(&self) -> Result<Vec<String>, StorageError> {
+        const OP: &str = "remove old cookies";
+        let found = self
+            .collections_tree
+            .get(LEGACY_COOKIES_KEY)
+            .map_err(context(OP, LEGACY_COOKIES_KEY))?;
+        let Some(data) = found else {
+            return Ok(Vec::new());
+        };
+        // Read before removing, so a corrupt entry is reported and left in place.
+        let legacy: HashMap<String, String> =
+            serde_json::from_slice(&data).map_err(context(OP, LEGACY_COOKIES_KEY))?;
+        self.collections_tree
+            .remove(LEGACY_COOKIES_KEY)
+            .map_err(context(OP, LEGACY_COOKIES_KEY))?;
+        self.collections_tree
+            .flush()
+            .map_err(context(OP, LEGACY_COOKIES_KEY))?;
+        let mut names: Vec<String> = legacy.into_keys().collect();
+        names.sort();
+        Ok(names)
     }
 }
 
@@ -329,12 +396,75 @@ mod tests {
     }
 
     #[test]
-    fn global_cookies_default_empty_then_round_trip() {
+    fn cookie_jar_default_empty_then_round_trip() {
         let t = temp_storage();
-        assert!(t.storage.get_global_cookies().unwrap().is_empty());
-        let cookies = HashMap::from([("sid".to_string(), "1".to_string())]);
-        t.storage.save_global_cookies(&cookies).unwrap();
-        assert_eq!(t.storage.get_global_cookies().unwrap(), cookies);
+        assert_eq!(t.storage.load_cookie_jar().unwrap(), CookieJar::default());
+        let url = reqwest::Url::parse("https://api.example.com/").unwrap();
+        let cookie = crate::cookies::parse_set_cookie("sid=1", &url, 0).unwrap();
+        let jar = CookieJar::default().store(cookie, 0);
+        t.storage.save_cookie_jar(&jar).unwrap();
+        assert_eq!(t.storage.load_cookie_jar().unwrap(), jar);
+    }
+
+    #[test]
+    fn an_unknown_cookie_jar_version_is_an_error() {
+        let t = temp_storage();
+        t.storage
+            .collections_tree
+            .insert(COOKIE_JAR_KEY, br#"{"version":99,"cookies":[]}"#.to_vec())
+            .unwrap();
+
+        let err = t.storage.load_cookie_jar().unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "load cookies \"cookie_jar\": format version 99 is not supported (expected 1)"
+        );
+    }
+
+    #[test]
+    fn old_cookies_are_removed_once_and_their_names_returned() {
+        let t = temp_storage();
+        assert!(t.storage.take_legacy_cookie_names().unwrap().is_empty());
+        t.storage
+            .collections_tree
+            .insert(LEGACY_COOKIES_KEY, br#"{"sid":"secret","a":"1"}"#.to_vec())
+            .unwrap();
+
+        assert_eq!(t.storage.take_legacy_cookie_names().unwrap(), ["a", "sid"]);
+        assert!(t.storage.take_legacy_cookie_names().unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_old_cookies_are_an_error_and_kept() {
+        let t = temp_storage();
+        t.storage
+            .collections_tree
+            .insert(LEGACY_COOKIES_KEY, b"[]".to_vec())
+            .unwrap();
+
+        let err = t.storage.take_legacy_cookie_names().unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("remove old cookies \"global_cookies\": ")
+        );
+        assert!(
+            t.storage
+                .collections_tree
+                .get(LEGACY_COOKIES_KEY)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_database_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = temp_storage();
+        let mode = std::fs::metadata(&t.dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
@@ -379,15 +509,12 @@ mod tests {
         let t = temp_storage();
         t.storage
             .collections_tree
-            .insert(GLOBAL_COOKIES_KEY, b"[]".to_vec())
+            .insert(COOKIE_JAR_KEY, b"[]".to_vec())
             .unwrap();
 
-        let err = t.storage.get_global_cookies().unwrap_err();
+        let err = t.storage.load_cookie_jar().unwrap_err();
 
-        assert!(
-            err.to_string()
-                .starts_with("load cookies \"global_cookies\": ")
-        );
+        assert!(err.to_string().starts_with("load cookies \"cookie_jar\": "));
     }
 
     #[test]
@@ -401,7 +528,7 @@ mod tests {
                 .is_none()
         );
         assert!(t.storage.get_all_environments().unwrap().is_empty());
-        assert!(t.storage.get_global_cookies().unwrap().is_empty());
+        assert_eq!(t.storage.load_cookie_jar().unwrap(), CookieJar::default());
     }
 
     #[test]

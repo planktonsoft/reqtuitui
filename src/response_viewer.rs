@@ -704,7 +704,6 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use ratatui::{Terminal, backend::TestBackend};
-    use std::collections::HashMap;
 
     #[test]
     fn test_new() {
@@ -800,7 +799,7 @@ mod tests {
             headers: Vec::new(),
             body: r#"{"foo": "bar"}"#.to_string(),
             duration_ms: 42,
-            new_cookies: HashMap::new(),
+            url: "http://localhost/".to_string(),
         };
 
         terminal
@@ -840,7 +839,7 @@ mod tests {
             headers: Vec::new(),
             body: body.to_string(),
             duration_ms: 1,
-            new_cookies: HashMap::new(),
+            url: "http://localhost/".to_string(),
         }
     }
 

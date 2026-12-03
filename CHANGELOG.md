@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Cookies are sent only to the host or domain and path that set them, `Secure` cookies only over HTTPS, and expired cookies never (#29). Previously every cookie was sent to every host.
+- Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed from the jar.
+- The local database folder is now readable by its owner only.
+
+### Changed
+- The Cookie Jar editor (`Ctrl+G`) uses `host name=value; attributes` lines, and reports a bad line instead of dropping it.
+- Cookies saved by earlier versions have no host, so they are removed on first start; the status line lists their names so you can re-add them.
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed

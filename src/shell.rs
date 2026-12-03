@@ -18,6 +18,7 @@ use ratatui::{Terminal, backend::Backend};
 use tokio::sync::mpsc;
 
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
+use crate::cookies::{CookieJar, unix_now};
 use crate::engine::HttpManager;
 use crate::errors;
 use crate::input::{self, Effect, Io, UserInput};
@@ -42,15 +43,31 @@ pub fn start(
 }
 
 /// Opens (or creates) the database at `path` and restores the app from it, with a default
-/// environment and workspace on first run.
+/// environment and workspace on first run. Cookies saved without a host by older versions
+/// are removed, and the status line names them so they can be re-added.
 ///
 /// Any load failure stops startup: falling back to defaults would hide a corrupt database,
 /// and the next save would overwrite what is left of it.
 pub fn open(path: &str) -> Result<(StorageManager, App<'static>), Box<dyn Error>> {
     let storage = StorageManager::new(path)?;
     let mut app = App::new(load_workspace(&storage)?, load_environments(&storage)?);
-    app.global_cookies = storage.get_global_cookies()?;
+    app.clock = unix_now();
+    app.cookie_jar = storage.load_cookie_jar()?.without_expired(app.clock);
+    let legacy = storage.take_legacy_cookie_names()?;
+    if !legacy.is_empty() {
+        app.status_message = Some(legacy_cookies_message(&legacy));
+    }
     Ok((storage, app))
+}
+
+/// Status line for cookies dropped by the move to host-bound cookies: they were saved with
+/// no host, so there is no safe host to send them to.
+fn legacy_cookies_message(names: &[String]) -> String {
+    format!(
+        "🍪 Removed {} saved cookie(s) with no host ({}). Cookies are now sent only to the host that set them; re-add with Ctrl+G as `host name=value`.",
+        names.len(),
+        names.join(", ")
+    )
 }
 
 /// The saved environments, or a saved "Local Dev" one when there are none yet.
@@ -124,9 +141,9 @@ impl Shell<'_> {
         let result = match io {
             Io::SaveCollection => self.storage.save_collection(&app.root_collection),
             Io::SaveEnvironment(env) => self.storage.save_environment(&env),
-            Io::SaveCookies => self.storage.save_global_cookies(&app.global_cookies),
+            Io::SaveCookies => self.storage.save_cookie_jar(&app.cookie_jar),
             Io::CopyToClipboard(text) => return Ok((self.copy)(text)),
-            Io::SendRequest(req, env) => return self.send(*req, env).await,
+            Io::SendRequest(req, env) => return self.send(*req, env, app.cookie_jar.clone()).await,
         };
         Ok(result.map_err(|e| errors::chain(&e)))
     }
@@ -135,8 +152,9 @@ impl Shell<'_> {
         &self,
         req: ApiRequest,
         env: Option<Environment>,
+        jar: CookieJar,
     ) -> Result<Result<(), String>, Box<dyn Error>> {
-        let message = WorkMessage::RunRequest(req, env);
+        let message = WorkMessage::RunRequest(req, env, jar);
         self.worker
             .send(message)
             .await
@@ -170,10 +188,12 @@ pub async fn run<B: Backend>(
     while !matches!(app.current_screen, CurrentScreen::Exiting) {
         terminal.draw(|f| ui::render(f, app))?;
         if let Some(input) = next_input()? {
+            app.clock = unix_now();
             let effects = input::handle(app, input);
             shell.run_effects(app, effects).await?;
         }
         while let Ok(message) = worker_messages.try_recv() {
+            app.clock = unix_now();
             let effects = input::on_ui_message(app, message);
             shell.run_effects(app, effects).await?;
         }
@@ -233,11 +253,11 @@ pub type Execution = Pin<Box<dyn Future<Output = Result<ApiResponse, String>> + 
 /// Runs requests with `http`, for [`run_worker`].
 pub fn http_executor(
     http: Arc<HttpManager>,
-) -> impl Fn(ApiRequest, Option<Environment>) -> Execution + Clone + Send + 'static {
-    move |req, env| {
+) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static {
+    move |req, env, jar| {
         let http = Arc::clone(&http);
         Box::pin(async move {
-            http.execute(req, env.as_ref())
+            http.execute(req, env.as_ref(), &jar)
                 .await
                 .map_err(|e| errors::chain(&e))
         })
@@ -255,9 +275,9 @@ pub async fn run_worker<F>(
     results: mpsc::Sender<UiMessage>,
     execute: F,
 ) where
-    F: Fn(ApiRequest, Option<Environment>) -> Execution + Clone + Send + 'static,
+    F: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static,
 {
-    while let Some(WorkMessage::RunRequest(req, env)) = requests.recv().await {
+    while let Some(WorkMessage::RunRequest(req, env, jar)) = requests.recv().await {
         let id = req.id.clone();
         if results
             .send(UiMessage::RequestStarted(id.clone()))
@@ -268,7 +288,7 @@ pub async fn run_worker<F>(
         }
         let (results, execute) = (results.clone(), execute.clone());
         tokio::spawn(async move {
-            let result = execute(req, env).await;
+            let result = execute(req, env, jar).await;
             // Err means the UI is gone (see above); this task ends either way.
             results
                 .send(UiMessage::RequestCompleted(id, result))
@@ -334,7 +354,7 @@ mod tests {
             headers: Vec::new(),
             body: body.to_string(),
             duration_ms: 1,
-            new_cookies: HashMap::new(),
+            url: "http://localhost/".to_string(),
         }
     }
 
@@ -350,7 +370,11 @@ mod tests {
         );
         assert_eq!(app.root_collection.name, "My Workspace");
         assert!(storage.get_collection(ROOT_WORKSPACE_ID).unwrap().is_none());
-        assert!(app.global_cookies.is_empty());
+        assert!(app.cookie_jar.cookies().is_empty());
+        assert!(
+            app.clock > 0,
+            "the clock is read before expired cookies are dropped"
+        );
     }
 
     #[test]
@@ -363,13 +387,50 @@ mod tests {
             let mut extra = app.environments[0].clone();
             extra.id = "e2".into();
             storage.save_environment(&extra).unwrap();
-            let cookies = HashMap::from([("sid".to_string(), "1".to_string())]);
-            storage.save_global_cookies(&cookies).unwrap();
+            let jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
+            storage.save_cookie_jar(&jar).unwrap();
         }
         let (_storage, app) = open(dir.path()).unwrap();
         assert_eq!(app.root_collection.name, "Mine");
         assert_eq!(app.environments.len(), 2);
-        assert_eq!(app.global_cookies["sid"], "1");
+        assert_eq!(app.cookie_jar.to_lines(0), ["example.com sid=1; Path=/"]);
+    }
+
+    #[test]
+    fn open_removes_cookies_saved_without_a_host_and_names_them() {
+        let dir = TempDir::new();
+        {
+            // The format older versions wrote: a name → value map with no host.
+            let db = sled::open(dir.path()).unwrap();
+            db.open_tree("collections")
+                .unwrap()
+                .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let (storage, app) = open(dir.path()).unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(legacy_cookies_message(&["sid".into()]).as_str())
+        );
+        assert!(app.cookie_jar.cookies().is_empty());
+        drop(storage);
+
+        let (_storage, app) = open(dir.path()).unwrap();
+        assert_ne!(
+            app.status_message.as_deref(),
+            Some(legacy_cookies_message(&[]).as_str()),
+            "with nothing left to remove, the status line says nothing about it"
+        );
+    }
+
+    #[test]
+    fn the_legacy_cookie_message_counts_and_names_what_was_removed() {
+        assert_eq!(
+            legacy_cookies_message(&["a".into(), "sid".into()]),
+            "🍪 Removed 2 saved cookie(s) with no host (a, sid). Cookies are now sent only to the host that set them; re-add with Ctrl+G as `host name=value`."
+        );
     }
 
     #[test]
@@ -447,9 +508,9 @@ mod tests {
         );
         assert_eq!(storage.get_all_environments().unwrap()[0].name, "Renamed");
 
-        app.global_cookies.insert("c".into(), "1".into());
+        app.cookie_jar = CookieJar::from_lines(["example.com c=1"], 0).unwrap();
         assert_eq!(shell.perform(&app, Io::SaveCookies).await.unwrap(), Ok(()));
-        assert_eq!(storage.get_global_cookies().unwrap()["c"], "1");
+        assert_eq!(storage.load_cookie_jar().unwrap(), app.cookie_jar);
 
         let copied = shell
             .perform(&app, Io::CopyToClipboard("x".into()))
@@ -459,8 +520,11 @@ mod tests {
 
         let send = Io::SendRequest(Box::new(sample_request("s1")), None);
         assert_eq!(shell.perform(&app, send).await.unwrap(), Ok(()));
-        let WorkMessage::RunRequest(sent, _) = requests.recv().await.unwrap();
+        // `try_recv`, not `recv`: `perform` has returned, so the request is already queued,
+        // and a send that never happened fails here instead of waiting forever.
+        let WorkMessage::RunRequest(sent, _, jar) = requests.try_recv().expect("request sent");
         assert_eq!(sent.id, "s1");
+        assert_eq!(jar, app.cookie_jar, "the worker gets a snapshot of the jar");
     }
 
     #[tokio::test]
@@ -628,7 +692,7 @@ mod tests {
         assert_eq!(e.source().unwrap().to_string(), "not a tty");
     }
 
-    fn echo(req: ApiRequest, _env: Option<Environment>) -> Execution {
+    fn echo(req: ApiRequest, _env: Option<Environment>, _jar: CookieJar) -> Execution {
         Box::pin(async move {
             if req.url.contains("fail") {
                 Err("refused".to_string())
@@ -648,7 +712,7 @@ mod tests {
         failing.url = "http://fail".into();
         for req in [sample_request("a"), failing] {
             to_worker
-                .send(WorkMessage::RunRequest(req, None))
+                .send(WorkMessage::RunRequest(req, None, CookieJar::default()))
                 .await
                 .unwrap();
         }
@@ -678,7 +742,11 @@ mod tests {
         let worker = tokio::spawn(run_worker(requests, results, echo));
 
         to_worker
-            .send(WorkMessage::RunRequest(sample_request("a"), None))
+            .send(WorkMessage::RunRequest(
+                sample_request("a"),
+                None,
+                CookieJar::default(),
+            ))
             .await
             .unwrap();
 
@@ -694,6 +762,6 @@ mod tests {
         let execute = http_executor(Arc::new(HttpManager::new().unwrap()));
         let mut req = sample_request("x");
         req.url = "http://127.0.0.1:1/".into(); // nothing listens on port 1
-        assert!(execute(req, None).await.is_err());
+        assert!(execute(req, None, CookieJar::default()).await.is_err());
     }
 }

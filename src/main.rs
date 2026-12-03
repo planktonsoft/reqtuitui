@@ -1,4 +1,5 @@
 mod app;
+mod cookies;
 mod engine;
 mod errors;
 mod formatter;
