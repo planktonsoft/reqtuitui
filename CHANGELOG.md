@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Cookies are sent only to the host or domain and path that set them, `Secure` cookies only over HTTPS, and expired cookies never (#29). Previously every cookie was sent to every host.
+- Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed from the jar.
+- A `Cookie` header set on a request is no longer overwritten by the jar.
+- The local database folder is now readable by its owner only.
+
+### Changed
+- The Cookie Jar editor (`Ctrl+G`) uses `host name=value; attributes` lines, and reports a bad line instead of dropping it.
+- Cookies saved by earlier versions have no host, so they are removed on first start; the status line lists their names so you can re-add them.
+
 ## [0.2.1] - 2026-08-25
 
 ### Fixed

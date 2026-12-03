@@ -1,4 +1,5 @@
 mod app;
+mod cookies;
 mod engine;
 mod formatter;
 mod importer;
@@ -24,6 +25,8 @@ use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
 use crate::app::{CurrentScreen, Focus, NodeType};
+use crate::cookies::{CookieJar, unix_now};
+use crate::models::ApiResponse;
 use crate::models::{
     ApiRequest, BodyType, Collection, CollectionItem, EnvVariable, Folder, HttpMethod, RequestBody,
 };
@@ -61,7 +64,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loaded_envs.push(default_env);
     }
 
-    let global_cookies = storage.get_global_cookies().unwrap_or_default();
+    let cookie_jar = storage.load_cookie_jar()?.without_expired(unix_now());
+    let legacy_cookie_names = storage.take_legacy_cookie_names()?;
 
     let my_workspace = match storage.get_collection(root_workspace_id) {
         Ok(Some(saved_collection)) => {
@@ -94,7 +98,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut app = App::new(my_workspace, loaded_envs);
-    app.global_cookies = global_cookies;
+    app.cookie_jar = cookie_jar;
+    if !legacy_cookie_names.is_empty() {
+        app.status_message = Some(legacy_cookies_message(&legacy_cookie_names));
+    }
 
     // 2. Setup Channels for Inter-Thread Communication
     let (tx_worker, mut rx_worker) = mpsc::channel::<WorkMessage>(100);
@@ -105,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         while let Some(message) = rx_worker.recv().await {
             match message {
-                WorkMessage::RunRequest(req, env) => {
+                WorkMessage::RunRequest(req, env, jar) => {
                     let req_id = req.id.clone();
                     let _ = tx_ui.send(UiMessage::RequestStarted(req_id.clone())).await;
 
@@ -114,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     tokio::spawn(async move {
                         match http_manager_clone
-                            .execute(req, env.as_ref())
+                            .execute(req, env.as_ref(), &jar)
                             .await
                             .map_err(|e| e.to_string())
                         {
@@ -160,16 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if key.code == KeyCode::Char('s') && is_ctrl {
-                    app.global_cookies.clear();
-                    for line in app.cookie_input.lines() {
-                        if let Some((k, v)) = line.split_once('=') {
-                            app.global_cookies
-                                .insert(k.trim().to_string(), v.trim().to_string());
-                        }
-                    }
-                    let _ = storage.save_global_cookies(&app.global_cookies);
-                    app.status_message = Some("🍪 Cookie Jar saved!".to_string());
-                    app.cookie_popup_open = false;
+                    save_cookie_editor(&mut app, &storage);
                     continue;
                 }
                 app.cookie_input.input(key);
@@ -643,13 +641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if key.code == KeyCode::Char('g') && is_ctrl {
                 app.cookie_popup_open = true;
-                // Format existing cookies into the text editor
-                let lines: Vec<String> = app
-                    .global_cookies
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect();
-                app.cookie_input = tui_textarea::TextArea::new(lines);
+                app.cookie_input = tui_textarea::TextArea::new(app.cookie_jar.to_lines(unix_now()));
                 continue;
             }
 
@@ -742,22 +734,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     active_req.body.content =
                                         Some(app.body_input.lines().join("\n"));
 
-                                    if !app.global_cookies.is_empty() {
-                                        let cookie_str = app
-                                            .global_cookies
-                                            .iter()
-                                            .map(|(k, v)| format!("{}={}", k, v))
-                                            .collect::<Vec<_>>()
-                                            .join("; ");
-
-                                        active_req.headers.insert("Cookie".to_string(), cookie_str);
-                                    }
-
                                     // Grab a clone of the active environment, if one is selected
                                     let active_env =
                                         app.active_env_idx.map(|idx| app.environments[idx].clone());
                                     tx_worker
-                                        .send(WorkMessage::RunRequest(active_req, active_env))
+                                        .send(WorkMessage::RunRequest(
+                                            active_req,
+                                            active_env,
+                                            app.cookie_jar.clone(),
+                                        ))
                                         .await?;
                                 }
                             }
@@ -945,13 +930,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     let mut display_res = None;
                     if let Ok(resp) = res.as_ref() {
-                        // Update global cookies with any new cookies from the response
-                        if !resp.new_cookies.is_empty() {
-                            for (k, v) in resp.new_cookies.iter() {
-                                app.global_cookies.insert(k.clone(), v.clone());
-                            }
-                            let _ = storage.save_global_cookies(&app.global_cookies);
-                        }
+                        store_response_cookies(&mut app, &storage, resp);
                         app.responses.insert(req_id.clone(), resp.clone());
                         display_res = Some(resp.clone());
                     }
@@ -1014,4 +993,154 @@ fn parse_env_vars_from_ui(lines: &[String]) -> Vec<EnvVariable> {
         }
     }
     vars
+}
+
+/// Replace the jar with the editor's lines and save it. A bad line keeps the
+/// editor open and names the line, so nothing typed is lost.
+fn save_cookie_editor(app: &mut App, storage: &StorageManager) {
+    let lines = app.cookie_input.lines().iter().map(String::as_str);
+    match CookieJar::from_lines(lines, unix_now()) {
+        Ok(jar) => {
+            app.cookie_jar = jar;
+            app.cookie_popup_open = false;
+            app.status_message = Some(match storage.save_cookie_jar(&app.cookie_jar) {
+                Ok(()) => "🍪 Cookie Jar saved!".to_string(),
+                Err(e) => format!("❌ Cookie Jar not saved: {e}"),
+            });
+        }
+        Err(e) => app.status_message = Some(format!("❌ Cookie Jar not saved: {e}")),
+    }
+}
+
+/// Store a response's cookies in the jar and save it. If saving fails the
+/// cookies still apply for this session, and the status line says so.
+fn store_response_cookies(app: &mut App, storage: &StorageManager, resp: &ApiResponse) {
+    if resp.set_cookies.is_empty() {
+        return;
+    }
+    match app
+        .cookie_jar
+        .clone()
+        .store_response_cookies(&resp.set_cookies, &resp.url, unix_now())
+    {
+        Ok(jar) => {
+            app.cookie_jar = jar;
+            if let Err(e) = storage.save_cookie_jar(&app.cookie_jar) {
+                app.status_message = Some(format!("❌ Response cookies not saved: {e}"));
+            }
+        }
+        Err(e) => app.status_message = Some(format!("❌ Response cookies not stored: {e}")),
+    }
+}
+
+/// Status line for cookies dropped by the move to host-bound cookies.
+fn legacy_cookies_message(names: &[String]) -> String {
+    format!(
+        "🍪 Removed {} saved cookie(s) with no host ({}). Cookies are now sent only to the host that set them; re-add with Ctrl+G as `host name=value`.",
+        names.len(),
+        names.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> App<'static> {
+        App::new(
+            Collection {
+                id: "root".into(),
+                name: "Root".into(),
+                description: None,
+                items: Vec::new(),
+            },
+            Vec::new(),
+        )
+    }
+
+    /// A fresh database under the system temp dir, removed by the caller.
+    fn temp_storage() -> (StorageManager, String) {
+        let path = std::env::temp_dir()
+            .join(format!("reqtuitui-main-test-{}", Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        (StorageManager::new(&path).unwrap(), path)
+    }
+
+    fn response(url: &str, set_cookies: &[&str]) -> ApiResponse {
+        ApiResponse {
+            status_code: 200,
+            headers: HashMap::new(),
+            body: String::new(),
+            duration_ms: 1,
+            url: url.to_string(),
+            set_cookies: set_cookies.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn cookie_editor_saves_valid_lines() {
+        let (storage, path) = temp_storage();
+        let mut app = test_app();
+        app.cookie_popup_open = true;
+        app.cookie_input = tui_textarea::TextArea::new(vec!["api.example.com sid=1".to_string()]);
+
+        save_cookie_editor(&mut app, &storage);
+
+        assert!(!app.cookie_popup_open);
+        assert_eq!(app.cookie_jar.cookies().len(), 1);
+        assert_eq!(storage.load_cookie_jar().unwrap(), app.cookie_jar);
+        assert_eq!(app.status_message.as_deref(), Some("🍪 Cookie Jar saved!"));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn cookie_editor_keeps_bad_input_open() {
+        let (storage, path) = temp_storage();
+        let mut app = test_app();
+        app.cookie_popup_open = true;
+        app.cookie_input = tui_textarea::TextArea::new(vec!["sid=1".to_string()]);
+
+        save_cookie_editor(&mut app, &storage);
+
+        assert!(app.cookie_popup_open);
+        assert!(app.cookie_jar.cookies().is_empty());
+        let status = app.status_message.unwrap();
+        assert!(status.contains("line 1"), "{status}");
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn response_cookies_are_stored_and_saved() {
+        let (storage, path) = temp_storage();
+        let mut app = test_app();
+
+        store_response_cookies(&mut app, &storage, &response("https://e.com/", &[]));
+        assert!(app.cookie_jar.cookies().is_empty());
+
+        store_response_cookies(&mut app, &storage, &response("https://e.com/", &["a=1"]));
+        assert_eq!(app.cookie_jar.cookies().len(), 1);
+        assert_eq!(storage.load_cookie_jar().unwrap(), app.cookie_jar);
+        assert!(
+            !app.status_message
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with('❌')
+        );
+
+        store_response_cookies(&mut app, &storage, &response("bad url", &["b=2"]));
+        assert_eq!(app.cookie_jar.cookies().len(), 1);
+        let status = app.status_message.unwrap();
+        assert!(status.contains("bad url"), "{status}");
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_message_names_the_cookies() {
+        let msg = legacy_cookies_message(&["a".to_string(), "sid".to_string()]);
+        assert!(
+            msg.contains("2 saved cookie(s)") && msg.contains("a, sid"),
+            "{msg}"
+        );
+    }
 }

@@ -1,10 +1,11 @@
 use std::{collections::HashMap, str::FromStr, time::Instant};
 
 use reqwest::{
-    Client, Method,
-    header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE},
+    Client, Method, Url,
+    header::{COOKIE, HeaderMap, HeaderName, HeaderValue, SET_COOKIE},
 };
 
+use crate::cookies::{CookieJar, cookie_header, unix_now};
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
 use crate::parser::TemplateParser;
 
@@ -73,17 +74,30 @@ fn build_headers(
     headers
 }
 
-fn extract_cookies(headers: &HeaderMap) -> HashMap<String, String> {
-    let mut extracted_cookies = HashMap::new();
-    for cookie_header in headers.get_all(SET_COOKIE) {
-        if let Ok(c_str) = cookie_header.to_str()
-            && let Some(first_part) = c_str.split(';').next()
-            && let Some((k, v)) = first_part.split_once('=')
-        {
-            extracted_cookies.insert(k.trim().to_string(), v.trim().to_string());
-        }
+/// Raw `Set-Cookie` values. A value that isn't visible ASCII is skipped, as
+/// RFC 6265 §5.2 lets a user agent ignore a cookie it can't parse.
+fn set_cookie_headers(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Add the jar's cookies for `url` to the request's own `Cookie` header.
+fn add_jar_cookies(headers: &mut HeaderMap, jar: &CookieJar, url: &Url, now: i64) {
+    let explicit = match headers.get(COOKIE).map(HeaderValue::to_str) {
+        // A non-ASCII Cookie header the user typed is sent untouched.
+        Some(Err(_)) => return,
+        Some(Ok(value)) => Some(value),
+        None => None,
+    };
+    if let Some(value) = cookie_header(explicit, &jar.cookies_for(url, now))
+        .and_then(|merged| HeaderValue::from_str(&merged).ok())
+    {
+        headers.insert(COOKIE, value);
     }
-    extracted_cookies
 }
 
 impl HttpManager {
@@ -102,18 +116,22 @@ impl HttpManager {
         &self,
         req_data: ApiRequest,
         active_env: Option<&Environment>,
+        cookie_jar: &CookieJar,
     ) -> Result<ApiResponse, Box<dyn std::error::Error>> {
         let start_time = Instant::now();
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
+        let url =
+            Url::parse(&parsed_url).map_err(|e| format!("invalid URL {parsed_url:?}: {e}"))?;
         let method = map_method(req_data.method);
-        let headers = build_headers(
+        let mut headers = build_headers(
             req_data.headers,
             &req_data.body.body_type,
             &self.parser,
             active_env,
         );
+        add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
 
-        let mut request_builder = self.client.request(method, parsed_url).headers(headers);
+        let mut request_builder = self.client.request(method, url).headers(headers);
 
         if req_data.body.body_type != BodyType::None
             && let Some(raw_body) = req_data.body.content
@@ -125,7 +143,8 @@ impl HttpManager {
         let response = request_builder.send().await?;
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
-        let new_cookies = extract_cookies(response.headers());
+        let final_url = response.url().to_string();
+        let set_cookies = set_cookie_headers(response.headers());
 
         let body_text = response
             .text()
@@ -137,7 +156,8 @@ impl HttpManager {
             headers: HashMap::new(),
             body: body_text,
             duration_ms,
-            new_cookies,
+            url: final_url,
+            set_cookies,
         })
     }
 }
@@ -205,20 +225,52 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_cookies() {
+    fn test_set_cookie_headers() {
         let mut headers = HeaderMap::new();
         headers.append(
             SET_COOKIE,
             HeaderValue::from_str("session_id=12345; Path=/; HttpOnly").unwrap(),
         );
-        headers.append(
-            SET_COOKIE,
-            HeaderValue::from_str("theme=dark; Secure").unwrap(),
-        );
+        headers.append(SET_COOKIE, HeaderValue::from_bytes(b"bin=\xff").unwrap());
+        headers.append(SET_COOKIE, HeaderValue::from_static("theme=dark; Secure"));
 
-        let cookies = extract_cookies(&headers);
-        assert_eq!(cookies.get("session_id"), Some(&"12345".to_string()));
-        assert_eq!(cookies.get("theme"), Some(&"dark".to_string()));
+        assert_eq!(
+            set_cookie_headers(&headers),
+            ["session_id=12345; Path=/; HttpOnly", "theme=dark; Secure"]
+        );
+    }
+
+    fn jar_for(origin: &str, headers: &[&str]) -> CookieJar {
+        let headers: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+        CookieJar::default()
+            .store_response_cookies(&headers, origin, unix_now())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_add_jar_cookies() {
+        let jar = jar_for("https://api.example.com/", &["a=1", "b=2"]);
+        let url = Url::parse("https://api.example.com/x").unwrap();
+        let now = unix_now();
+
+        let mut headers = HeaderMap::new();
+        add_jar_cookies(&mut headers, &jar, &url, now);
+        assert_eq!(headers.get(COOKIE).unwrap(), "a=1; b=2");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static("a=mine"));
+        add_jar_cookies(&mut headers, &jar, &url, now);
+        assert_eq!(headers.get(COOKIE).unwrap(), "a=mine; b=2");
+
+        let mut headers = HeaderMap::new();
+        let other = Url::parse("https://evil.test/").unwrap();
+        add_jar_cookies(&mut headers, &jar, &other, now);
+        assert!(headers.get(COOKIE).is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_bytes(b"x=\xff").unwrap());
+        add_jar_cookies(&mut headers, &jar, &url, now);
+        assert_eq!(headers.get(COOKIE).unwrap().as_bytes(), b"x=\xff");
     }
 
     #[tokio::test]
@@ -229,8 +281,19 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
-                let response = "HTTP/1.1 200 OK\r\nSet-Cookie: user=bob; Path=/\r\nContent-Length: 13\r\n\r\nHello, World!";
+                let n = socket.read(&mut buf).await.unwrap();
+                // Echo the request's Cookie header back as the body.
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let cookie = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("cookie: "))
+                    .unwrap_or("none")
+                    .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: user=bob; Path=/\r\nContent-Length: {}\r\n\r\n{}",
+                    cookie.len(),
+                    cookie
+                );
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
@@ -251,11 +314,51 @@ mod tests {
             post_script: None,
         };
 
-        let result = manager.execute(req, None).await;
+        let origin = format!("http://{}/", addr);
+        let jar = jar_for(&origin, &["sid=1"]).store(
+            crate::cookies::parse_set_cookie(
+                "other=2",
+                &Url::parse("http://other.test/").unwrap(),
+                unix_now(),
+            )
+            .unwrap(),
+            unix_now(),
+        );
+
+        let result = manager.execute(req, None, &jar).await;
         assert!(result.is_ok());
         let resp = result.unwrap();
         assert_eq!(resp.status_code, 200);
-        assert_eq!(resp.body, "Hello, World!");
-        assert_eq!(resp.new_cookies.get("user"), Some(&"bob".to_string()));
+        // Only the cookie set by this host is sent.
+        assert_eq!(resp.body, "sid=1");
+        assert_eq!(resp.url, origin);
+        assert_eq!(resp.set_cookies, ["user=bob; Path=/"]);
+    }
+
+    #[tokio::test]
+    async fn test_http_manager_execute_invalid_url() {
+        let manager = HttpManager::new();
+        let req = ApiRequest {
+            id: "1".to_string(),
+            name: "Test".to_string(),
+            url: "not a url".to_string(),
+            method: HttpMethod::GET,
+            headers: HashMap::new(),
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type: BodyType::None,
+                content: None,
+            },
+            pre_script: None,
+            post_script: None,
+        };
+        let err = manager
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid URL \"not a url\""),
+            "{err}"
+        );
     }
 }

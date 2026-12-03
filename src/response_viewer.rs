@@ -182,7 +182,8 @@ mod tests {
             headers: HashMap::new(),
             body: r#"{"foo": "bar"}"#.to_string(),
             duration_ms: 42,
-            new_cookies: HashMap::new(),
+            url: "http://localhost/".to_string(),
+            set_cookies: Vec::new(),
         };
 
         terminal

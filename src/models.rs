@@ -99,5 +99,8 @@ pub struct ApiResponse {
     pub headers: HashMap<String, String>,
     pub body: String,
     pub duration_ms: u128,
-    pub new_cookies: HashMap<String, String>,
+    /// The final URL after redirects: the URL the `Set-Cookie` headers came from.
+    pub url: String,
+    /// Raw `Set-Cookie` header values, stored into the jar by the UI thread.
+    pub set_cookies: Vec<String>,
 }

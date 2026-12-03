@@ -78,12 +78,19 @@ When the sidebar is focused:
 
 ### Cookie Jar Management
 
-`reqtuitui` features a built-in global cookie jar that helps manage session states seamlessly:
+`reqtuitui` keeps a cookie jar that follows the browser rules (RFC 6265), so a cookie only goes back to the server it came from:
 
-1. **Viewing/Editing Cookies:** Press **`Ctrl + G`** at any time to open the Global Cookie Jar. Type your cookies in the format `key=value` (one pair per line).
-2. **Saving:** Press **`Ctrl + S`** to save your changes and close the editor. The cookies are stored in a persistent local database.
-3. **Automatic Injection:** If cookies exist in the jar, `reqtuitui` automatically formats and injects them as a `Cookie` header (e.g., `Cookie: token=test; session=1234`) on every outgoing request.
-4. **Auto-Extraction:** When a server responds with `Set-Cookie` headers, `reqtuitui` automatically parses them, updates the global cookie jar, and persists them database-wide.
+1. **Automatic storing:** When a response has `Set-Cookie` headers, the cookies are stored with the host that set them, their `Domain`, `Path`, `Secure` flag and expiry. Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed.
+2. **Automatic sending:** A request gets only the cookies whose host or domain, and path, match its URL. `Secure` cookies are sent only over HTTPS, and expired cookies are never sent. A `Cookie` header you set on the request yourself wins over a jar cookie with the same name.
+3. **Viewing/Editing:** Press **`Ctrl + G`** to open the Cookie Jar. Each line is the host, then the cookie in `Set-Cookie` form:
+   ```
+   api.example.com session=abc123; Path=/; HttpOnly
+   example.com theme=dark; Path=/; Domain=example.com
+   ```
+   Without `Domain`, the cookie is sent only to that exact host. With `Domain`, it is also sent to subdomains. Lines starting with `#` are ignored.
+4. **Saving:** Press **`Ctrl + S`** to save. If a line can't be read, the editor stays open and the status line names the line.
+
+Cookies are saved in the local database, whose folder is readable by your user only.
 
 ## Contributing
 
