@@ -3,6 +3,11 @@ mod cookies;
 mod engine;
 mod errors;
 mod formatter;
+#[allow(
+    dead_code,
+    reason = "the .http reader and writer for #28; file-based storage, the next step, calls it"
+)]
+mod http_file;
 mod importer;
 mod input;
 mod json_filter;

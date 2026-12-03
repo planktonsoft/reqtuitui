@@ -1,0 +1,611 @@
+//! `.http` files (JetBrains HTTP Client dialect, see ADR 0001), read and written without
+//! losing anything the app does not understand.
+//!
+//! A file is kept as the text it was read from, cut into blocks at `###` separator lines.
+//! [`print`] glues the blocks back, so a file that was not edited prints as the same bytes.
+//! [`HttpFile::with_request`] rewrites one block, so editing a request leaves comments,
+//! spacing, variables and response handlers in the rest of the file untouched.
+
+use std::fmt;
+
+use crate::models::HttpMethod;
+
+/// A `.http` file as blocks of its original text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpFile {
+    /// Text before the first `###` line: file-level variables and comments, maybe a request.
+    preamble: String,
+    /// Each `###` line (with its line ending) and the text up to the next one.
+    blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Block {
+    separator: String,
+    text: String,
+}
+
+/// One request as the app edits it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpRequest {
+    /// The `###` text, else a `# @name` directive; empty when the file gives none.
+    pub name: String,
+    pub method: HttpMethod,
+    pub url: String,
+    /// In file order; a name may repeat.
+    pub headers: Vec<(String, String)>,
+    /// The text between the blank line after the headers and the block's end or its first
+    /// response handler, without the trailing line break.
+    pub body: Option<String>,
+}
+
+/// A block that does not hold a request the app can read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// The request line names a method the app cannot send (e.g. `TRACE`).
+    UnsupportedMethod(String),
+    /// A header line has no `:`.
+    MalformedHeader(String),
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedMethod(m) => write!(f, "method {m:?} is not supported"),
+            Self::MalformedHeader(line) => write!(f, "header line {line:?} has no ':'"),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+/// The methods a request line may start with, as the model names them.
+const METHODS: [(&str, HttpMethod); 7] = [
+    ("GET", HttpMethod::GET),
+    ("POST", HttpMethod::POST),
+    ("PUT", HttpMethod::PUT),
+    ("DELETE", HttpMethod::DELETE),
+    ("PATCH", HttpMethod::PATCH),
+    ("OPTIONS", HttpMethod::OPTIONS),
+    ("HEAD", HttpMethod::HEAD),
+];
+
+/// Methods the spec allows that the app cannot send yet: a line starting with one is a
+/// request the app must refuse, not a URL.
+const OTHER_METHODS: [&str; 2] = ["TRACE", "CONNECT"];
+
+/// `src` cut into blocks. Never fails: any text is a file, and [`print`] gives it back.
+pub fn parse(src: &str) -> HttpFile {
+    let mut file = HttpFile {
+        preamble: String::new(),
+        blocks: Vec::new(),
+    };
+    for line in src.split_inclusive('\n') {
+        if is_separator(line) {
+            file.blocks.push(Block {
+                separator: line.to_string(),
+                text: String::new(),
+            });
+        } else {
+            match file.blocks.last_mut() {
+                Some(block) => block.text.push_str(line),
+                None => file.preamble.push_str(line),
+            }
+        }
+    }
+    file
+}
+
+/// The file's text: the same bytes [`parse`] read, plus any rewritten blocks.
+pub fn print(file: &HttpFile) -> String {
+    let mut out = file.preamble.clone();
+    for block in &file.blocks {
+        out.push_str(&block.separator);
+        out.push_str(&block.text);
+    }
+    out
+}
+
+fn is_separator(line: &str) -> bool {
+    line.starts_with("###")
+}
+
+impl HttpFile {
+    /// The requests in the file, in order. Blocks with no request line (only comments or
+    /// variables) are skipped; a block the app cannot read is an error in its place.
+    pub fn requests(&self) -> Vec<Result<HttpRequest, RequestError>> {
+        let preamble = read_request("", &self.preamble);
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|b| read_request(separator_name(&b.separator), &b.text));
+        std::iter::once(preamble).chain(blocks).flatten().collect()
+    }
+
+    /// The file with request number `index` (as [`HttpFile::requests`] counts) replaced by
+    /// `request`; every other block keeps its text. `None` if there is no such request.
+    pub fn with_request(&self, index: usize, request: &HttpRequest) -> Option<HttpFile> {
+        let mut file = self.clone();
+        let mut seen = 0;
+        if let Some(start) = request_line_start(&self.preamble) {
+            if index == 0 {
+                // The preamble has no `###` line to carry a name, so the request moves to a
+                // block of its own; the variables and comments above it stay.
+                file.preamble.truncate(start);
+                file.blocks.insert(0, render(request));
+                return Some(file);
+            }
+            seen = 1;
+        }
+        for block in &mut file.blocks {
+            if read_request(separator_name(&block.separator), &block.text).is_some() {
+                if seen == index {
+                    *block = render(request);
+                    return Some(file);
+                }
+                seen += 1;
+            }
+        }
+        None
+    }
+
+    /// The file with `request` added as a new last block.
+    pub fn with_new_request(&self, request: &HttpRequest) -> HttpFile {
+        let mut file = self.clone();
+        let last = file
+            .blocks
+            .last_mut()
+            .map_or(&mut file.preamble, |b| &mut b.text);
+        if !last.is_empty() && !last.ends_with('\n') {
+            last.push('\n');
+        }
+        file.blocks.push(render(request));
+        file
+    }
+}
+
+/// Where the request line starts in `text`: the first line that is not blank, a comment,
+/// a variable or a response handler.
+fn request_line_start(text: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if !is_trivia(line.trim()) {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// A line that comes before a request line without being one.
+fn is_trivia(line: &str) -> bool {
+    line.is_empty() || is_comment(line) || is_variable(line) || line.starts_with('>')
+}
+
+/// The request name on a `###` line.
+fn separator_name(separator: &str) -> &str {
+    separator.trim_start_matches('#').trim()
+}
+
+/// A block's text as written for `request`.
+fn render(request: &HttpRequest) -> Block {
+    let mut text = format!("{} {}\n", method_name(&request.method), request.url);
+    for (name, value) in &request.headers {
+        text.push_str(&format!("{name}: {value}\n"));
+    }
+    if let Some(body) = &request.body {
+        text.push('\n');
+        text.push_str(body);
+        text.push('\n');
+    }
+    // A blank line before the next `###` keeps hand-written files readable.
+    text.push('\n');
+    let separator = match request.name.as_str() {
+        "" => "###\n".to_string(),
+        name => format!("### {name}\n"),
+    };
+    Block { separator, text }
+}
+
+fn method_name(method: &HttpMethod) -> &'static str {
+    METHODS
+        .iter()
+        .find(|(_, m)| m == method)
+        .map(|(name, _)| *name)
+        .expect("every HttpMethod is in METHODS")
+}
+
+/// The request in one block, `None` if the block has no request line.
+///
+/// JetBrains shape: comment and variable lines, a request line (`METHOD URL [HTTP/x]`, the
+/// method defaulting to GET), indented lines continuing the URL, header lines up to a
+/// blank line, then the body up to a response handler (`> ...`) or redirect (`>> ...`).
+fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, RequestError>> {
+    let mut lines = text.lines().peekable();
+    let mut directive_name = None;
+    let request_line = loop {
+        let line = lines.next()?;
+        let trimmed = line.trim();
+        if let Some(name) = name_directive(trimmed) {
+            directive_name = Some(name.to_string());
+        }
+        if !is_trivia(trimmed) {
+            break trimmed;
+        }
+    };
+    Some(
+        parse_request_line(request_line).and_then(|(method, mut url)| {
+            while let Some(next) =
+                lines.next_if(|l| l.starts_with([' ', '\t']) && !l.trim().is_empty())
+            {
+                url.push_str(next.trim());
+            }
+            let headers = read_headers(&mut lines)?;
+            let body = read_body(lines);
+            let name = match separator_name {
+                "" => directive_name.unwrap_or_default(),
+                name => name.to_string(),
+            };
+            Ok(HttpRequest {
+                name,
+                method,
+                url,
+                headers,
+                body,
+            })
+        }),
+    )
+}
+
+fn is_comment(line: &str) -> bool {
+    line.starts_with('#') || line.starts_with("//")
+}
+
+/// An in-place variable, `@name = value`.
+fn is_variable(line: &str) -> bool {
+    line.starts_with('@') && line.contains('=')
+}
+
+/// The name in `# @name login`, `// @name login` or `# @name = login`.
+fn name_directive(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix('#')
+        .or_else(|| line.strip_prefix("//"))?
+        .trim_start()
+        .strip_prefix("@name")?;
+    if !rest.starts_with([' ', '\t', '=']) {
+        return None; // `@names` is another directive
+    }
+    Some(rest.trim_start_matches([' ', '\t', '=']).trim())
+}
+
+/// The method and URL of a request line; a line without a method is a GET.
+fn parse_request_line(line: &str) -> Result<(HttpMethod, String), RequestError> {
+    let (first, rest) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let (method, target) = match METHODS.iter().find(|(name, _)| *name == first) {
+        Some((_, method)) => (method.clone(), rest.trim()),
+        None if OTHER_METHODS.contains(&first) => {
+            return Err(RequestError::UnsupportedMethod(first.to_string()));
+        }
+        None => (HttpMethod::GET, line),
+    };
+    let url = match target.rsplit_once([' ', '\t']) {
+        Some((url, version)) if version.starts_with("HTTP/") => url.trim_end(),
+        _ => target,
+    };
+    Ok((method, url.to_string()))
+}
+
+fn read_headers<'a>(
+    lines: &mut impl Iterator<Item = &'a str>,
+) -> Result<Vec<(String, String)>, RequestError> {
+    let mut headers = Vec::new();
+    for line in lines.by_ref() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if is_comment(trimmed) {
+            continue;
+        }
+        let (name, value) = trimmed
+            .split_once(':')
+            .ok_or_else(|| RequestError::MalformedHeader(trimmed.to_string()))?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    Ok(headers)
+}
+
+/// The body lines up to a response handler or redirect, without trailing blank lines.
+fn read_body<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    let body: Vec<&str> = lines.take_while(|l| !l.starts_with('>')).collect();
+    let end = body.iter().rposition(|l| !l.trim().is_empty())?;
+    Some(body[..=end].join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn get(url: &str) -> HttpRequest {
+        HttpRequest {
+            name: String::new(),
+            method: HttpMethod::GET,
+            url: url.to_string(),
+            headers: vec![],
+            body: None,
+        }
+    }
+
+    fn requests(src: &str) -> Vec<HttpRequest> {
+        parse(src)
+            .requests()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn a_jetbrains_file_reads_as_its_requests() {
+        let src = "\
+@host = https://api.example.com
+
+### Get user
+// a comment
+GET {{host}}/users/1 HTTP/1.1
+Accept: application/json
+
+### Create user
+# @no-log
+POST {{host}}/users
+Content-Type: application/json
+# a commented-out header
+
+{
+  \"name\": \"ann\"
+}
+
+> {% client.global.set(\"id\", response.body.id); %}
+";
+        let got = requests(src);
+        assert_eq!(
+            got,
+            [
+                HttpRequest {
+                    name: "Get user".into(),
+                    headers: vec![("Accept".into(), "application/json".into())],
+                    ..get("{{host}}/users/1")
+                },
+                HttpRequest {
+                    name: "Create user".into(),
+                    method: HttpMethod::POST,
+                    url: "{{host}}/users".into(),
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: Some("{\n  \"name\": \"ann\"\n}".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_trailing_http_version_is_cut_from_the_request_line() {
+        assert_eq!(requests("GET /a HTTP/2\n"), [get("/a")]);
+        assert_eq!(requests("GET /a b\n"), [get("/a b")]);
+    }
+
+    #[test]
+    fn a_request_line_without_a_method_is_a_get() {
+        assert_eq!(
+            requests("https://example.com/x\n"),
+            [get("https://example.com/x")]
+        );
+    }
+
+    #[test]
+    fn indented_lines_continue_the_url() {
+        let src = "GET https://example.com/search\n    ?q=rust\n    &page=2\n";
+        assert_eq!(
+            requests(src),
+            [get("https://example.com/search?q=rust&page=2")]
+        );
+    }
+
+    #[test]
+    fn a_name_directive_names_a_request_without_one_on_its_separator() {
+        for src in [
+            "# @name login\nGET /a\n",
+            "// @name login\nGET /a\n",
+            "###\n# @name = login\nGET /a\n",
+        ] {
+            assert_eq!(requests(src)[0].name, "login", "{src:?}");
+        }
+        assert_eq!(requests("### Own\n# @name other\nGET /a\n")[0].name, "Own");
+        assert_eq!(requests("# @names x\nGET /a\n")[0].name, "");
+    }
+
+    #[test]
+    fn blocks_with_no_request_line_are_skipped() {
+        let src = "@a = 1\n# notes\n###\n// nothing here\n\n### B\nGET /b\n";
+        assert_eq!(requests(src).len(), 1);
+    }
+
+    #[test]
+    fn a_block_the_app_cannot_read_is_an_error_in_its_place() {
+        let got =
+            parse("### A\nTRACE /a\n### B\nGET /b\nno colon here\n### C\nGET /c\n").requests();
+        assert_eq!(got[0], Err(RequestError::UnsupportedMethod("TRACE".into())));
+        assert_eq!(
+            got[1],
+            Err(RequestError::MalformedHeader("no colon here".into()))
+        );
+        assert_eq!(got[2].as_ref().unwrap().url, "/c");
+        assert_eq!(
+            got[0].as_ref().unwrap_err().to_string(),
+            "method \"TRACE\" is not supported"
+        );
+        assert_eq!(
+            got[1].as_ref().unwrap_err().to_string(),
+            "header line \"no colon here\" has no ':'"
+        );
+    }
+
+    #[test]
+    fn crlf_files_read_like_lf_files() {
+        let src = "### A\r\nPOST /a\r\nX-K: v\r\n\r\nbody\r\n";
+        let got = requests(src);
+        assert_eq!(got[0].headers, [("X-K".to_string(), "v".to_string())]);
+        assert_eq!(got[0].body.as_deref(), Some("body"));
+    }
+
+    #[test]
+    fn editing_one_request_keeps_every_other_byte() {
+        let src = "@host = x\n# top request\nGET /zero\n\n### One\n// keep me\nGET /one\n\n> {% handler %}\n### Two\nGET /two\n";
+        let file = parse(src);
+        let edited = HttpRequest {
+            name: "One".into(),
+            ..get("/uno")
+        };
+
+        let out = print(&file.with_request(1, &edited).unwrap());
+
+        assert_eq!(
+            out,
+            "@host = x\n# top request\nGET /zero\n\n### One\nGET /uno\n\n### Two\nGET /two\n"
+        );
+        assert!(file.with_request(3, &edited).is_none());
+    }
+
+    #[test]
+    fn editing_a_request_in_the_preamble_gives_it_a_separator() {
+        let file = parse("@v = 1\n# @name zero\nGET /zero\n### One\nGET /one\n");
+        let out = print(
+            &file
+                .with_request(
+                    0,
+                    &HttpRequest {
+                        name: "Zero".into(),
+                        ..get("/0")
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            out,
+            "@v = 1\n# @name zero\n### Zero\nGET /0\n\n### One\nGET /one\n"
+        );
+    }
+
+    #[test]
+    fn a_new_request_goes_last_on_a_line_of_its_own() {
+        let file = parse("### A\nGET /a");
+        let out = print(&file.with_new_request(&HttpRequest {
+            name: "B".into(),
+            ..get("/b")
+        }));
+        assert_eq!(out, "### A\nGET /a\n### B\nGET /b\n\n");
+        assert_eq!(
+            print(&parse("").with_new_request(&get("/x"))),
+            "###\nGET /x\n\n"
+        );
+    }
+
+    /// Lines from the pieces `.http` files are made of, so the round trip is tested on text
+    /// that looks like a file, not only on noise.
+    fn file_text() -> impl Strategy<Value = String> {
+        let line = prop_oneof![
+            Just("###".to_string()),
+            "### [a-z ]{0,8}",
+            "(GET|POST|TRACE) /[a-z]{0,5}( HTTP/1.1)?",
+            "[A-Za-z-]{1,6}: [a-z ]{0,6}",
+            "(#|//) ?@?[a-z =]{0,8}",
+            "@[a-z]{1,3} ?= ?[a-z]{0,3}",
+            "> \\{% [a-z]{0,4} %\\}",
+            "[ \t]{0,2}[a-z{}?&=]{0,8}",
+            ".{0,10}",
+        ];
+        let ending = prop_oneof![Just("\n"), Just("\r\n")];
+        (prop::collection::vec((line, ending), 0..12), any::<bool>()).prop_map(
+            |(lines, ends_with_newline)| {
+                let mut text: String = lines.into_iter().map(|(l, e)| l + e).collect();
+                if !ends_with_newline {
+                    text.pop();
+                }
+                text
+            },
+        )
+    }
+
+    /// Requests the writer can hold: one-line names and URLs, header names without `:`,
+    /// and bodies whose lines don't start a block or a handler.
+    fn request() -> impl Strategy<Value = HttpRequest> {
+        let method = prop::sample::select(METHODS.map(|(_, m)| m).to_vec());
+        let headers = prop::collection::vec(("[A-Za-z][A-Za-z-]{0,8}", "[ -~]{0,10}"), 0..4)
+            .prop_map(|hs| {
+                hs.into_iter()
+                    .map(|(n, v): (String, String)| (n, v.trim().to_string()))
+                    .collect()
+            });
+        let body_line = "[a-z{}\":, ]{0,10}";
+        let body = prop::option::of(prop::collection::vec(body_line, 1..4).prop_filter_map(
+            "body ends in text",
+            |lines| {
+                let body = lines.join("\n");
+                (!body.trim().is_empty() && !body.ends_with(char::is_whitespace)).then_some(body)
+            },
+        ));
+        (
+            "[A-Za-z0-9 ]{0,10}",
+            method,
+            "/[a-z0-9/?=&{}]{0,12}",
+            headers,
+            body,
+        )
+            .prop_map(|(name, method, url, headers, body)| HttpRequest {
+                name: name.trim().to_string(),
+                method,
+                url,
+                headers,
+                body,
+            })
+    }
+
+    proptest! {
+        /// Lossless: any text prints back as the same bytes.
+        #[test]
+        fn printing_a_parsed_file_gives_back_its_text(src in file_text()) {
+            prop_assert_eq!(print(&parse(&src)), src);
+        }
+
+        /// What the writer writes, the reader reads back as the same request.
+        #[test]
+        fn a_written_request_reads_back_the_same(r in request()) {
+            let file = parse("").with_new_request(&r);
+            prop_assert_eq!(file.requests(), vec![Ok(r)]);
+        }
+
+        /// Editing request `i` changes only request `i`.
+        #[test]
+        fn editing_a_request_leaves_the_others_as_they_were(
+            src in file_text(),
+            r in request(),
+            pick in any::<prop::sample::Index>(),
+        ) {
+            let file = parse(&src);
+            let before = file.requests();
+            prop_assume!(!before.is_empty());
+            let i = pick.index(before.len());
+
+            let after = file.with_request(i, &r).unwrap().requests();
+
+            prop_assert_eq!(after.len(), before.len());
+            for (j, (a, b)) in after.iter().zip(&before).enumerate() {
+                if j == i {
+                    prop_assert_eq!(a, &Ok(r.clone()));
+                } else {
+                    prop_assert_eq!(a, b);
+                }
+            }
+        }
+    }
+}
