@@ -397,6 +397,35 @@ mod tests {
     }
 
     #[test]
+    fn open_removes_cookies_saved_without_a_host_and_names_them() {
+        let dir = TempDir::new();
+        {
+            // The format older versions wrote: a name → value map with no host.
+            let db = sled::open(dir.path()).unwrap();
+            db.open_tree("collections")
+                .unwrap()
+                .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let (storage, app) = open(dir.path()).unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(legacy_cookies_message(&["sid".into()]).as_str())
+        );
+        assert!(app.cookie_jar.cookies().is_empty());
+        drop(storage);
+
+        let (_storage, app) = open(dir.path()).unwrap();
+        assert_ne!(
+            app.status_message.as_deref(),
+            Some(legacy_cookies_message(&[]).as_str()),
+            "with nothing left to remove, the status line says nothing about it"
+        );
+    }
+
+    #[test]
     fn the_legacy_cookie_message_counts_and_names_what_was_removed() {
         assert_eq!(
             legacy_cookies_message(&["a".into(), "sid".into()]),
@@ -491,7 +520,9 @@ mod tests {
 
         let send = Io::SendRequest(Box::new(sample_request("s1")), None);
         assert_eq!(shell.perform(&app, send).await.unwrap(), Ok(()));
-        let WorkMessage::RunRequest(sent, _, jar) = requests.recv().await.unwrap();
+        // `try_recv`, not `recv`: `perform` has returned, so the request is already queued,
+        // and a send that never happened fails here instead of waiting forever.
+        let WorkMessage::RunRequest(sent, _, jar) = requests.try_recv().expect("request sent");
         assert_eq!(sent.id, "s1");
         assert_eq!(jar, app.cookie_jar, "the worker gets a snapshot of the jar");
     }
