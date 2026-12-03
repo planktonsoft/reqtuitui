@@ -2,7 +2,7 @@ use std::{collections::HashMap, str::FromStr, time::Instant};
 
 use reqwest::{
     Client, Method, Url,
-    header::{COOKIE, HeaderMap, HeaderName, HeaderValue, SET_COOKIE},
+    header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue},
 };
 
 use crate::cookies::{CookieJar, cookie_header, unix_now};
@@ -10,7 +10,10 @@ use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
 use crate::parser::TemplateParser;
 
 pub struct HttpManager {
-    client: Client,
+    /// Checks TLS certificates; used unless the request's environment turned checks off.
+    verified: Client,
+    /// Accepts any certificate; used only for environments with `accept_invalid_certs`.
+    unverified: Client,
     parser: TemplateParser,
 }
 
@@ -35,60 +38,66 @@ fn default_content_type(body_type: &BodyType) -> Option<&'static str> {
     }
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A header, after `{{variable}}` substitution, that is not valid HTTP.
+#[derive(Debug)]
+struct InvalidHeader {
+    name: String,
+    source: BoxError,
+}
+
+/// The request's headers as sent, after `{{variable}}` substitution, plus a Content-Type
+/// for its body type when none is given. A header that is not valid HTTP is an error, so a
+/// request never silently goes out without one the user wrote.
 fn build_headers(
     raw_headers: HashMap<String, String>,
     body_type: &BodyType,
     parser: &TemplateParser,
     active_env: Option<&Environment>,
-) -> HeaderMap {
+) -> Result<HeaderMap, InvalidHeader> {
     let mut headers = HeaderMap::new();
-    let mut has_content_type = false;
-
     for (k, v) in raw_headers {
-        let parsed_key = parser.parse_string(&k, active_env);
-        let parsed_val = parser.parse_string(&v, active_env);
-
-        if parsed_key.eq_ignore_ascii_case("content-length") {
+        let name = parser.parse_string(&k, active_env);
+        // reqwest sets Content-Length from the body it sends; a stale one, e.g. copied in
+        // with an imported command, would contradict it.
+        if name.eq_ignore_ascii_case("content-length") {
             continue;
         }
-
-        if parsed_key.eq_ignore_ascii_case("content-type") {
-            has_content_type = true;
-        }
-
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_str(&parsed_key),
-            HeaderValue::from_str(&parsed_val),
-        ) {
-            headers.insert(name, value);
-        }
+        let value = parser.parse_string(&v, active_env);
+        let invalid = |source: BoxError| InvalidHeader {
+            name: name.clone(),
+            source,
+        };
+        let header_name = HeaderName::from_str(&name).map_err(|e| invalid(e.into()))?;
+        let header_value = HeaderValue::from_str(&value).map_err(|e| invalid(e.into()))?;
+        headers.insert(header_name, header_value);
     }
-
-    if !has_content_type
-        && let Some(ct) = default_content_type(body_type)
-        && let Ok(value) = HeaderValue::from_str(ct)
+    if !headers.contains_key(CONTENT_TYPE)
+        && let Some(content_type) = default_content_type(body_type)
     {
-        headers.insert(reqwest::header::CONTENT_TYPE, value);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     }
-
-    headers
+    Ok(headers)
 }
 
-/// Raw `Set-Cookie` values. A value that isn't visible ASCII is skipped, as
-/// RFC 6265 §5.2 lets a user agent ignore a cookie it can't parse.
-fn set_cookie_headers(headers: &HeaderMap) -> Vec<String> {
+/// Every response header, duplicates kept. A value that is not visible ASCII is shown with
+/// replacement characters rather than dropped, so the user sees that the header was sent.
+fn response_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
-        .get_all(SET_COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .map(str::to_string)
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.to_string(), value)
+        })
         .collect()
 }
 
-/// Add the jar's cookies for `url` to the request's own `Cookie` header.
+/// Adds the jar's cookies for `url` to the request's own `Cookie` header; on a name clash
+/// the request's cookie wins, as it was written for this request.
 fn add_jar_cookies(headers: &mut HeaderMap, jar: &CookieJar, url: &Url, now: i64) {
     let explicit = match headers.get(COOKIE).map(HeaderValue::to_str) {
-        // A non-ASCII Cookie header the user typed is sent untouched.
+        // A Cookie header that is not visible ASCII is sent as the user wrote it.
         Some(Err(_)) => return,
         Some(Ok(value)) => Some(value),
         None => None,
@@ -100,38 +109,143 @@ fn add_jar_cookies(headers: &mut HeaderMap, jar: &CookieJar, url: &Url, now: i64
     }
 }
 
+/// An HTTP client could not be built; names which certificate setting it was for and
+/// keeps reqwest's error as the cause.
+#[derive(Debug)]
+pub struct ClientBuildError {
+    accept_invalid_certs: bool,
+    source: reqwest::Error,
+}
+
+impl std::fmt::Display for ClientBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let checks = if self.accept_invalid_certs {
+            "off"
+        } else {
+            "on"
+        };
+        write!(
+            f,
+            "build HTTP client (certificate checks {checks}): {}",
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for ClientBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Which step of running a request failed.
+#[derive(Debug)]
+pub enum RequestStage {
+    /// Building the header `name`. Its value is never printed: it may be a token.
+    Header {
+        name: String,
+    },
+    Send,
+    ReadBody {
+        status: u16,
+    },
+}
+
+/// A request failed; names the step, the method and the URL actually sent
+/// (after template substitution), and keeps the underlying error as the cause.
+#[derive(Debug)]
+pub struct RequestError {
+    stage: RequestStage,
+    method: Method,
+    url: String,
+    source: BoxError,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (method, url, source) = (&self.method, &self.url, &self.source);
+        match &self.stage {
+            RequestStage::Header { name } => {
+                write!(f, "header {name:?} of {method} {url}: {source}")
+            }
+            RequestStage::Send => write!(f, "send {method} {url}: {source}"),
+            RequestStage::ReadBody { status } => {
+                write!(f, "read body of {method} {url} (status {status}): {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// One client per certificate setting; each pools its own connections.
+fn build_client(accept_invalid_certs: bool) -> Result<Client, ClientBuildError> {
+    Client::builder()
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .build()
+        .map_err(|source| ClientBuildError {
+            accept_invalid_certs,
+            source,
+        })
+}
+
 impl HttpManager {
-    pub fn new() -> Self {
-        Self {
-            // A single client instance handles connection pooling
-            client: Client::builder()
-                .danger_accept_invalid_certs(true)
-                .build()
-                .unwrap_or_default(),
+    /// Fails instead of falling back to a default client, which would not match the
+    /// certificate setting it was built for.
+    pub fn new() -> Result<Self, ClientBuildError> {
+        Ok(Self {
+            verified: build_client(false)?,
+            unverified: build_client(true)?,
             parser: TemplateParser::new(),
+        })
+    }
+
+    /// The client for a request in `env`: certificates are checked unless that environment
+    /// turned checks off. A request with no environment is always checked.
+    fn client(&self, env: Option<&Environment>) -> &Client {
+        match env.is_some_and(|env| env.accept_invalid_certs) {
+            true => &self.unverified,
+            false => &self.verified,
         }
     }
 
+    /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
+    /// `cookie_jar` that belong to the resolved URL.
     pub async fn execute(
         &self,
         req_data: ApiRequest,
         active_env: Option<&Environment>,
         cookie_jar: &CookieJar,
-    ) -> Result<ApiResponse, Box<dyn std::error::Error>> {
+    ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
-        let url =
-            Url::parse(&parsed_url).map_err(|e| format!("invalid URL {parsed_url:?}: {e}"))?;
         let method = map_method(req_data.method);
+        let error = |stage, source: BoxError| RequestError {
+            stage,
+            method: method.clone(),
+            url: parsed_url.clone(),
+            source,
+        };
         let mut headers = build_headers(
             req_data.headers,
             &req_data.body.body_type,
             &self.parser,
             active_env,
-        );
-        add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
+        )
+        .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
+        // A URL that does not parse gets no cookies; sending it fails below with its own error.
+        if let Ok(url) = Url::parse(&parsed_url) {
+            add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
+        }
 
-        let mut request_builder = self.client.request(method, url).headers(headers);
+        let mut request_builder = self
+            .client(active_env)
+            .request(method.clone(), &parsed_url)
+            .headers(headers);
 
         if req_data.body.body_type != BodyType::None
             && let Some(raw_body) = req_data.body.content
@@ -140,24 +254,32 @@ impl HttpManager {
             request_builder = request_builder.body(parsed_body);
         }
 
-        let response = request_builder.send().await?;
+        let response = request_builder
+            .send()
+            .await
+            .map_err(|e| error(RequestStage::Send, e.into()))?;
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
         let final_url = response.url().to_string();
-        let set_cookies = set_cookie_headers(response.headers());
+        let headers = response_headers(response.headers());
 
-        let body_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Failed to read response body".to_string());
+        // An unreadable body is an error, not a placeholder body that would look
+        // like the server sent it.
+        let body_text = response.text().await.map_err(|e| {
+            error(
+                RequestStage::ReadBody {
+                    status: status_code,
+                },
+                e.into(),
+            )
+        })?;
 
         Ok(ApiResponse {
             status_code,
-            headers: HashMap::new(),
+            headers,
             body: body_text,
             duration_ms,
             url: final_url,
-            set_cookies,
         })
     }
 }
@@ -166,8 +288,9 @@ impl HttpManager {
 mod tests {
     use super::*;
     use crate::models::{BodyType, HttpMethod, RequestBody};
+    use reqwest::header::SET_COOKIE;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     #[test]
     fn test_map_method() {
@@ -200,12 +323,8 @@ mod tests {
         let mut raw = HashMap::new();
         raw.insert("Content-Length".to_string(), "100".to_string());
         raw.insert("X-Custom".to_string(), "value".to_string());
-        raw.insert(
-            "invalid header name with spaces".to_string(),
-            "val".to_string(),
-        );
 
-        let headers = build_headers(raw, &BodyType::RawJson, &parser, None);
+        let headers = build_headers(raw, &BodyType::RawJson, &parser, None).unwrap();
         assert!(!headers.contains_key("content-length"));
         assert_eq!(headers.get("x-custom").unwrap(), "value");
         assert_eq!(headers.get("content-type").unwrap(), "application/json");
@@ -213,42 +332,206 @@ mod tests {
         // When Content-Type is explicitly provided
         let mut explicit_raw = HashMap::new();
         explicit_raw.insert("content-type".to_string(), "application/xml".to_string());
-        let headers_explicit = build_headers(explicit_raw, &BodyType::RawJson, &parser, None);
+        let headers_explicit =
+            build_headers(explicit_raw, &BodyType::RawJson, &parser, None).unwrap();
         assert_eq!(
             headers_explicit.get("content-type").unwrap(),
             "application/xml"
         );
 
         // When body type is None
-        let headers_none = build_headers(HashMap::new(), &BodyType::None, &parser, None);
+        let headers_none = build_headers(HashMap::new(), &BodyType::None, &parser, None).unwrap();
         assert!(!headers_none.contains_key("content-type"));
     }
 
     #[test]
-    fn test_set_cookie_headers() {
-        let mut headers = HeaderMap::new();
-        headers.append(
-            SET_COOKIE,
-            HeaderValue::from_str("session_id=12345; Path=/; HttpOnly").unwrap(),
+    fn an_invalid_header_is_an_error_naming_it_not_dropped() {
+        let parser = TemplateParser::new();
+        for (name, value) in [("bad name", "v"), ("X-Token", "line\nbreak")] {
+            let raw = HashMap::from([(name.to_string(), value.to_string())]);
+
+            let err = build_headers(raw, &BodyType::None, &parser, None).unwrap_err();
+
+            assert_eq!(err.name, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_with_an_invalid_header_fails_naming_the_header_but_not_its_value() {
+        let mut req = get_request("http://127.0.0.1:1/".to_string());
+        req.headers
+            .insert("Authorization".to_string(), "Bearer s3cret\n".to_string());
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.starts_with(r#"header "Authorization" of GET http://127.0.0.1:1/: "#),
+            "{err}"
         );
-        headers.append(SET_COOKIE, HeaderValue::from_bytes(b"bin=\xff").unwrap());
-        headers.append(SET_COOKIE, HeaderValue::from_static("theme=dark; Secure"));
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    /// An HTTPS server on 127.0.0.1 with a freshly generated self-signed certificate, so no
+    /// client can verify it. It answers every request with 200 "ok".
+    async fn self_signed_https_server() -> std::net::SocketAddr {
+        use tokio_rustls::rustls::{
+            ServerConfig,
+            pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+        };
+
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![issued.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                // A verifying client aborts the handshake, so a failed accept is expected
+                // here, not an error in the test.
+                let Ok(mut tls) = acceptor.clone().accept(socket).await else {
+                    continue;
+                };
+                let mut request = [0; 1024];
+                let request_bytes = tls.read(&mut request).await.unwrap();
+                assert!(request_bytes > 0, "client sent no request");
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+            }
+        });
+        addr
+    }
+
+    fn environment(accept_invalid_certs: bool) -> Environment {
+        Environment {
+            id: "e".into(),
+            name: "Dev".into(),
+            variables: vec![],
+            accept_invalid_certs,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_self_signed_server_is_rejected_by_default() {
+        let addr = self_signed_https_server().await;
+        let manager = HttpManager::new().unwrap();
+        let url = format!("https://{addr}/");
+
+        for env in [None, Some(environment(false))] {
+            let err = manager
+                .execute(
+                    get_request(url.clone()),
+                    env.as_ref(),
+                    &CookieJar::default(),
+                )
+                .await
+                .unwrap_err();
+            let message = crate::errors::chain(&err);
+            assert!(
+                message.starts_with(&format!("send GET {url}: ")),
+                "{message}"
+            );
+            assert!(message.contains("certificate"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environment_with_checks_off_reaches_a_self_signed_server() {
+        let addr = self_signed_https_server().await;
+        let manager = HttpManager::new().unwrap();
+
+        let response = manager
+            .execute(
+                get_request(format!("https://{addr}/")),
+                Some(&environment(true)),
+                &CookieJar::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!((response.status_code, response.body.as_str()), (200, "ok"));
+    }
+
+    #[test]
+    fn certificates_are_checked_unless_the_environment_turns_checks_off() {
+        let manager = HttpManager::new().unwrap();
+        let env = environment;
+
+        assert!(std::ptr::eq(manager.client(None), &manager.verified));
+        assert!(std::ptr::eq(
+            manager.client(Some(&env(false))),
+            &manager.verified
+        ));
+        assert!(std::ptr::eq(
+            manager.client(Some(&env(true))),
+            &manager.unverified
+        ));
+    }
+
+    #[test]
+    fn a_client_build_error_says_so_and_keeps_reqwest_as_the_cause() {
+        let cause = Client::new().get("not a url").build().unwrap_err();
+        let err = ClientBuildError {
+            accept_invalid_certs: true,
+            source: cause,
+        };
+
+        assert!(
+            err.to_string()
+                .starts_with("build HTTP client (certificate checks off): "),
+            "{err}"
+        );
+        assert!(std::error::Error::source(&err).is_some_and(|s| s.is::<reqwest::Error>()));
+    }
+
+    #[test]
+    fn response_headers_keep_every_value_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, HeaderValue::from_static("a=1"));
+        headers.append(SET_COOKIE, HeaderValue::from_static("b=2"));
+        headers.append("x-request-id", HeaderValue::from_static("42"));
 
         assert_eq!(
-            set_cookie_headers(&headers),
-            ["session_id=12345; Path=/; HttpOnly", "theme=dark; Secure"]
+            response_headers(&headers),
+            [
+                ("set-cookie".to_string(), "a=1".to_string()),
+                ("set-cookie".to_string(), "b=2".to_string()),
+                ("x-request-id".to_string(), "42".to_string()),
+            ]
         );
     }
 
-    fn jar_for(origin: &str, headers: &[&str]) -> CookieJar {
-        let headers: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+    #[test]
+    fn a_non_ascii_header_value_is_shown_not_dropped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-name", HeaderValue::from_bytes(b"caf\xe9").unwrap());
+
+        assert_eq!(
+            response_headers(&headers),
+            [("x-name".to_string(), "caf\u{FFFD}".to_string())]
+        );
+    }
+
+    fn jar_for(origin: &str, set_cookies: &[&str]) -> CookieJar {
+        let set_cookies: Vec<String> = set_cookies.iter().map(|h| h.to_string()).collect();
         CookieJar::default()
-            .store_response_cookies(&headers, origin, unix_now())
+            .store_response_cookies(&set_cookies, origin, unix_now())
             .unwrap()
     }
 
     #[test]
-    fn test_add_jar_cookies() {
+    fn jar_cookies_join_the_requests_own_for_matching_urls_only() {
         let jar = jar_for("https://api.example.com/", &["a=1", "b=2"]);
         let url = Url::parse("https://api.example.com/x").unwrap();
         let now = unix_now();
@@ -298,7 +581,7 @@ mod tests {
             }
         });
 
-        let manager = HttpManager::new();
+        let manager = HttpManager::new().unwrap();
         let req = ApiRequest {
             id: "1".to_string(),
             name: "Test".to_string(),
@@ -310,8 +593,6 @@ mod tests {
                 body_type: BodyType::RawText,
                 content: Some("ping".to_string()),
             },
-            pre_script: None,
-            post_script: None,
         };
 
         let origin = format!("http://{}/", addr);
@@ -329,19 +610,20 @@ mod tests {
         assert!(result.is_ok());
         let resp = result.unwrap();
         assert_eq!(resp.status_code, 200);
-        // Only the cookie set by this host is sent.
+        // Only the cookie this host set is sent.
         assert_eq!(resp.body, "sid=1");
         assert_eq!(resp.url, origin);
-        assert_eq!(resp.set_cookies, ["user=bob; Path=/"]);
+        assert!(
+            resp.headers
+                .contains(&("set-cookie".to_string(), "user=bob; Path=/".to_string()))
+        );
     }
 
-    #[tokio::test]
-    async fn test_http_manager_execute_invalid_url() {
-        let manager = HttpManager::new();
-        let req = ApiRequest {
+    fn get_request(url: String) -> ApiRequest {
+        ApiRequest {
             id: "1".to_string(),
             name: "Test".to_string(),
-            url: "not a url".to_string(),
+            url,
             method: HttpMethod::GET,
             headers: HashMap::new(),
             query_params: HashMap::new(),
@@ -349,16 +631,56 @@ mod tests {
                 body_type: BodyType::None,
                 content: None,
             },
-            pre_script: None,
-            post_script: None,
-        };
-        let err = manager
-            .execute(req, None, &CookieJar::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_names_method_and_url_and_keeps_the_cause() {
+        // A port bound but never listened on refuses connections. It stays bound until the
+        // test ends, so a test running alongside cannot be handed it. Binding and dropping a
+        // listener instead freed the port, and a parallel test's server could take it and
+        // answer, which failed this test now and then.
+        let closed = TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}/users", closed.local_addr().unwrap());
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(get_request(url.clone()), None, &CookieJar::default())
             .await
             .unwrap_err();
+
+        assert!(err.to_string().starts_with(&format!("send GET {url}: ")));
+        let chain = crate::errors::chain(&err);
+        assert!(chain.contains("Connection refused"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_body_is_an_error_with_the_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let request_bytes = socket.read(&mut buf).await.unwrap();
+            assert!(request_bytes > 0, "client sent no request");
+            // Promise 100 bytes, send 5, then hang up mid-body.
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+                .await
+                .unwrap();
+        });
+        let url = format!("http://{}/", addr);
+
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(get_request(url.clone()), None, &CookieJar::default())
+            .await
+            .unwrap_err();
+
         assert!(
-            err.to_string().contains("invalid URL \"not a url\""),
-            "{err}"
+            err.to_string()
+                .starts_with(&format!("read body of GET {url} (status 200): "))
         );
     }
 }

@@ -15,10 +15,8 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 
 ### Using Homebrew (macOS/Linux)
 
-You can install `reqtuitui` via Homebrew using our custom tap:
-
 ```bash
-brew install planktonsoft/homebrew-reqtuitui/reqtuitui
+brew install planktonsoft/tap/reqtuitui
 ```
 
 ### Using Cargo
@@ -50,20 +48,23 @@ reqtuitui
 
 `reqtuitui` is heavily keyboard-driven. Here are the primary shortcuts to navigate and use the application efficiently:
 
+**Pasting:** Text you paste with your terminal's paste shortcut arrives whole, as one edit, in the field that takes typing (the editors in any Vim mode, the URL bar, and the popups' text fields). A multi-line cURL command can be pasted straight into the import popup (`Ctrl + O`). Pasted text never runs as shortcuts; where no field takes text, such as the sidebar, the status line says so. This needs a terminal that supports bracketed paste, as most current terminals and tmux do.
+
 #### Global Shortcuts
-- **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body)
+- **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body -> Response)
 - **`Ctrl + N`**: Create a new request
 - **`Ctrl + F`**: Create a new folder
 - **`Ctrl + S`**: Save the current request/collection (or save within the Cookie Jar popup)
 - **`Ctrl + E`**: Open Environment variables popup
 - **`Ctrl + G`**: Open the Global Cookie Jar popup editor
 - **`Ctrl + O`**: Import cURL command
-- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH)
+- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD)
 - **`Ctrl + B`**: Cycle request body type (None, RawJson, RawText, FormData)
 - **`Ctrl + R`**: Rename selected folder or request
 - **`F2`**: Toggle Zen Mode (zoom/unzoom) for Headers and Body editors
 - **`F3`**: Format JSON request body (when Body editor is focused)
-- **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D`)
+- **`F4`**: Toggle Vim mode for the Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
+- **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + C`**: Copy response body to clipboard
 - **`Esc`**: Close popups or cancel actions
 
@@ -73,8 +74,25 @@ When the sidebar is focused:
 - **`Down` / `j`**: Move selection down
 - **`Enter`**: Toggle folder expansion or execute the selected request
 - **`e`**: Edit the URL of the selected request
-- **`Delete` / `Backspace`**: Delete the selected item
+- **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
 - **`q`**: Quit application
+
+#### Response Pane
+When the response pane is focused (`Tab` to it):
+- **`t`**: Switch a JSON response between raw text and a tree. The tree opens with the top two levels unfolded; deeper objects and arrays show as one line, e.g. `"items": [… 12 items]`.
+- **`Up` / `k`** and **`Down` / `j`**: Move the tree's selection (in raw text, scroll by a line)
+- **`Enter` / `Space`**: Fold or unfold the selected object or array (on a closing `}` or `]`, its container)
+- **`/`**: Filter a JSON response with a [JSONPath](https://www.rfc-editor.org/rfc/rfc9535) query, typed on a line at the bottom of the pane. `Enter` applies it; the pane then shows every match, in order, as one JSON array (in the raw or the tree view), and the title shows the query and how many matches it found. The filter stays on for the next responses until you clear it: press `/` again, empty the line, and press `Enter` or `Esc`. `Esc` with text on the line closes it and keeps the filter as it was. A query that is not valid JSONPath leaves the line open and the status line says where it broke. A response that is not JSON is shown unfiltered. `Ctrl + C` still copies the whole response.
+  - Examples: `$.items[*].name`, `$..id`, `$.items[?@.price > 10]`
+- **`Esc`**: Return to the sidebar
+
+#### Environments Popup (`Ctrl + E`)
+- **`Up` / `k`** and **`Down` / `j`**: Move selection ("No Environment" is the first row)
+- **`Enter`**: Make the selected environment active
+- **`n`**: Create a new environment
+- **`v`**: Edit the selected environment's variables
+- **`c`**: Turn TLS certificate checks off, or back on, for the selected environment (for dev servers with self-signed certificates). While the active environment has checks off, the status bar says so in red.
+- **`Esc`**: Close the popup
 
 ### Cookie Jar Management
 

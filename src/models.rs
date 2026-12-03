@@ -17,6 +17,11 @@ pub struct Environment {
     pub id: String,
     pub name: String,
     pub variables: Vec<EnvVariable>,
+    /// Send this environment's requests without checking TLS certificates, for dev servers
+    /// with self-signed ones. Off unless the user turns it off for this environment; saved
+    /// environments from before the setting existed load with checks on.
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
 }
 
 // -----------------------------------------
@@ -60,11 +65,8 @@ pub struct ApiRequest {
     pub headers: HashMap<String, String>,
     pub query_params: HashMap<String, String>,
     pub body: RequestBody,
-
-    #[serde(default)]
-    pub pre_script: Option<String>,
-    #[serde(default)]
-    pub post_script: Option<String>,
+    // No `deny_unknown_fields`: requests saved by older versions still carry
+    // the removed `pre_script`/`post_script` fields and must keep loading.
 }
 
 // -----------------------------------------
@@ -96,11 +98,11 @@ pub struct Collection {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ApiResponse {
     pub status_code: u16,
-    pub headers: HashMap<String, String>,
+    /// Every header in the order received; a name sent more than once (e.g. two
+    /// `Set-Cookie`) appears once per value.
+    pub headers: Vec<(String, String)>,
     pub body: String,
     pub duration_ms: u128,
     /// The final URL after redirects: the URL the `Set-Cookie` headers came from.
     pub url: String,
-    /// Raw `Set-Cookie` header values, stored into the jar by the UI thread.
-    pub set_cookies: Vec<String>,
 }

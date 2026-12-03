@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# A newer push to the same branch or PR makes the older run moot.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -15,33 +20,35 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
-    
+
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
       with:
-        components: llvm-tools-preview
-      
+        components: clippy, llvm-tools-preview
+
+    # Shared with the mutual-review job, which runs only on PRs: PR caches are scoped to
+    # their own ref, so without this key every review starts from a cold build. The lint
+    # step below also puts clippy's build in this cache for the review's lint gate.
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: gates
 
-    - name: Install cargo-llvm-cov, cargo-crap, and cargo-mutants
+    # Same gate as `make lint` and the pre-commit hook; before the tests, as it fails faster.
+    - name: Lint
+      run: cargo clippy --all-targets --all-features -- -D warnings
+
+    - name: Install cargo-llvm-cov and cargo-crap
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-llvm-cov,cargo-crap,cargo-mutants
+        tool: cargo-llvm-cov,cargo-crap
 
     - name: Run tests & Generate coverage
       run: cargo llvm-cov --workspace --lcov --output-path lcov.info
 
-    - name: CRAP Score Report (Non-blocking)
-      run: |
-        cargo crap --workspace --lcov lcov.info --threshold 8 --format markdown >> $GITHUB_STEP_SUMMARY || true
-        cargo crap --workspace --lcov lcov.info --threshold 8 || true
+    - name: CRAP Score Report
+      run: cargo crap --workspace --lcov lcov.info --threshold 8 --format markdown >> $GITHUB_STEP_SUMMARY
 
-    - name: Mutation Testing (cargo-mutants)
-      run: |
-        echo "### 🧬 Mutation Testing Report" >> $GITHUB_STEP_SUMMARY
-        cargo mutants --no-shuffle 2>&1 | tee mutants-output.txt || true
-        echo '```' >> $GITHUB_STEP_SUMMARY
-        cat mutants-output.txt >> $GITHUB_STEP_SUMMARY
-        echo '```' >> $GITHUB_STEP_SUMMARY
-
+    # Same gate as `make crap` and the pre-commit hook.
+    - name: CRAP Gate
+      run: cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above

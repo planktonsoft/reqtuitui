@@ -1,0 +1,4 @@
+# main.rs is only wiring: it opens the terminal, spawns the worker and reads keys, so tests
+# cannot run it. Its logic lives in `shell::start`, `errors::exit_code` and the modules it
+# calls, which are tested; mutating main.rs only reports mutants no test can reach.
+exclude_globs = ["src/main.rs"]

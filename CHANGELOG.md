@@ -10,12 +10,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Cookies are sent only to the host or domain and path that set them, `Secure` cookies only over HTTPS, and expired cookies never (#29). Previously every cookie was sent to every host.
 - Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed from the jar.
-- A `Cookie` header set on a request is no longer overwritten by the jar.
 - The local database folder is now readable by its owner only.
 
 ### Changed
 - The Cookie Jar editor (`Ctrl+G`) uses `host name=value; attributes` lines, and reports a bad line instead of dropping it.
 - Cookies saved by earlier versions have no host, so they are removed on first start; the status line lists their names so you can re-add them.
+
+## [0.4.1] - 2026-12-02
+
+### Fixed
+- `Ctrl + Y` cycles through all seven HTTP methods, OPTIONS and HEAD included. They could not be chosen from the keyboard before, and cycling from them (in a request imported from cURL) jumped back to GET.
+- Pasted text arrives as one edit instead of as keystrokes. A pasted newline no longer acts as `Enter`, and pasted letters no longer run as Vim commands or shortcuts. Multi-line cURL commands paste straight into the import popup. Bracketed paste is turned on at start and off on exit, also after a crash.
+- Deleting in the sidebar asks first. `Delete` or `Backspace` names the request or folder (and how many items are inside a folder); `y` or `Enter` deletes it and `n` or `Esc` keeps it. A stray `Backspace` no longer deletes a folder and everything in it, and the status line names what was deleted.
+- The status line no longer shows a stray character after a warning or delete message. Those used `⚠️` and `🗑️`, which some terminals (tmux among them) draw a different width than the app expects; they are now `❗` and `🚮`, the same width everywhere.
+
+## [0.4.0] - 2026-12-01
+
+### Added
+- The response pane can show a JSON response as a tree: `Tab` to the pane and press `t`. Objects and arrays fold with `Enter` or `Space`, `j`/`k` move the selection, and the top two levels start unfolded. Raw text stays the default view.
+- The response pane can filter a JSON response with a JSONPath (RFC 9535) query: `Tab` to the pane and press `/`, type the query, and press `Enter`. The matches replace the body as one JSON array, in either view, and the pane's title shows the query and the match count. The filter stays on for later responses until it is cleared with an empty line.
+
+## [0.3.0] - 2026-11-30
+
+### Fixed
+- The cookie jar is merged into a request's own `Cookie` header instead of replacing it; on a name clash the request's cookie wins.
+- Vim mode: `Esc` in Insert mode returns to Normal mode instead of leaving the editor; `Esc` in Normal mode leaves it.
+- A request with a header that is not valid HTTP (after `{{variable}}` substitution) now fails with an error naming the header, instead of being sent without it. The header's value is never shown.
+- Response pane: a large response is highlighted and wrapped once instead of on every frame, and each frame draws only the lines in view. For an 80 kB body a frame takes about 0.2 ms, down from 15-21 ms, wherever the pane is scrolled.
+- Response pane: scrolling stops at the last wrapped row instead of running past the end, and the scrollbar follows wrapped rows, reaching each end with the content.
+- Response pane: Status and Time show on separate rows.
+- cURL import reads the command the way a shell does, so text inside a quoted body or URL (such as ` -s ` or `-b `) is no longer rewritten or stripped.
+- cURL import: `-I` / `--head` imports as HEAD, and `-X HEAD` and `-X OPTIONS` import as themselves instead of GET. An unknown method is an error instead of GET.
+- cURL import: `--data-urlencode` now percent-encodes its content.
+- cURL import: the body type follows the Content-Type curl would send (form-urlencoded by default) instead of always JSON.
+
+### Added
+- The response pane shows every response header (a header sent twice shows twice), the status reason ("200 OK") and the body size.
+- cURL import understands `-G`, `--json`, `-u`, `-A`, `-e`, combined short options (`-sSL`, `-XPOST`), `$'…'` quoting from "Copy as cURL", a shell prompt before the command, and a pipe after it.
+
+### Changed
+- **TLS certificates are now checked.** Requests used to accept any certificate. To reach a dev server with a self-signed certificate, select its environment in the Environments popup (`Ctrl + E`) and press `c`; the status bar shows in red while the active environment skips checks. Requests with no environment are always checked.
+- cURL import reports options it cannot honour (`@file` data, `-F`, `-T`, `-x`, unknown options) as errors instead of dropping them.
+
+### Removed
+- Removed the unused `rhai` dependency and the `pre_script` / `post_script` request fields. The 0.2.0 entry below listed Rhai scripting as added, but no script was ever run or editable. Requests saved with those fields still load.
 
 ## [0.2.1] - 2026-08-25
 

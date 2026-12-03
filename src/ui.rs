@@ -1,11 +1,12 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Position, Rect},
+    layout::{Constraint, Direction, Flex, Layout, Position, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap},
 };
 
 use crate::app::{App, Focus, NodeType};
+use crate::models::{ApiRequest, Environment};
 
 pub fn render(f: &mut Frame, app: &mut App) {
     // Split the screen horizontally into Sidebar (25%) and Main Panel (75%)
@@ -17,34 +18,48 @@ pub fn render(f: &mut Frame, app: &mut App) {
     render_sidebar(f, app, main_chunks[0]);
     render_main_panel(f, app, main_chunks[1]);
 
-    if app.env_popup_open {
-        render_env_popup(f, app);
-    }
-
-    if app.rename_popup_open {
-        render_rename_popup(f, app);
-    }
-
-    if app.new_env_popup_open {
-        render_new_env_popup(f, app);
-    }
-
-    if app.env_var_popup_open {
-        render_env_var_popup(f, app);
-    }
-
-    if app.import_popup_open {
-        render_import_popup(f, app);
-    }
-
-    if app.cookie_popup_open {
-        render_cookie_popup(f, app);
-    }
-
-    if app.zoom_editor_open {
-        render_zoomed_editor(f, app);
+    // Popups draw over the panels, in this order, so a later one sits on top.
+    for (is_open, draw) in POPUPS {
+        if is_open(app) {
+            draw(f, app);
+        }
     }
 }
+
+type Popup = (fn(&App) -> bool, fn(&mut Frame, &mut App));
+
+/// Each popup: whether it is open, and how to draw it.
+const POPUPS: &[Popup] = &[
+    (|app| app.env_popup_open, |f, app| render_env_popup(f, app)),
+    (
+        |app| app.rename_popup_open,
+        |f, app| render_rename_popup(f, app),
+    ),
+    (
+        |app| app.new_env_popup_open,
+        |f, app| render_new_env_popup(f, app),
+    ),
+    (
+        |app| app.env_var_popup_open,
+        |f, app| render_env_var_popup(f, app),
+    ),
+    (
+        |app| app.import_popup_open,
+        |f, app| render_import_popup(f, app),
+    ),
+    (
+        |app| app.cookie_popup_open,
+        |f, app| render_cookie_popup(f, app),
+    ),
+    (
+        |app| app.zoom_editor_open,
+        |f, app| render_zoomed_editor(f, app),
+    ),
+    (
+        |app| app.pending_delete.is_some(),
+        |f, app| render_delete_popup(f, app),
+    ),
+];
 
 // Helper function to create a centered rectangle for out popup
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -136,7 +151,7 @@ fn render_env_popup(f: &mut Frame, app: &App) {
     let mut items: Vec<ListItem> = vec![ListItem::new("No Environment")];
 
     for env in &app.environments {
-        items.push(ListItem::new(env.name.clone()));
+        items.push(ListItem::new(env_list_label(env)));
     }
 
     // Highlight the currently selected item in the popup menu
@@ -158,7 +173,7 @@ fn render_env_popup(f: &mut Frame, app: &App) {
 
     let list = List::new(items).block(
         Block::default()
-            .title(" Select Environment (ESC cancel, 'n' new, 'v' edit vars) ")
+            .title(" Select Environment (ESC cancel, 'n' new, 'v' edit vars, 'c' cert checks) ")
             .borders(Borders::ALL),
     );
 
@@ -231,6 +246,38 @@ fn render_new_env_popup(f: &mut Frame, app: &App) {
     });
 }
 
+/// The question before a delete: what goes, and the keys that answer. Red, as it cannot be
+/// undone once confirmed.
+fn render_delete_popup(f: &mut Frame, app: &App) {
+    let Some(pending) = &app.pending_delete else {
+        return;
+    };
+    let question = format!("Delete {}?", pending.what);
+    // The question, wrapped in the box: 2 columns of border and 2 of padding.
+    let width = f.area().width.min(60);
+    let rows = Paragraph::new(question.as_str())
+        .wrap(Wrap { trim: true })
+        .line_count(width.saturating_sub(4));
+    let height = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2);
+    let [area] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(f.area());
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(area);
+
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .title(" Delete? (y or Enter to delete, n or Esc to keep) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .padding(Padding::horizontal(1));
+    let paragraph = Paragraph::new(question)
+        .wrap(Wrap { trim: true })
+        .block(block);
+    f.render_widget(paragraph, area);
+}
+
 fn render_rename_popup(f: &mut Frame, app: &App) {
     // Create a layout that centers a box exactly 3 lines high and 40 columns wide
     let vertical_split = Layout::default()
@@ -292,8 +339,8 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
 
             // Format the icon and text based on type
             let text = match &node.node_type {
-                NodeType::Folder { expended: true } => format!("{}▼ 📂 {}", indent, node.name),
-                NodeType::Folder { expended: false } => format!("{}▶ 📁 {}", indent, node.name),
+                NodeType::Folder { expanded: true } => format!("{}▼ 📂 {}", indent, node.name),
+                NodeType::Folder { expanded: false } => format!("{}▶ 📁 {}", indent, node.name),
                 NodeType::Request(req) => format!("{}  [{:?}] {}", indent, req.method, node.name),
             };
 
@@ -328,123 +375,369 @@ fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
     let status_area = main_and_status[1];
 
     let nodes = app.get_visible_nodes();
-
     if let Some(active_node) = nodes.get(app.selected_node_idx) {
         match &active_node.node_type {
             NodeType::Request(req) => {
-                // --- RENDER REQUEST UI ---
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(3),      // URL Bar
-                        Constraint::Length(6),      // Headers Editor (Fixed height)
-                        Constraint::Min(6),         // Body Editor (takes at least 10 lines)
-                        Constraint::Percentage(45), // Response (takes remaining bottom half)
-                    ])
-                    .split(main_area);
-
-                let url_style = if app.focus == Focus::UrlBar {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-
-                let url_title = format!(
-                    " [{:?}] {} (Press 'e' to edit, Ctrl+Y to change method) ",
-                    req.method, active_node.name
-                );
-
-                // Top: Request URL Bar
-                let url_block = Paragraph::new(app.url_input.value()).block(
-                    Block::default()
-                        .title(url_title)
-                        .borders(Borders::ALL)
-                        .border_style(url_style),
-                );
-                f.render_widget(url_block, chunks[0]);
-
-                if app.focus == Focus::UrlBar {
-                    // We calculate where the cursor should sit based on the chunk coordinates
-                    // chunks[0].x + 1 accounts for the border thickness
-                    f.set_cursor_position(Position {
-                        x: chunks[0].x + 1 + app.url_input.visual_cursor() as u16,
-                        y: chunks[0].y + 1,
-                    });
-                }
-
-                let headers_style = if app.focus == Focus::HeadersEditor {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-
-                app.headers_input.set_block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(headers_style)
-                        .title(" Headers (Format: `Key: Value`) "),
-                );
-                f.render_widget(&app.headers_input, chunks[1]);
-
-                let body_style = if app.focus == Focus::BodyEditor {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-
-                app.body_input.set_block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(body_style)
-                        .title(format!(
-                            " Body ({:?}) - Press 'Tab' to switch focus ",
-                            req.body.body_type
-                        )),
-                );
-
-                f.render_widget(&app.body_input, chunks[2]);
-
-                // Bottom: Response Area
-                app.response_viewer.render(
-                    f,
-                    chunks[3],
-                    app.is_loading,
-                    app.active_response.as_ref(),
-                );
+                render_request_panel(f, app, req, &active_node.name, main_area)
             }
-
-            NodeType::Folder { .. } => {
-                // --- RENDER FOLDER UI ---
-                // If they highlight a folder, just show a clean instructional screen
-                let msg = format!(
-                    "\n\n📂 {}\n\nPress 'Enter' to open/close this folder.\nPress 'Ctrl + N' to create a new request inside it.\nPress 'Ctrl + R' to rename it.",
-                    active_node.name
-                );
-
-                let folder_block = Paragraph::new(msg)
-                    .alignment(ratatui::layout::Alignment::Center)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::DarkGray)),
-                    );
-                f.render_widget(folder_block, main_area);
-            }
+            NodeType::Folder { .. } => render_folder_panel(f, &active_node.name, main_area),
         }
     }
-    // --- RENDER STSTUS BAR (Always visible at the bottom) ---
-    let status_text = app.status_message.as_deref().unwrap_or("");
-    let status_bar =
-        Paragraph::new(status_text).style(Style::default().bg(Color::Blue).fg(Color::White));
+    f.render_widget(status_bar(app), status_area);
+}
 
-    f.render_widget(status_bar, status_area);
+/// One row of the environment list: its name, marked when certificate checks are off.
+fn env_list_label(env: &Environment) -> String {
+    match env.accept_invalid_certs {
+        true => format!("{} 🔓 certificate checks off", env.name),
+        false => env.name.clone(),
+    }
+}
+
+/// The status bar's warning for an environment with certificate checks off, followed by
+/// the status message when there is one.
+fn cert_warning(env_name: &str, message: &str) -> String {
+    let warning = format!("🔓 certificate checks off ({env_name})");
+    match message {
+        "" => warning,
+        _ => format!("{warning} │ {message}"),
+    }
+}
+
+/// The environment requests are sent in, if it has certificate checks turned off.
+fn unverified_active_env<'a>(app: &'a App) -> Option<&'a Environment> {
+    app.active_env_idx
+        .and_then(|idx| app.environments.get(idx))
+        .filter(|env| env.accept_invalid_certs)
+}
+
+/// The bar along the bottom: the latest status message. While the active environment has
+/// certificate checks off it also says so, in red, and stays that way whatever the message,
+/// so unchecked requests are never sent unnoticed.
+fn status_bar(app: &App) -> Paragraph<'static> {
+    let message = app.status_message.as_deref().unwrap_or("");
+    let (text, background) = match unverified_active_env(app) {
+        Some(env) => (cert_warning(&env.name, message), Color::Red),
+        None => (message.to_string(), Color::Blue),
+    };
+    Paragraph::new(text).style(Style::default().bg(background).fg(Color::White))
+}
+
+/// Yellow border for the focused pane, default otherwise.
+fn focus_style(app: &App, pane: Focus) -> Style {
+    if app.focus == pane {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    }
+}
+
+/// The URL bar, headers and body editors, and the response of the selected request.
+fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &str, area: Rect) {
+    // --- RENDER REQUEST UI ---
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),      // URL Bar
+            Constraint::Length(6),      // Headers Editor (Fixed height)
+            Constraint::Min(6),         // Body Editor (takes at least 10 lines)
+            Constraint::Percentage(45), // Response (takes remaining bottom half)
+        ])
+        .split(area);
+
+    let url_style = focus_style(app, Focus::UrlBar);
+
+    let url_title = format!(
+        " [{:?}] {} (Press 'e' to edit, Ctrl+Y to change method) ",
+        req.method, name
+    );
+
+    // Top: Request URL Bar
+    let url_block = Paragraph::new(app.url_input.value()).block(
+        Block::default()
+            .title(url_title)
+            .borders(Borders::ALL)
+            .border_style(url_style),
+    );
+    f.render_widget(url_block, chunks[0]);
+
+    if app.focus == Focus::UrlBar {
+        // We calculate where the cursor should sit based on the chunk coordinates
+        // chunks[0].x + 1 accounts for the border thickness
+        f.set_cursor_position(Position {
+            x: chunks[0].x + 1 + app.url_input.visual_cursor() as u16,
+            y: chunks[0].y + 1,
+        });
+    }
+
+    let headers_style = focus_style(app, Focus::HeadersEditor);
+
+    app.headers_input.set_block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(headers_style)
+            .title(" Headers (Format: `Key: Value`) "),
+    );
+    f.render_widget(&app.headers_input, chunks[1]);
+
+    let body_style = focus_style(app, Focus::BodyEditor);
+
+    app.body_input.set_block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(body_style)
+            .title(format!(
+                " Body ({:?}) - Press 'Tab' to switch focus ",
+                req.body.body_type
+            )),
+    );
+
+    f.render_widget(&app.body_input, chunks[2]);
+
+    // Bottom: Response Area
+    app.response_viewer.render(
+        f,
+        chunks[3],
+        app.is_loading,
+        app.active_response.as_ref(),
+        app.focus == Focus::Response,
+    );
+}
+
+/// The instructions shown when a folder is selected.
+fn render_folder_panel(f: &mut Frame, name: &str, area: Rect) {
+    // --- RENDER FOLDER UI ---
+    // If they highlight a folder, just show a clean instructional screen
+    let msg = format!(
+        "\n\n📂 {}\n\nPress 'Enter' to open/close this folder.\nPress 'Ctrl + N' to create a new request inside it.\nPress 'Ctrl + R' to rename it.",
+        name
+    );
+
+    let folder_block = Paragraph::new(msg)
+        .alignment(ratatui::layout::Alignment::Center)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+    f.render_widget(folder_block, area);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::PendingDelete;
     use crate::models::Collection;
     use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::models::{
+        ApiRequest, ApiResponse, BodyType, CollectionItem, Folder, HttpMethod, RequestBody,
+    };
+    use std::collections::HashMap;
+
+    fn sample_app() -> App<'static> {
+        let req = ApiRequest {
+            id: "r1".to_string(),
+            name: "List users".to_string(),
+            url: "https://example.test/users".to_string(),
+            method: HttpMethod::GET,
+            headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type: BodyType::RawJson,
+                content: Some("{}".to_string()),
+            },
+        };
+        let root = Collection {
+            id: "root".to_string(),
+            name: "Root".to_string(),
+            description: None,
+            items: vec![
+                CollectionItem::Request(req),
+                CollectionItem::Folder(Folder {
+                    id: "f1".to_string(),
+                    name: "Admin".to_string(),
+                    items: vec![],
+                }),
+            ],
+        };
+        let mut app = App::new(root, Vec::new());
+        app.sync_ui_to_selected_node();
+        app
+    }
+
+    /// Draws the whole screen and returns it as text, one line per row.
+    fn draw(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn render_request_shows_url_editors_and_status() {
+        let mut app = sample_app();
+        app.status_message = Some("ready".to_string());
+        for focus in [
+            Focus::UrlBar,
+            Focus::HeadersEditor,
+            Focus::BodyEditor,
+            Focus::Sidebar,
+        ] {
+            app.focus = focus;
+            let screen = draw(&mut app);
+            assert!(screen.contains("[GET] List users"), "{screen}");
+            assert!(screen.contains("Headers (Format"), "{screen}");
+            assert!(screen.contains("Body (RawJson)"), "{screen}");
+            assert!(screen.contains("ready"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn render_request_with_response() {
+        let mut app = sample_app();
+        app.active_response = Some(ApiResponse {
+            status_code: 200,
+            headers: Vec::new(),
+            body: "{\"ok\":true}".to_string(),
+            duration_ms: 12,
+            url: "http://localhost/".to_string(),
+        });
+        assert!(draw(&mut app).contains("200"));
+    }
+
+    #[test]
+    fn render_folder_shows_instructions() {
+        let mut app = sample_app();
+        app.selected_node_idx = 1;
+        let screen = draw(&mut app);
+        assert!(screen.contains("Admin"), "{screen}");
+        assert!(screen.contains("open/close this folder"), "{screen}");
+    }
+
+    #[test]
+    fn render_empty_collection_draws_only_sidebar_and_status() {
+        let root = Collection {
+            id: "root".to_string(),
+            name: "Root".to_string(),
+            description: None,
+            items: Vec::new(),
+        };
+        let mut app = App::new(root, Vec::new());
+        app.status_message = None;
+        let screen = draw(&mut app);
+        assert!(!screen.contains("Headers (Format"), "{screen}");
+    }
+
+    #[test]
+    fn the_delete_prompt_asks_about_the_node_and_wraps_a_long_name() {
+        let mut app = sample_app();
+        let what = "folder \"Old payment provider callbacks from the 2025 integration \
+                    and its retries\" and the 12 items in it";
+        app.pending_delete = Some(PendingDelete {
+            id: "f1".into(),
+            what: what.into(),
+        });
+        let screen = draw(&mut app);
+        let rows: Vec<&str> = screen.lines().collect();
+
+        let title = "┌ Delete? (y or Enter to delete, n or Esc to keep) ";
+        let top = rows.iter().position(|r| r.contains(title)).expect("title");
+        let left = rows[top].chars().position(|c| c == '┌');
+        let bottom = top
+            + rows[top..]
+                .iter()
+                .position(|r| r.chars().position(|c| c == '└') == left)
+                .expect("bottom edge");
+        // The text inside the box's side borders, a row at a time.
+        let inside = |row: &str| -> String {
+            let text: String = row.chars().skip(left.unwrap() + 1).take(58).collect();
+            text.trim().to_string()
+        };
+        let question: Vec<String> = rows[top + 1..bottom].iter().map(|r| inside(r)).collect();
+
+        assert_eq!(question.join(" "), format!("Delete {what}?"), "{screen}");
+        assert!(question.len() > 1, "the question wraps: {screen}");
+        // Centred in the 120 x 40 screen, 60 columns wide and just tall enough.
+        assert_eq!(left, Some(30), "{screen}");
+        let below = 40 - 1 - bottom;
+        assert!(
+            top.abs_diff(below) <= 1,
+            "{top} rows above, {below} below: {screen}"
+        );
+    }
+
+    /// Text the app draws holds no emoji variation selector (U+FE0F). It turns a one-column
+    /// character such as ⚠ into a two-column emoji, and terminals disagree on that width:
+    /// some keep one column, and tmux widens the cell after drawing it, leaving a stray
+    /// character behind in the status line. Emoji that are wide by default, such as ❗,
+    /// are two columns everywhere.
+    #[test]
+    fn no_source_file_uses_an_emoji_variation_selector() {
+        let files = rust_files(std::path::Path::new("src"));
+        assert!(files.iter().any(|f| f.ends_with("ui.rs")), "{files:?}");
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                assert!(
+                    !line.contains('\u{FE0F}'),
+                    "{}:{}: U+FE0F in {line:?}",
+                    path.display(),
+                    n + 1
+                );
+            }
+        }
+    }
+
+    /// Every `.rs` file under `dir`, in its subfolders too.
+    fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| match path.is_dir() {
+                true => rust_files(&path),
+                false => vec![path]
+                    .into_iter()
+                    .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_draws_each_open_popup() {
+        let setters: [fn(&mut App); 8] = [
+            |a| a.env_popup_open = true,
+            |a| a.rename_popup_open = true,
+            |a| a.new_env_popup_open = true,
+            |a| a.env_var_popup_open = true,
+            |a| a.import_popup_open = true,
+            |a| a.cookie_popup_open = true,
+            |a| {
+                a.zoom_editor_open = true;
+                a.focus = Focus::BodyEditor;
+            },
+            |a| {
+                a.pending_delete = Some(PendingDelete {
+                    id: "r1".into(),
+                    what: "request \"List users\"".into(),
+                })
+            },
+        ];
+        let base = draw(&mut sample_app());
+        for open in setters {
+            let mut app = sample_app();
+            open(&mut app);
+            assert_ne!(draw(&mut app), base, "a popup should change the screen");
+        }
+    }
 
     #[test]
     fn test_render_zoomed_editor_headers() {
@@ -516,5 +809,76 @@ mod tests {
             .unwrap();
 
         assert!(!app.zoom_editor_open);
+    }
+
+    fn environment(name: &str, accept_invalid_certs: bool) -> Environment {
+        Environment {
+            id: format!("e-{name}"),
+            name: name.to_string(),
+            variables: vec![],
+            accept_invalid_certs,
+        }
+    }
+
+    #[test]
+    fn the_certificate_warning_has_no_separator_without_a_message() {
+        assert_eq!(cert_warning("Dev", ""), "🔓 certificate checks off (Dev)");
+        assert_eq!(
+            cert_warning("Dev", "ready"),
+            "🔓 certificate checks off (Dev) │ ready"
+        );
+    }
+
+    #[test]
+    fn the_env_list_marks_environments_with_certificate_checks_off() {
+        assert_eq!(env_list_label(&environment("Prod", false)), "Prod");
+        assert_eq!(
+            env_list_label(&environment("Dev", true)),
+            "Dev 🔓 certificate checks off"
+        );
+    }
+
+    /// The status bar's text and background, as drawn. It runs along the bottom of the main
+    /// panel, right of the sidebar, so the background is read at the screen's right edge.
+    fn status_bar_as_drawn(app: &mut App) -> (String, Color) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..80).map(|x| buffer[(x, 23)].symbol()).collect();
+        (text.trim().to_string(), buffer[(79, 23)].bg)
+    }
+
+    #[test]
+    fn the_status_bar_warns_in_red_while_the_active_environment_skips_checks() {
+        let mut app = sample_app();
+        app.environments = vec![environment("Dev", true), environment("Prod", false)];
+        app.status_message = Some("ready".to_string());
+
+        app.active_env_idx = Some(0);
+        let (text, bg) = status_bar_as_drawn(&mut app);
+        assert!(
+            text.contains("certificate checks off (Dev) │ ready"),
+            "{text}"
+        );
+        assert_eq!(bg, Color::Red);
+
+        for active in [Some(1), None] {
+            app.active_env_idx = active;
+            let (text, bg) = status_bar_as_drawn(&mut app);
+            assert!(
+                text.ends_with("┘ready") && !text.contains("certificate"),
+                "{text}"
+            );
+            assert_eq!(bg, Color::Blue);
+        }
+    }
+
+    #[test]
+    fn the_response_pane_shows_its_keys_only_when_focused() {
+        let mut app = sample_app();
+        app.focus = Focus::Response;
+        assert!(draw(&mut app).contains("j/k scroll | t tree"));
+        app.focus = Focus::Sidebar;
+        assert!(!draw(&mut app).contains("j/k scroll | t tree"));
     }
 }

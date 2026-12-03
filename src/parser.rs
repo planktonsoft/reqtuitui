@@ -53,3 +53,51 @@ impl TemplateParser {
         parsed.into_owned()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::EnvVariable;
+
+    fn env(vars: &[(&str, &str, bool)]) -> Environment {
+        Environment {
+            accept_invalid_certs: false,
+            id: "e".to_string(),
+            name: "E".to_string(),
+            variables: vars
+                .iter()
+                .map(|(k, v, enabled)| EnvVariable {
+                    key: k.to_string(),
+                    value: v.to_string(),
+                    enabled: *enabled,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn no_environment_returns_text_unchanged() {
+        let p = TemplateParser::new();
+        assert_eq!(p.parse_string("{{base}}/x", None), "{{base}}/x");
+    }
+
+    #[test]
+    fn replaces_enabled_vars_and_trims_keys() {
+        let p = TemplateParser::new();
+        let e = env(&[("base", "http://h", true), ("id", "7", true)]);
+        assert_eq!(
+            p.parse_string("{{ base }}/u/{{id}}", Some(&e)),
+            "http://h/u/7"
+        );
+    }
+
+    #[test]
+    fn leaves_missing_and_disabled_vars_as_placeholders() {
+        let p = TemplateParser::new();
+        let e = env(&[("off", "x", false)]);
+        assert_eq!(
+            p.parse_string("{{off}} {{nope}}", Some(&e)),
+            "{{off}} {{nope}}"
+        );
+    }
+}

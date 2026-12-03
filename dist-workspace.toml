@@ -12,7 +12,11 @@ installers = ["homebrew"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # A GitHub repo to push Homebrew formulas to
-tap = "planktonsoft/homebrew-reqtuitui"
+tap = "planktonsoft/homebrew-tap"
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
 
+# dist 0.32.0 picks macos-14 for this target, and GitHub no longer offers that
+# image, so the release build fails before it starts.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
