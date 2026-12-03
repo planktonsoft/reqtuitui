@@ -123,7 +123,7 @@ fn move_to_files(
     match workspace.save(old) {
         Ok(()) => {
             storage.remove_collection(workspace::ROOT_ID)?;
-            Ok("📦 Requests moved from the database to .http files in this directory.".into())
+            Ok("📦 Requests moved from the database to .http files in ./http.".into())
         }
         Err(SaveError::Render(e)) => Ok(format!(
             "❗ Requests not moved to .http files yet: {e}. Fix it here, then save."
@@ -184,7 +184,7 @@ fn load_workspace(root: &Path) -> Result<(Collection, Snapshot, Vec<LoadError>),
     Ok(workspace::load(WORKSPACE_NAME, files))
 }
 
-/// The tree's root name. The root folder is the directory the app was started in.
+/// The tree's root name. The root folder is the workspace directory, `./http`.
 const WORKSPACE_NAME: &str = "My Workspace";
 
 fn sample_workspace() -> Collection {
@@ -596,7 +596,7 @@ mod tests {
 
         assert_eq!(
             app.status_message.as_deref(),
-            Some("📦 Requests moved from the database to .http files in this directory.")
+            Some("📦 Requests moved from the database to .http files in ./http.")
         );
         assert_eq!(app.root_collection.items.len(), old.items.len());
         assert!(dir.http_files().contains_key("User API/User API.http"));
@@ -606,6 +606,29 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_missing_workspace_folder_opens_the_sample_and_the_first_save_creates_it() {
+        let dir = TempDir::new();
+        let root = dir.ws().join("http");
+        let (storage, app, workspace) = open(&dir.path(), &root).unwrap();
+        assert_eq!(app.root_collection.name, "My Workspace");
+        assert!(!root.exists());
+
+        let (worker, _requests) = mpsc::channel(1);
+        let shell = Shell {
+            storage: &storage,
+            workspace: &workspace,
+            worker,
+            copy: copy_ok,
+        };
+        assert_eq!(
+            shell.perform(&app, Io::SaveCollection).await.unwrap(),
+            Ok(())
+        );
+
+        assert!(root.join("User API/User API.http").exists());
     }
 
     #[test]

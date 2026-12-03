@@ -14,10 +14,6 @@ use crate::http_file;
 use crate::models::Collection;
 use crate::workspace::{self, RenderError, Snapshot};
 
-/// Directories a scan never enters: build output and dependencies hold no requests, and
-/// can be large.
-const SKIPPED_DIRS: [&str; 2] = ["target", "node_modules"];
-
 /// A read or write in the workspace directory that failed.
 #[derive(Debug)]
 pub struct WorkspaceIoError {
@@ -49,10 +45,13 @@ fn context(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Wo
 }
 
 /// Every `.http` file under `root`, path (relative, `/`-separated) → text. Hidden
-/// directories and [`SKIPPED_DIRS`] are not entered.
+/// directories are not entered. A missing `root` is an empty workspace: the first save
+/// creates it.
 pub fn scan(root: &Path) -> Result<BTreeMap<String, String>, WorkspaceIoError> {
     let mut files = BTreeMap::new();
-    scan_dir(root, "", &mut files)?;
+    if root.exists() {
+        scan_dir(root, "", &mut files)?;
+    }
     Ok(files)
 }
 
@@ -76,9 +75,9 @@ fn scan_dir(
     Ok(())
 }
 
-/// Whether a scan enters the directory `name`.
+/// Whether a scan enters the directory `name`: not hidden ones, which hold tool state.
 fn is_scanned(name: &str) -> bool {
-    !name.starts_with('.') && !SKIPPED_DIRS.contains(&name)
+    !name.starts_with('.')
 }
 
 /// One thing in a directory.
@@ -287,32 +286,36 @@ mod tests {
     }
 
     #[test]
-    fn scan_finds_http_files_and_skips_hidden_and_build_directories() {
+    fn scan_finds_http_files_and_skips_hidden_directories() {
         let dir = TempDir::new();
         dir.put("requests.http", "GET /a\n");
         dir.put("api/users.http", "GET /u\n");
         dir.put("api/notes.md", "not a request");
         dir.put(".git/x.http", "GET /hidden\n");
-        dir.put("target/y.http", "GET /build\n");
-        dir.put("node_modules/z.http", "GET /dep\n");
+        dir.put("target/y.http", "GET /y\n");
 
         let files = scan(&dir.0).unwrap();
 
         assert_eq!(
             files.keys().collect::<Vec<_>>(),
-            ["api/users.http", "requests.http"]
+            ["api/users.http", "requests.http", "target/y.http"],
+            "inside the workspace folder, any name is a folder"
         );
         assert_eq!(files["api/users.http"], "GET /u\n");
     }
 
     #[test]
-    fn scan_of_a_missing_directory_names_it() {
+    fn a_missing_workspace_folder_is_empty_and_an_unreadable_one_is_named() {
         let dir = TempDir::new();
-        let missing = dir.0.join("nope");
-        let err = scan(&missing).unwrap_err();
+        assert!(scan(&dir.0.join("nope")).unwrap().is_empty());
+
+        dir.put("file", "not a directory");
+        let not_dir = dir.0.join("file");
+        let err = scan(&not_dir).unwrap_err();
         assert!(
             err.to_string()
-                .starts_with(&format!("read directory {missing:?}: "))
+                .starts_with(&format!("read directory {not_dir:?}: ")),
+            "{err}"
         );
         assert!(err.source().is_some());
     }

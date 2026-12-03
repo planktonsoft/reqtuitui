@@ -29,8 +29,9 @@ use crate::input::UserInput;
 use crate::shell::Shell;
 
 const DB_PATH: &str = ".reqtuitui_db";
-/// Requests are the `.http` files under the directory the app is started in.
-const WORKSPACE_ROOT: &str = ".";
+/// Requests are the `.http` files in this folder of the directory the app is started in,
+/// so other `.http` files in a project (fixtures, docs) stay out of the sidebar.
+const WORKSPACE_ROOT: &str = "http";
 
 /// How long to wait for a key before redrawing and checking for finished requests.
 const TICK: Duration = Duration::from_millis(50);
