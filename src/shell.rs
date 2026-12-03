@@ -609,6 +609,30 @@ mod tests {
     }
 
     #[test]
+    fn http_files_win_over_the_databases_old_workspace() {
+        let dir = TempDir::new();
+        {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage.save_collection(&app.root_collection).unwrap();
+        }
+        std::fs::write(dir.ws().join("requests.http"), "### Mine\nGET /mine\n").unwrap();
+
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+
+        assert!(
+            matches!(&app.root_collection.items[..], [CollectionItem::Request(r)] if r.name == "Mine")
+        );
+        assert!(
+            storage
+                .get_collection(workspace::ROOT_ID)
+                .unwrap()
+                .is_some(),
+            "left alone"
+        );
+        assert_eq!(dir.http_files().len(), 1);
+    }
+
+    #[test]
     fn an_old_workspace_files_cannot_hold_opens_from_the_database() {
         let dir = TempDir::new();
         {

@@ -406,5 +406,11 @@ mod tests {
         assert!(gone(Err(io::ErrorKind::NotFound.into())).is_ok());
         assert!(gone(Err(io::ErrorKind::PermissionDenied.into())).is_err());
         assert!(!is_empty_dir(Path::new("/definitely/not/here")).unwrap());
+        let dir = TempDir::new();
+        dir.put("file", "not a directory");
+        assert!(
+            is_empty_dir(&dir.0.join("file")).is_err(),
+            "only a missing directory counts as not empty"
+        );
     }
 }

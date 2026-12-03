@@ -292,18 +292,22 @@ fn render_file(
     for n in removed.iter().rev() {
         file = file.without_request(*n).expect("index from this file");
     }
-    for (n, request) in &kept {
-        let shift = removed.iter().filter(|r| *r < n).count();
-        after
-            .requests
-            .insert(request.id.clone(), (target.path.clone(), n - shift));
-    }
-    let start = base_requests.len() - removed.len();
-    for (k, request) in new.iter().enumerate() {
+    // The file's requests now, in order: the blocks that stayed (unreadable ones included,
+    // as `None`), then the new ones. A request's index is its place in this list.
+    let mut order: Vec<Option<&ApiRequest>> = (0..base_requests.len())
+        .filter(|n| !removed.contains(n))
+        .map(|n| kept.get(&n).copied())
+        .collect();
+    for request in new {
         file = file.with_new_request(&to_http(request)?);
-        after
-            .requests
-            .insert(request.id.clone(), (target.path.clone(), start + k));
+        order.push(Some(request));
+    }
+    for (n, request) in order.iter().enumerate() {
+        if let Some(request) = request {
+            after
+                .requests
+                .insert(request.id.clone(), (target.path.clone(), n));
+        }
     }
     store_file(file, target, after)
 }
@@ -735,6 +739,156 @@ mod tests {
         assert!(!text.contains_key("users/users.http"));
     }
 
+    /// Every request in `tree` points, in `snapshot`, at a block in its file that reads
+    /// back as the same request: what the next save relies on to find its block.
+    fn assert_points_at_own_blocks(items: &[CollectionItem], snapshot: &Snapshot) {
+        for item in items {
+            match item {
+                CollectionItem::Request(r) => {
+                    let (path, n) = &snapshot.requests[&r.id];
+                    let in_file = snapshot.files[path].requests().remove(*n).unwrap();
+                    assert_eq!(
+                        to_http(&to_api(&in_file, r.id.clone())).unwrap(),
+                        to_http(r).unwrap(),
+                        "{} -> {path} #{n}",
+                        r.name
+                    );
+                }
+                CollectionItem::Folder(f) => assert_points_at_own_blocks(&f.items, snapshot),
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_save_every_request_points_at_its_block() {
+        let src = "### A\nGET /a\n### Bad\nTRACE /x\n### B\nGET /b\n### C\nGET /c\n";
+        let (mut tree, snapshot, _) = load("ws", files(&[("f.http", src)]));
+        let f = folder_mut(&mut tree.items, "f");
+        f.items.remove(0); // A, before the unreadable block
+        f.items.push(CollectionItem::Request(request("D", "/d")));
+
+        let after = render(&tree, &snapshot).unwrap();
+        assert_eq!(
+            texts(&after)["f.http"],
+            "### Bad\nTRACE /x\n### B\nGET /b\n### C\nGET /c\n### D\nGET /d\n\n"
+        );
+        assert_points_at_own_blocks(&tree.items, &after);
+
+        // The next save finds each block again: editing C changes C only.
+        let f = folder_mut(&mut tree.items, "f");
+        let CollectionItem::Request(c) = &mut f.items[1] else {
+            panic!()
+        };
+        c.url = "/c2".into();
+        let again = render(&tree, &after).unwrap();
+        assert_eq!(
+            texts(&again)["f.http"],
+            "### Bad\nTRACE /x\n### B\nGET /b\n### C\nGET /c2\n\n### D\nGET /d\n\n"
+        );
+    }
+
+    #[test]
+    fn a_request_moved_to_another_file_leaves_the_old_one() {
+        let (mut tree, snapshot, _) = load("ws", files(&SAMPLE));
+        let health = tree.items.remove(0);
+        let billing = folder_mut(&mut tree.items, "billing");
+        folder_mut(&mut billing.items, "invoices")
+            .items
+            .insert(0, health);
+
+        let after = render(&tree, &snapshot).unwrap();
+        let text = texts(&after);
+
+        assert!(!text.contains_key("requests.http"));
+        assert_eq!(
+            text["billing/invoices.http"],
+            "GET /invoices\n### Health\nGET /health\n\n"
+        );
+        assert_points_at_own_blocks(&tree.items, &after);
+    }
+
+    #[test]
+    fn folder_names_a_scan_would_not_find_again_are_refused() {
+        for name in ["", ".hidden", "a/b", "a\\b", "two\nlines"] {
+            assert_eq!(
+                check_name(name),
+                Err(RenderError::InvalidName(name.into())),
+                "{name:?}"
+            );
+        }
+        assert_eq!(check_name("ok name"), Ok(()));
+    }
+
+    #[test]
+    fn header_names_a_file_would_read_as_something_else_are_refused() {
+        for name in ["Bad:Name", "#comment", "//comment"] {
+            let mut r = request("R", "/r");
+            r.headers.insert(name.into(), "v".into());
+            assert!(
+                matches!(to_http(&r), Err(RenderError::InvalidRequest { .. })),
+                "{name:?}"
+            );
+        }
+        let mut r = request("R", "/r");
+        r.headers.insert("  ".into(), "v".into());
+        assert!(to_http(&r).is_err(), "a blank name");
+        r.headers.clear();
+        r.headers.insert("X-Ok".into(), "a: b # c".into());
+        assert!(to_http(&r).is_ok());
+    }
+
+    #[test]
+    fn the_body_type_follows_the_content_type() {
+        let src = "\
+### Json
+POST /j
+Content-Type: application/vnd.api+json
+
+{}
+
+### Form
+POST /f
+content-type: application/x-www-form-urlencoded
+
+a=1
+
+### Text
+POST /t
+Content-Type: text/plain
+
+hi
+
+### Untyped
+POST /u
+
+hi
+
+### Empty
+POST /e
+Content-Type: application/json
+";
+        let (tree, _, _) = load("ws", files(&[("t.http", src)]));
+        let CollectionItem::Folder(t) = &tree.items[0] else {
+            panic!()
+        };
+        let types: Vec<BodyType> = t
+            .items
+            .iter()
+            .filter_map(as_request)
+            .map(|r| r.body.body_type.clone())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                BodyType::RawJson,
+                BodyType::FormData,
+                BodyType::RawText,
+                BodyType::RawText,
+                BodyType::None,
+            ]
+        );
+    }
+
     #[test]
     fn a_tree_files_cannot_hold_is_an_error() {
         let (tree, snapshot, _) = load("ws", files(&SAMPLE));
@@ -897,6 +1051,7 @@ mod tests {
             let Ok(saved) = render(&tree, &Snapshot::default()) else {
                 return Ok(()); // two folders with one name: refused, tested above
             };
+            assert_points_at_own_blocks(&tree.items, &saved);
             let text = texts(&saved);
             let (reloaded, snapshot, errors) = load("ws", text.clone());
             prop_assert!(errors.is_empty());
