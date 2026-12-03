@@ -140,6 +140,9 @@ impl StorageManager {
 
     // --- COLLECTION STORAGE ---
 
+    /// Requests are saved as `.http` files now (ADR 0001); only tests still write the old
+    /// record, to set up the one-time move to files.
+    #[cfg(test)]
     pub fn save_collection(&self, collection: &Collection) -> Result<(), StorageError> {
         const OP: &str = "save collection";
         let id = &collection.id;
@@ -152,6 +155,7 @@ impl StorageManager {
         Ok(())
     }
 
+    /// The workspace saved by versions before `.http` files, if it is still here.
     pub fn get_collection(&self, id: &str) -> Result<Option<Collection>, StorageError> {
         const OP: &str = "load collection";
         let found = self
@@ -161,6 +165,16 @@ impl StorageManager {
         found
             .map(|bytes| serde_json::from_slice(&bytes).map_err(context(OP, id)))
             .transpose()
+    }
+
+    /// Removes the old workspace record, once its requests are saved as files.
+    pub fn remove_collection(&self, id: &str) -> Result<(), StorageError> {
+        const OP: &str = "remove collection";
+        self.collections_tree
+            .remove(id.as_bytes())
+            .map_err(context(OP, id))?;
+        self.collections_tree.flush().map_err(context(OP, id))?;
+        Ok(())
     }
 
     /// Serializes an ApiRequest to JSON and saves it to sled

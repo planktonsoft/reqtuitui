@@ -8,7 +8,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **cURL Support:** Import and parse cURL commands directly into the UI.
 - **JSON Support:** Built-in JSON formatting and request bodies.
 - **Zen Mode:** Full-screen zoom for Headers and Body editors to focus on editing.
-- **State Persistence:** Automatically saves your session state and requests history.
+- **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
 
 ## Installation
@@ -93,6 +93,18 @@ When the response pane is focused (`Tab` to it):
 - **`v`**: Edit the selected environment's variables
 - **`c`**: Turn TLS certificate checks off, or back on, for the selected environment (for dev servers with self-signed certificates). While the active environment has checks off, the status bar says so in red.
 - **`Esc`**: Close the popup
+
+### Requests on disk
+
+reqtuitui reads every `.http` file under the directory it starts in (skipping hidden directories, `target` and `node_modules`), and saves your edits back to them:
+
+- A directory is a folder, and a `.http` file is a folder of the requests in it.
+- Requests directly in a folder are kept in that folder's own file, `<folder>/<folder>.http`; at the top level, `requests.http`.
+- Requests are separated by `###` lines, and the text after `###` is the request's name.
+- Saving rewrites only the requests you changed. Comments, `@variables`, `# @directives` and `> {% %}` response handlers stay as they are; handlers are not run yet.
+- A request reqtuitui can't read (a `TRACE` request, say) is named in the status line and left in its file untouched.
+
+Workspaces saved by earlier versions in the local database are moved to `.http` files on first start, when the directory has none yet.
 
 ### Cookie Jar Management
 

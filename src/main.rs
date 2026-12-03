@@ -3,10 +3,6 @@ mod cookies;
 mod engine;
 mod errors;
 mod formatter;
-#[allow(
-    dead_code,
-    reason = "the .http reader and writer for #28; file-based storage, the next step, calls it"
-)]
 mod http_file;
 mod importer;
 mod input;
@@ -19,6 +15,8 @@ mod shell;
 mod storage;
 mod ui;
 mod vim;
+mod workspace;
+mod workspace_dir;
 
 use std::io;
 use std::time::Duration;
@@ -31,6 +29,8 @@ use crate::input::UserInput;
 use crate::shell::Shell;
 
 const DB_PATH: &str = ".reqtuitui_db";
+/// Requests are the `.http` files under the directory the app is started in.
+const WORKSPACE_ROOT: &str = ".";
 
 /// How long to wait for a key before redrawing and checking for finished requests.
 const TICK: Duration = Duration::from_millis(50);
@@ -41,7 +41,8 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let (storage, mut app, http) = shell::start(DB_PATH)?;
+    let (storage, mut app, workspace, http) =
+        shell::start(DB_PATH, std::path::Path::new(WORKSPACE_ROOT))?;
 
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);
     let (worker_results, mut from_worker) = mpsc::channel::<UiMessage>(100);
@@ -50,6 +51,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let shell = Shell {
         storage: &storage,
+        workspace: &workspace,
         worker: to_worker,
         copy: copy_to_clipboard,
     };

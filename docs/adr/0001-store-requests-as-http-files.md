@@ -22,6 +22,8 @@ Requests are stored as `.http` files in the project directory, following the **J
 
 The files are the source of truth. sled stays only for history and UI state, if at all.
 
+**Folders.** The workspace is the directory the app starts in. A directory is a folder, and a `.http` file is a folder of its requests, because people who write `.http` files by hand group several requests in one file. Requests directly in a folder go in that folder's own file, `<dir>/<dir name>.http` (`requests.http` at the root), whose requests show directly in the folder; this keeps the tree the same after a restart. Folders can't go inside a `.http` file. The other option, one request per file, was simpler to save but doesn't match how most `.http` files are written.
+
 **Lossless editing.** A file is kept as the text it was read from, split into `###` blocks. Printing a file that wasn't edited gives back the same bytes. Editing a request rewrites only that request's block, so comments, spacing, variables and handlers the app doesn't understand survive a save.
 
 ## Consequences

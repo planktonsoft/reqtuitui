@@ -19,6 +19,14 @@ pub struct HttpFile {
     blocks: Vec<Block>,
 }
 
+/// Where a request's text is.
+enum Location {
+    /// In the text before the first `###`, from byte `start` (its request line) on.
+    Preamble { start: usize },
+    /// In `blocks[i]`.
+    Block(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Block {
     separator: String,
@@ -123,30 +131,50 @@ impl HttpFile {
     }
 
     /// The file with request number `index` (as [`HttpFile::requests`] counts) replaced by
-    /// `request`; every other block keeps its text. `None` if there is no such request.
+    /// `request`: its request lines are rewritten, and the comments and directives above
+    /// them and the response handlers after them stay. Every other block keeps its text.
+    /// `None` if there is no such request.
     pub fn with_request(&self, index: usize, request: &HttpRequest) -> Option<HttpFile> {
         let mut file = self.clone();
-        let mut seen = 0;
-        if let Some(start) = request_line_start(&self.preamble) {
-            if index == 0 {
+        match self.locate(index)? {
+            Location::Preamble { start } => {
                 // The preamble has no `###` line to carry a name, so the request moves to a
                 // block of its own; the variables and comments above it stay.
+                let mut block = render(request);
+                block.text.push_str(handlers(&self.preamble[start..]));
                 file.preamble.truncate(start);
-                file.blocks.insert(0, render(request));
-                return Some(file);
+                file.blocks.insert(0, block);
             }
-            seen = 1;
+            Location::Block(i) => file.blocks[i] = rewritten(&self.blocks[i].text, request),
         }
-        for block in &mut file.blocks {
-            if read_request(separator_name(&block.separator), &block.text).is_some() {
-                if seen == index {
-                    *block = render(request);
-                    return Some(file);
-                }
-                seen += 1;
+        Some(file)
+    }
+
+    /// The file without request number `index` (as [`HttpFile::requests`] counts): its
+    /// block goes, with its comments and handlers; every other block keeps its text. `None`
+    /// if there is no such request.
+    pub fn without_request(&self, index: usize) -> Option<HttpFile> {
+        let mut file = self.clone();
+        match self.locate(index)? {
+            // Variables and comments above the request belong to the whole file, so they stay.
+            Location::Preamble { start } => file.preamble.truncate(start),
+            Location::Block(i) => {
+                file.blocks.remove(i);
             }
         }
-        None
+        Some(file)
+    }
+
+    /// Where request number `index` is.
+    fn locate(&self, index: usize) -> Option<Location> {
+        let preamble = request_line_start(&self.preamble).map(|start| Location::Preamble { start });
+        let blocks = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| read_request(separator_name(&b.separator), &b.text).is_some())
+            .map(|(i, _)| Location::Block(i));
+        preamble.into_iter().chain(blocks).nth(index)
     }
 
     /// The file with `request` added as a new last block.
@@ -205,6 +233,33 @@ fn render(request: &HttpRequest) -> Block {
         name => format!("### {name}\n"),
     };
     Block { separator, text }
+}
+
+/// A block holding `request`, keeping from the old block's text the comment, directive and
+/// variable lines above its request line and the response handlers after it. An `@name`
+/// directive goes: the `###` line carries the name now, and would lose to it anyway.
+fn rewritten(old: &str, request: &HttpRequest) -> Block {
+    let mut block = render(request);
+    let start = request_line_start(old).unwrap_or(old.len());
+    let leading: String = old[..start]
+        .split_inclusive('\n')
+        .filter(|line| name_directive(line.trim()).is_none())
+        .collect();
+    block.text = leading + &block.text + handlers(&old[start..]);
+    block
+}
+
+/// The response handlers and redirects in a request's text: from its first line starting
+/// with `>` to the end, as the reader stops the body there.
+fn handlers(text: &str) -> &str {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with('>') {
+            return &text[offset..];
+        }
+        offset += line.len();
+    }
+    ""
 }
 
 fn method_name(method: &HttpMethod) -> &'static str {
@@ -459,7 +514,7 @@ Content-Type: application/json
     }
 
     #[test]
-    fn editing_one_request_keeps_every_other_byte() {
+    fn editing_a_request_keeps_its_comments_and_handlers_and_every_other_block() {
         let src = "@host = x\n# top request\nGET /zero\n\n### One\n// keep me\nGET /one\n\n> {% handler %}\n### Two\nGET /two\n";
         let file = parse(src);
         let edited = HttpRequest {
@@ -471,14 +526,36 @@ Content-Type: application/json
 
         assert_eq!(
             out,
-            "@host = x\n# top request\nGET /zero\n\n### One\nGET /uno\n\n### Two\nGET /two\n"
+            "@host = x\n# top request\nGET /zero\n\n### One\n// keep me\nGET /uno\n\n> {% handler %}\n### Two\nGET /two\n"
         );
         assert!(file.with_request(3, &edited).is_none());
     }
 
     #[test]
+    fn a_renamed_request_drops_its_old_name_directive() {
+        let file = parse("###\n# @name old\n# @no-log\nGET /a\n");
+        let out = print(&file.with_request(0, &get("/a")).unwrap());
+        assert_eq!(out, "###\n# @no-log\nGET /a\n\n");
+        assert_eq!(parse(&out).requests(), [Ok(get("/a"))]);
+    }
+
+    #[test]
+    fn removing_a_request_takes_its_block_and_keeps_the_rest() {
+        let file = parse("@v = 1\nGET /zero\n### One\n// mine\nGET /one\n### Two\nGET /two\n");
+        assert_eq!(
+            print(&file.without_request(1).unwrap()),
+            "@v = 1\nGET /zero\n### Two\nGET /two\n"
+        );
+        assert_eq!(
+            print(&file.without_request(0).unwrap()),
+            "@v = 1\n### One\n// mine\nGET /one\n### Two\nGET /two\n"
+        );
+        assert!(file.without_request(3).is_none());
+    }
+
+    #[test]
     fn editing_a_request_in_the_preamble_gives_it_a_separator() {
-        let file = parse("@v = 1\n# @name zero\nGET /zero\n### One\nGET /one\n");
+        let file = parse("@v = 1\n# @name zero\nGET /zero\n> {% h %}\n### One\nGET /one\n");
         let out = print(
             &file
                 .with_request(
@@ -492,7 +569,7 @@ Content-Type: application/json
         );
         assert_eq!(
             out,
-            "@v = 1\n# @name zero\n### Zero\nGET /0\n\n### One\nGET /one\n"
+            "@v = 1\n# @name zero\n### Zero\nGET /0\n\n> {% h %}\n### One\nGET /one\n"
         );
     }
 
@@ -582,6 +659,26 @@ Content-Type: application/json
         fn a_written_request_reads_back_the_same(r in request()) {
             let file = parse("").with_new_request(&r);
             prop_assert_eq!(file.requests(), vec![Ok(r)]);
+        }
+
+        /// Removing request `i` leaves the others, in order.
+        #[test]
+        fn removing_a_request_leaves_the_others_as_they_were(
+            src in file_text(),
+            pick in any::<prop::sample::Index>(),
+        ) {
+            let file = parse(&src);
+            let before = file.requests();
+            prop_assume!(!before.is_empty());
+            let i = pick.index(before.len());
+            let expected: Vec<_> = before
+                .into_iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, r)| r)
+                .collect();
+
+            prop_assert_eq!(file.without_request(i).unwrap().requests(), expected);
         }
 
         /// Editing request `i` changes only request `i`.
