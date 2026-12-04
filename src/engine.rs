@@ -166,8 +166,10 @@ fn hint(failure: &SendFailure) -> Option<&'static str> {
         .map(|&(_, hint)| hint)
 }
 
-fn has_host_header(headers: &HeaderMap) -> bool {
-    headers.contains_key(reqwest::header::HOST)
+/// Whether a request to `url` with `headers` sets its own `Host` over HTTPS, which HTTP/2
+/// can't send cleanly (see [`HINTS`]).
+fn host_over_https(url: &str, headers: &HeaderMap) -> bool {
+    url.starts_with("https:") && headers.contains_key(reqwest::header::HOST)
 }
 
 /// An HTTP client could not be built; names which certificate setting it was for and
@@ -314,7 +316,7 @@ impl HttpManager {
         if let Ok(url) = Url::parse(&parsed_url) {
             add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
         }
-        let host_over_https = parsed_url.starts_with("https:") && has_host_header(&headers);
+        let host_over_https = host_over_https(&parsed_url, &headers);
 
         let mut request_builder = self
             .client(active_env)
@@ -772,11 +774,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_host_header_over_https_counts_as_host_over_https() {
+        let with_host = HeaderMap::from_iter([(
+            reqwest::header::HOST,
+            HeaderValue::from_static("other.test"),
+        )]);
+        assert!(host_over_https("https://a.test/", &with_host));
+        assert!(!host_over_https("http://a.test/", &with_host));
+        assert!(!host_over_https("https://a.test/", &HeaderMap::new()));
+    }
+
+    #[test]
     fn well_known_send_failures_get_a_plain_reason() {
         // Cause chains as reqwest, hyper and h2 print them.
         let dns = "error sending request for url (http://nope.invalid/): client error \
                    (Connect): dns error: failed to lookup address information";
         assert!(hint(&failure(dns)).unwrap().contains("(DNS)"));
+        for one in [
+            "client error (Connect): dns error: no record",
+            "failed to lookup address",
+        ] {
+            assert!(hint(&failure(one)).unwrap().contains("(DNS)"), "{one}");
+        }
 
         let h2 = "error sending request for url (https://a/): client error (SendRequest): \
                   http2 error: stream error received: unspecific protocol error detected";
