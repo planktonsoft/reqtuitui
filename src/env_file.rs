@@ -325,7 +325,7 @@ mod tests {
         files(
             json!({
                 "$shared": {"version": "v1"},
-                "dev": {"host": "localhost", "port": 8080, "token": "", "auth": {"type": "x"}},
+                "dev": {"host": "localhost", "port": 8080, "debug": true, "token": "", "auth": {"type": "x"}},
                 "prod": {"host": "api.example.com", "SSLConfiguration": {"verifyHostCertificate": false}}
             }),
             json!({"dev": {"token": "s3cret"}, "local": {"key": "k"}}),
@@ -340,6 +340,7 @@ mod tests {
             vec![
                 var("host", "localhost", false),
                 var("port", "8080", false),
+                var("debug", "true", false),
                 var("token", "s3cret", true),
             ],
         );
@@ -373,7 +374,7 @@ mod tests {
         let saved = team.with_environments(&envs);
         assert_eq!(
             saved.shared["dev"],
-            json!({"host": "127.0.0.1", "port": 8080, "token": "", "auth": {"type": "x"}})
+            json!({"host": "127.0.0.1", "port": 8080, "debug": true, "token": "", "auth": {"type": "x"}})
         );
         assert_eq!(saved.private, team.private);
         assert_eq!(saved.shared["$shared"], team.shared["$shared"]);
@@ -384,11 +385,11 @@ mod tests {
         let team = team();
         let mut envs = team.environments();
         envs[0].variables[0].private = true; // host becomes a secret
-        envs[0].variables[2].private = false; // token becomes shared
+        envs[0].variables[3].private = false; // token becomes shared
         let saved = team.with_environments(&envs);
         assert_eq!(
             saved.shared["dev"],
-            json!({"port": 8080, "token": "s3cret", "auth": {"type": "x"}})
+            json!({"port": 8080, "debug": true, "token": "s3cret", "auth": {"type": "x"}})
         );
         assert_eq!(saved.private["dev"], json!({"host": "localhost"}));
     }

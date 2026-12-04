@@ -256,24 +256,28 @@ fn with_ignored(gitignore: &str, name: &str) -> Option<String> {
 }
 
 /// Writes `path` readable and writable by its owner only, as it holds secrets. A new file
-/// is created that way; one made by hand with wider permissions is narrowed first.
-#[cfg(unix)]
+/// is created that way; one made by hand with wider permissions is narrowed. Either way the
+/// permissions change while the file is still empty, before a secret is in it.
 fn write_owner_only(path: &Path, text: String) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
         .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    owner_only(&file)?;
     file.write_all(text.as_bytes())
 }
 
+#[cfg(unix)]
+fn owner_only(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
 #[cfg(not(unix))]
-fn write_owner_only(path: &Path, text: String) -> io::Result<()> {
-    fs::write(path, text)
+fn owner_only(_file: &fs::File) -> io::Result<()> {
+    Ok(())
 }
 
 /// Brings `root` from `before` to `after`: new and changed files first, so a failure never
