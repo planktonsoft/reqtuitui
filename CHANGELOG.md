@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Request history (#32): every response is kept, and **`h`** in the sidebar lists the selected request's past responses, newest first; **`Enter`** shows one. History is kept per request (by name and folder), the last 50 each, with bodies over 1 MiB cut. It lives in your data directory, one folder per project, so it is never committed.
+- When a request fails, the status line says what is likely wrong for the common failures (#33): host not found, nothing listening, untrusted certificate, no connection, redirect loop, or a `Host` header over HTTPS.
+
+### Changed
+- A connection that is not made within 30 seconds fails with an error, instead of the request loading forever.
+- A header given twice (in the editor, a `.http` file or an imported command) is sent once with both values, joined by `, ` (`; ` for `Cookie`).
+- The headers and variables editors refuse a line without a name and a `:` (or `=`), naming it in the status line, instead of dropping it. Lines starting with `#` are comments.
+
+### Fixed
+- A header the editor could not read, or a second copy of a header, was dropped without a word, so the request went out without it (#33).
+- Two spellings of one header (`Accept`, `accept`) are both sent; before, one replaced the other at random.
+- A `Set-Cookie` the cookie rules refuse is reported in the status line instead of disappearing.
 
 ## [0.5.0] - 2026-12-04
 

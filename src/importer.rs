@@ -730,31 +730,10 @@ const JSON_HEADERS: &[(&str, &str)] = &[
     ("Accept", "application/json"),
 ];
 
-/// Folds headers into one map. A repeated header, names compared without
-/// case, is merged as HTTP allows: `; ` between Cookie values, `, ` otherwise.
-/// `--json` adds its Content-Type and Accept only where none was given, as
-/// curl does.
+/// Folds headers into one map by [`headers::merge`]. `--json` adds its Content-Type and
+/// Accept only where none was given, as curl does.
 fn merge_headers(headers: Vec<(String, String)>, json: bool) -> HashMap<String, String> {
-    let mut merged: HashMap<String, String> = HashMap::new();
-    for (name, value) in headers {
-        match merged
-            .iter_mut()
-            .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
-        {
-            Some((existing, values)) => {
-                let separator = if existing.eq_ignore_ascii_case("cookie") {
-                    "; "
-                } else {
-                    ", "
-                };
-                values.push_str(separator);
-                values.push_str(&value);
-            }
-            None => {
-                merged.insert(name, value);
-            }
-        }
-    }
+    let mut merged = crate::headers::merge(headers);
     for &(name, value) in JSON_HEADERS.iter().filter(|_| json) {
         if header_value(&merged, name).is_none() {
             merged.insert(name.to_string(), value.to_string());

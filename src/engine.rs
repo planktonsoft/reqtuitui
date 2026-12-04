@@ -1,4 +1,8 @@
-use std::{collections::HashMap, str::FromStr, time::Instant};
+use std::{
+    collections::HashMap,
+    str::FromStr,
+    time::{Duration, Instant},
+};
 
 use reqwest::{
     Client, Method, Url,
@@ -6,6 +10,7 @@ use reqwest::{
 };
 
 use crate::cookies::{CookieJar, cookie_header, unix_now};
+use crate::errors;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
 use crate::parser::TemplateParser;
 
@@ -72,7 +77,8 @@ fn build_headers(
         };
         let header_name = HeaderName::from_str(&name).map_err(|e| invalid(e.into()))?;
         let header_value = HeaderValue::from_str(&value).map_err(|e| invalid(e.into()))?;
-        headers.insert(header_name, header_value);
+        // Append, not insert: two spellings of one name (`Accept`, `accept`) both go.
+        headers.append(header_name, header_value);
     }
     if !headers.contains_key(CONTENT_TYPE)
         && let Some(content_type) = default_content_type(body_type)
@@ -108,6 +114,60 @@ fn add_jar_cookies(headers: &mut HeaderMap, jar: &CookieJar, url: &Url, now: i64
     {
         headers.insert(COOKIE, value);
     }
+}
+
+/// What a failed send looked like, for [`hint`].
+struct SendFailure {
+    timeout: bool,
+    redirect: bool,
+    /// The request was HTTPS and set its own `Host` header.
+    host_over_https: bool,
+    /// The error and all its causes, as text.
+    chain: String,
+}
+
+/// Whether a failure is the one a hint explains.
+type Matches = fn(&SendFailure) -> bool;
+
+/// Plain-words reasons for well-known send failures, first match wins. Matched on the
+/// cause chain's text, as hyper and rustls report these only as messages.
+const HINTS: &[(Matches, &str)] = &[
+    (
+        // h2 sends the header beside `:authority`; servers reset the stream (xh #493).
+        |f| f.host_over_https && f.chain.contains("http2 error"),
+        "a Host header over HTTPS breaks HTTP/2 (the server sees two hosts); remove it, \
+         the host comes from the URL",
+    ),
+    (
+        |f| f.chain.contains("dns error") || f.chain.contains("failed to lookup address"),
+        "the host name could not be found (DNS); check the URL's host",
+    ),
+    (
+        |f| f.chain.contains("Connection refused"),
+        "nothing is listening at that host and port; is the server running?",
+    ),
+    (
+        |f| f.chain.contains("certificate"),
+        "the server's TLS certificate is not trusted; for a self-signed or local server, \
+         turn certificate checks off in its environment (verifyHostCertificate: false)",
+    ),
+    (
+        |f| f.timeout,
+        "no connection within 30 s; check the host, port and network",
+    ),
+    (|f| f.redirect, "the server redirected too many times"),
+];
+
+/// The plain-words reason for `failure`, if it is a well-known one.
+fn hint(failure: &SendFailure) -> Option<&'static str> {
+    HINTS
+        .iter()
+        .find(|(matches, _)| matches(failure))
+        .map(|&(_, hint)| hint)
+}
+
+fn has_host_header(headers: &HeaderMap) -> bool {
+    headers.contains_key(reqwest::header::HOST)
 }
 
 /// An HTTP client could not be built; names which certificate setting it was for and
@@ -146,7 +206,10 @@ pub enum RequestStage {
     Header {
         name: String,
     },
-    Send,
+    /// Sending, with a plain-words reason for a well-known failure.
+    Send {
+        hint: Option<&'static str>,
+    },
     ReadBody {
         status: u16,
     },
@@ -169,7 +232,10 @@ impl std::fmt::Display for RequestError {
             RequestStage::Header { name } => {
                 write!(f, "header {name:?} of {method} {url}: {source}")
             }
-            RequestStage::Send => write!(f, "send {method} {url}: {source}"),
+            RequestStage::Send { hint: None } => write!(f, "send {method} {url}: {source}"),
+            RequestStage::Send { hint: Some(hint) } => {
+                write!(f, "send {method} {url}: {hint}: {source}")
+            }
             RequestStage::ReadBody { status } => {
                 write!(f, "read body of {method} {url} (status {status}): {source}")
             }
@@ -183,10 +249,16 @@ impl std::error::Error for RequestError {
     }
 }
 
+/// How long to wait for a connection: without a limit, a host that drops packets leaves
+/// the request loading forever with no error. A slow response, once connected, is waited
+/// for, as a long download or report is not a failure.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// One client per certificate setting; each pools its own connections.
 fn build_client(accept_invalid_certs: bool) -> Result<Client, ClientBuildError> {
     Client::builder()
         .danger_accept_invalid_certs(accept_invalid_certs)
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|source| ClientBuildError {
             accept_invalid_certs,
@@ -242,6 +314,7 @@ impl HttpManager {
         if let Ok(url) = Url::parse(&parsed_url) {
             add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
         }
+        let host_over_https = parsed_url.starts_with("https:") && has_host_header(&headers);
 
         let mut request_builder = self
             .client(active_env)
@@ -255,10 +328,20 @@ impl HttpManager {
             request_builder = request_builder.body(parsed_body);
         }
 
-        let response = request_builder
-            .send()
-            .await
-            .map_err(|e| error(RequestStage::Send, e.into()))?;
+        let response = request_builder.send().await.map_err(|e| {
+            let failure = SendFailure {
+                timeout: e.is_timeout(),
+                redirect: e.is_redirect(),
+                host_over_https,
+                chain: errors::chain(&e),
+            };
+            error(
+                RequestStage::Send {
+                    hint: hint(&failure),
+                },
+                e.into(),
+            )
+        })?;
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
         let final_url = response.url().to_string();
@@ -316,6 +399,18 @@ mod tests {
             Some("application/x-www-form-urlencoded")
         );
         assert_eq!(default_content_type(&BodyType::None), None);
+    }
+
+    #[test]
+    fn two_spellings_of_one_header_are_both_sent() {
+        let raw = HashMap::from([
+            ("Accept".to_string(), "a".to_string()),
+            ("accept".to_string(), "b".to_string()),
+        ]);
+        let headers = build_headers(raw, &BodyType::None, &TemplateParser::new(), None).unwrap();
+        let mut sent: Vec<_> = headers.get_all("accept").iter().collect();
+        sent.sort();
+        assert_eq!(sent, ["a", "b"]);
     }
 
     #[test]
@@ -444,6 +539,10 @@ mod tests {
                 "{message}"
             );
             assert!(message.contains("certificate"), "{message}");
+            assert!(
+                message.contains("TLS certificate is not trusted"),
+                "{message}"
+            );
         }
     }
 
@@ -529,6 +628,7 @@ mod tests {
         CookieJar::default()
             .store_response_cookies(&set_cookies, origin, unix_now())
             .unwrap()
+            .0
     }
 
     #[test]
@@ -654,6 +754,61 @@ mod tests {
         assert!(err.to_string().starts_with(&format!("send GET {url}: ")));
         let chain = crate::errors::chain(&err);
         assert!(chain.contains("Connection refused"), "{chain}");
+        assert!(
+            err.to_string().starts_with(&format!(
+                "send GET {url}: nothing is listening at that host and port"
+            )),
+            "{err}"
+        );
+    }
+
+    fn failure(chain: &str) -> SendFailure {
+        SendFailure {
+            timeout: false,
+            redirect: false,
+            host_over_https: false,
+            chain: chain.to_string(),
+        }
+    }
+
+    #[test]
+    fn well_known_send_failures_get_a_plain_reason() {
+        // Cause chains as reqwest, hyper and h2 print them.
+        let dns = "error sending request for url (http://nope.invalid/): client error \
+                   (Connect): dns error: failed to lookup address information";
+        assert!(hint(&failure(dns)).unwrap().contains("(DNS)"));
+
+        let h2 = "error sending request for url (https://a/): client error (SendRequest): \
+                  http2 error: stream error received: unspecific protocol error detected";
+        assert_eq!(hint(&failure(h2)), None, "no Host header: no Host hint");
+        let with_host = SendFailure {
+            host_over_https: true,
+            ..failure(h2)
+        };
+        assert!(
+            hint(&with_host)
+                .unwrap()
+                .starts_with("a Host header over HTTPS")
+        );
+
+        let timeout = SendFailure {
+            timeout: true,
+            ..failure("operation timed out")
+        };
+        assert!(
+            hint(&timeout)
+                .unwrap()
+                .starts_with("no connection within 30 s")
+        );
+        let redirect = SendFailure {
+            redirect: true,
+            ..failure("too many redirects")
+        };
+        assert_eq!(
+            hint(&redirect),
+            Some("the server redirected too many times")
+        );
+        assert_eq!(hint(&failure("connection reset by peer")), None);
     }
 
     #[tokio::test]
