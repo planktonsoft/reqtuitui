@@ -19,6 +19,8 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 brew install planktonsoft/tap/reqtuitui
 ```
 
+Release builds cover macOS on Apple silicon, Linux (x86_64 and ARM64) and Windows (x86_64). On an Intel Mac, install with Cargo.
+
 ### Using Cargo
 
 If you have Rust installed, you can easily install `reqtuitui` using `cargo`:
