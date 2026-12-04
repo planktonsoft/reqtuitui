@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
 ### Fixed
 - Cookies are sent only to the host or domain and path that set them, `Secure` cookies only over HTTPS, and expired cookies never (#29). Previously every cookie was sent to every host.
 - Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed from the jar.
