@@ -227,8 +227,8 @@ const POPUPS: &[Popup] = &[
         filter_line_key,
         Some(PasteInto::Line(TextLine::Filter)),
     ),
-    (|app| app.pending_delete.is_some(), confirm_delete_key, None),
     (|app| app.history_list.is_some(), history_key, None),
+    (|app| app.pending_delete.is_some(), confirm_delete_key, None),
 ];
 
 /// Shortcuts that work from any pane, checked in order. They win over the focused pane's keys.
@@ -1012,7 +1012,7 @@ fn history_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     };
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => {
-            list.selected = (list.selected + 1).min(list.entries.len() - 1)
+            list.selected = (list.selected + 1).min(list.entries.len().saturating_sub(1))
         }
         KeyCode::Up | KeyCode::Char('k') => list.selected = list.selected.saturating_sub(1),
         KeyCode::Enter => show_past_response(app),
@@ -1022,7 +1022,7 @@ fn history_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     vec![]
 }
 
-/// Shows the selected past response in the response pane and closes the popup.
+/// Puts the selected past response in the response pane, in place of the popup.
 fn show_past_response(app: &mut App) {
     let Some(list) = app.history_list.take() else {
         return;

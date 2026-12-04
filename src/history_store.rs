@@ -9,16 +9,22 @@ use std::path::{Path, PathBuf};
 
 use crate::history::{self, HistoryEntry, HistoryKey};
 
-/// A history read or write that failed: what was done, and why.
+/// A history read or write that failed: what was done, to which folder or request, and
+/// why.
 #[derive(Debug)]
 pub struct HistoryError {
     operation: &'static str,
+    target: String,
     source: Box<dyn Error + Send + Sync>,
 }
 
 impl fmt::Display for HistoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} request history", self.operation)
+        write!(
+            f,
+            "{} request history {:?}: {}",
+            self.operation, self.target, self.source
+        )
     }
 }
 
@@ -30,9 +36,12 @@ impl Error for HistoryError {
 
 fn context<E: Error + Send + Sync + 'static>(
     operation: &'static str,
+    target: &str,
 ) -> impl FnOnce(E) -> HistoryError {
+    let target = target.to_string();
     move |e| HistoryError {
         operation,
+        target,
         source: Box::new(e),
     }
 }
@@ -54,11 +63,12 @@ impl HistoryStore {
     /// data folder is made readable by its owner only, as responses can hold tokens; a
     /// `project` file names the project for anyone browsing it.
     pub fn open(dir: &Path, project: &Path) -> Result<Self, HistoryError> {
-        fs::create_dir_all(dir).map_err(context("create the folder for"))?;
-        restrict_to_owner(dir).map_err(context("restrict to its owner the folder of"))?;
+        let at = dir.to_string_lossy();
+        fs::create_dir_all(dir).map_err(context("create the folder for", &at))?;
+        restrict_to_owner(dir).map_err(context("restrict to its owner the folder of", &at))?;
         let note = project.to_string_lossy().into_owned() + "\n";
-        fs::write(dir.join("project"), note).map_err(context("name the project of"))?;
-        let db = sled::open(dir.join("db")).map_err(context("open"))?;
+        fs::write(dir.join("project"), note).map_err(context("name the project of", &at))?;
+        let db = sled::open(dir.join("db")).map_err(context("open", &at))?;
         Ok(Self { db })
     }
 
@@ -66,28 +76,28 @@ impl HistoryStore {
     /// [`history::LIMIT`].
     pub fn record(&self, key: &HistoryKey, entry: &HistoryEntry) -> Result<(), HistoryError> {
         const OP: &str = "save";
-        let prefix = key.prefix();
+        let (prefix, of) = (key.prefix(), key.label());
         // sled's ids only grow, so keys under one prefix sort oldest first.
-        let id = self.db.generate_id().map_err(context(OP))?;
-        let value = serde_json::to_vec(entry).map_err(context(OP))?;
+        let id = self.db.generate_id().map_err(context(OP, &of))?;
+        let value = serde_json::to_vec(entry).map_err(context(OP, &of))?;
         self.db
             .insert([prefix.as_slice(), &id.to_be_bytes()].concat(), value)
-            .map_err(context(OP))?;
-        self.drop_oldest(&prefix)?;
-        self.db.flush().map_err(context(OP))?;
+            .map_err(context(OP, &of))?;
+        self.drop_oldest(&prefix, &of)?;
+        self.db.flush().map_err(context(OP, &of))?;
         Ok(())
     }
 
-    fn drop_oldest(&self, prefix: &[u8]) -> Result<(), HistoryError> {
+    fn drop_oldest(&self, prefix: &[u8], of: &str) -> Result<(), HistoryError> {
         const OP: &str = "trim";
         let keys: Vec<sled::IVec> = self
             .db
             .scan_prefix(prefix)
             .keys()
             .collect::<Result<_, _>>()
-            .map_err(context(OP))?;
+            .map_err(context(OP, of))?;
         for old in &keys[..history::dropped(keys.len())] {
-            self.db.remove(old).map_err(context(OP))?;
+            self.db.remove(old).map_err(context(OP, of))?;
         }
         Ok(())
     }
@@ -95,13 +105,14 @@ impl HistoryStore {
     /// `key`'s history, newest first.
     pub fn load(&self, key: &HistoryKey) -> Result<Vec<HistoryEntry>, HistoryError> {
         const OP: &str = "read";
+        let of = key.label();
         let mut entries = self
             .db
             .scan_prefix(key.prefix())
             .values()
             .map(|value| {
-                let value = value.map_err(context(OP))?;
-                serde_json::from_slice(&value).map_err(context(OP))
+                let value = value.map_err(context(OP, &of))?;
+                serde_json::from_slice(&value).map_err(context(OP, &of))
             })
             .collect::<Result<Vec<HistoryEntry>, _>>()?;
         entries.reverse();
@@ -197,7 +208,11 @@ mod tests {
             .insert(key("one").prefix(), b"not json".to_vec())
             .unwrap();
         let err = store.load(&key("one")).unwrap_err();
-        assert_eq!(err.to_string(), "read request history");
+        assert!(
+            err.to_string()
+                .starts_with("read request history \"api/one\": "),
+            "{err}"
+        );
         assert!(err.source().is_some());
     }
 
@@ -210,7 +225,12 @@ mod tests {
         let err = HistoryStore::open(&file.join("history"), Path::new("/p"))
             .err()
             .unwrap();
-        assert_eq!(err.to_string(), "create the folder for request history");
+        let message = err.to_string();
+        let target = format!("{:?}", file.join("history").to_string_lossy());
+        assert!(
+            message.starts_with(&format!("create the folder for request history {target}: ")),
+            "{message}"
+        );
     }
 
     #[cfg(unix)]

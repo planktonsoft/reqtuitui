@@ -40,6 +40,17 @@ impl HistoryKey {
     /// a name, so one request's key is never the start of another's, which a scan by
     /// prefix needs: joining names by a separator would let request `b` in folder `a`
     /// read the history of folder `a/b`.
+    /// The folders and name joined by `/`, for messages; unlike [`Self::prefix`] it can
+    /// be the same for two requests.
+    pub fn label(&self) -> String {
+        self.folders
+            .iter()
+            .chain([&self.name])
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     pub fn prefix(&self) -> Vec<u8> {
         let json =
             serde_json::to_string(&(&self.folders, &self.name)).expect("strings always serialize");
@@ -243,6 +254,8 @@ mod tests {
             name: name.into(),
         };
         assert_eq!(key(&["a"], "b").prefix(), b"[[\"a\"],\"b\"]\0");
+        assert_eq!(key(&["a", "b"], "c").label(), "a/b/c");
+        assert_eq!(key(&[], "c").label(), "c");
         let short = key(&["a"], "b").prefix();
         assert!(!key(&["a"], "bc").prefix().starts_with(&short));
         assert!(!key(&["a", "b"], "c").prefix().starts_with(&short));
