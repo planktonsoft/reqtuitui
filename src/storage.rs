@@ -50,6 +50,20 @@ struct CookieJarRecord {
     cookies: Vec<StoredCookie>,
 }
 
+/// Puts a `.gitignore` of `*` in the database folder, so git skips the folder in any
+/// project without an entry in the project's own `.gitignore`: the database holds cookies.
+/// One that is there already is left as it is.
+fn ignore_in_git(path: &str) -> std::io::Result<()> {
+    let file = std::path::Path::new(path).join(".gitignore");
+    match std::fs::exists(&file)? {
+        true => Ok(()),
+        false => std::fs::write(
+            file,
+            "# Written by reqtuitui: its database stays out of git.\n*\n",
+        ),
+    }
+}
+
 /// Cookies and saved auth headers live in the database, so only its owner may open it.
 #[cfg(unix)]
 fn restrict_to_owner(path: &str) -> std::io::Result<()> {
@@ -78,6 +92,7 @@ impl StorageManager {
     pub fn new(path: &str) -> Result<Self, StorageError> {
         let db = sled::open(path).map_err(context("open database", path))?;
         restrict_to_owner(path).map_err(context("restrict database to its owner", path))?;
+        ignore_in_git(path).map_err(context("keep database out of git", path))?;
 
         // Create isolated namespaces (trees) for different data types
         let open_tree = |name: &str| {
@@ -488,6 +503,17 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn the_database_folder_ignores_itself_in_git() {
+        let t = temp_storage();
+        let ignore = std::path::Path::new(&t.dir).join(".gitignore");
+        assert!(std::fs::read_to_string(&ignore).unwrap().ends_with("\n*\n"));
+
+        std::fs::write(&ignore, "mine\n").unwrap();
+        ignore_in_git(t.dir.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "mine\n", "kept");
     }
 
     #[cfg(unix)]

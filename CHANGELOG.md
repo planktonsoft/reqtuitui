@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cookies are sent only to the host or domain and path that set them, `Secure` cookies only over HTTPS, and expired cookies never (#29). Previously every cookie was sent to every host.
 - Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed from the jar.
 - The local database folder is now readable by its owner only.
+- The local database folder (`.reqtuitui_db`) holds a `.gitignore` of `*`, so git skips it in any project; it holds cookies.
 
 ### Changed
 - Requests are saved as `.http` files in the `http/` folder of the directory reqtuitui starts in, instead of the local database (#28, ADR 0001). Directories and `.http` files are folders; saving rewrites only the requests you changed, so comments, variables and response handlers in the files stay. A workspace saved by an earlier version moves to files on first start.
