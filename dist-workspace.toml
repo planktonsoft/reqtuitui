@@ -15,6 +15,9 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-da
 tap = "planktonsoft/homebrew-tap"
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
+# Release from a "Run workflow" button on the Actions tab instead of a tag push: the run
+# creates the tag. A session that may push only its branch can't push tags.
+dispatch-releases = true
 
 # dist 0.32.0 picks macos-14 for this target, and GitHub no longer offers that
 # image, so the release build fails before it starts.

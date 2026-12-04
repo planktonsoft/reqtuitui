@@ -147,6 +147,13 @@ Cookies are saved in the local database, whose folder is readable by your user o
 
 Contributions are welcome! Feel free to open an issue or submit a pull request.
 
+### Releasing
+
+1. Merge a pull request that bumps `version` in `Cargo.toml` and dates the `[Unreleased]` section of `CHANGELOG.md`.
+2. On GitHub, open **Actions → Release → Run workflow**, keep **Use workflow from** on `main`, and enter the tag, e.g. `v0.5.0`. Only people with write access to the repository see this button.
+
+The run builds the binaries, creates the tag and the GitHub release on that commit, and updates the Homebrew formula. Entering `dry-run` builds everything without publishing.
+
 ## License
 
 This project is licensed under the terms of the MIT license.
