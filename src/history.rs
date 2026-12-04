@@ -344,5 +344,8 @@ mod tests {
         assert!(project_dir_name("/").starts_with("root-"));
         // FNV-1a of the empty string is its offset basis: the hash is the published one.
         assert_eq!(project_dir_name(""), "root-cbf29ce484222325");
+        // The published FNV-1a 64 hash of "a".
+        assert_eq!(project_dir_name("a"), "a-af63dc4c8601ec8c");
+        assert!(project_dir_name("/x/my-app_2").starts_with("my-app_2-"));
     }
 }

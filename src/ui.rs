@@ -746,7 +746,24 @@ mod tests {
 
     #[test]
     fn render_draws_each_open_popup() {
-        let setters: [fn(&mut App); 8] = [
+        let setters: [fn(&mut App); 9] = [
+            |a| {
+                a.history_list = Some(crate::app::HistoryList {
+                    title: "List users".into(),
+                    entries: vec![crate::history::entry(
+                        HttpMethod::GET,
+                        &ApiResponse {
+                            status_code: 200,
+                            headers: vec![],
+                            body: "{}".into(),
+                            duration_ms: 5,
+                            url: "https://example.test/users".into(),
+                        },
+                        0,
+                    )],
+                    selected: 0,
+                })
+            },
             |a| a.env_popup_open = true,
             |a| a.rename_popup_open = true,
             |a| a.new_env_popup_open = true,

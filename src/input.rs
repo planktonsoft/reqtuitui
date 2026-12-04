@@ -2523,6 +2523,10 @@ mod tests {
         step(&mut app, key(KeyCode::Down));
         assert_eq!(app.selected_node_idx, 1);
         assert_eq!(app.url_input.value(), "", "folders clear the editors");
+        step(&mut app, ch('k'));
+        assert_eq!(app.selected_node_idx, 0);
+        step(&mut app, ch('j'));
+        assert_eq!(app.selected_node_idx, 1);
         step(&mut app, ch('j'));
         assert_eq!(app.selected_node_idx, 1, "no row below");
         step(&mut app, key(KeyCode::Up));
