@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Request history (#32): every response is kept, and **`h`** in the sidebar lists the selected request's past responses, newest first; **`Enter`** shows one. History is kept per request (by name and folder), the last 50 each, with bodies over 1 MiB cut. It lives in your data directory, one folder per project, so it is never committed.
+
 ## [0.5.0] - 2026-12-04
 
 ### Fixed

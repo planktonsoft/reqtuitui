@@ -4,6 +4,8 @@ mod engine;
 mod env_file;
 mod errors;
 mod formatter;
+mod history;
+mod history_store;
 mod http_file;
 mod importer;
 mod input;
@@ -43,8 +45,18 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let (storage, mut app, workspace, http) =
-        shell::start(DB_PATH, std::path::Path::new(WORKSPACE_ROOT))?;
+    let started = shell::start(shell::Places {
+        db: DB_PATH.to_string(),
+        root: std::path::PathBuf::from(WORKSPACE_ROOT),
+        project: std::env::current_dir(),
+        data: dirs::data_dir(),
+    })?;
+    let (storage, mut app, workspace, http) = (
+        started.storage,
+        started.app,
+        started.workspace,
+        started.http,
+    );
 
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);
     let (worker_results, mut from_worker) = mpsc::channel::<UiMessage>(100);
@@ -54,6 +66,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let shell = Shell {
         storage: &storage,
         workspace: &workspace,
+        history: &started.history,
         worker: to_worker,
         copy: copy_to_clipboard,
     };

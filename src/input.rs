@@ -10,9 +10,12 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
-use crate::app::{App, CurrentScreen, Focus, NodeType, PendingDelete, UiMessage, VisibleNode};
+use crate::app::{
+    App, CurrentScreen, Focus, HistoryList, NodeType, PendingDelete, UiMessage, VisibleNode,
+};
 use crate::cookies::{CookieError, CookieJar};
 use crate::errors;
+use crate::history::{self, HistoryEntry, HistoryKey};
 use crate::importer;
 use crate::json_filter::FilterError;
 use crate::models::{
@@ -43,6 +46,23 @@ pub enum Io {
     CopyToClipboard(String),
     /// Hand a request to the network worker. Failing to do so is fatal: the worker is gone.
     SendRequest(Box<ApiRequest>, Option<Environment>),
+    /// Add a response to a request's history.
+    RecordHistory(HistoryKey, Box<HistoryEntry>),
+    /// Read a request's history, for [`Then::ShowHistory`].
+    LoadHistory(HistoryKey),
+}
+
+/// What an [`Io`] read, for the [`Then`] that uses it; most read nothing.
+#[derive(Debug, PartialEq)]
+pub enum Output {
+    Nothing,
+    History(Vec<HistoryEntry>),
+}
+
+impl From<()> for Output {
+    fn from(_: ()) -> Self {
+        Output::Nothing
+    }
 }
 
 /// How [`after`] records the result of an [`Io`].
@@ -63,6 +83,9 @@ pub enum Then {
     },
     /// On success add the saved environment to the list and make it active.
     AddEnvironment(Environment),
+    /// Open the history popup on what [`Io::LoadHistory`] read, for the request named
+    /// `title`.
+    ShowHistory { title: String },
 }
 
 impl Effect {
@@ -82,14 +105,10 @@ impl Effect {
 }
 
 /// Records the result of an effect's I/O in the app.
-pub fn after(app: &mut App, then: Then, result: Result<(), String>) {
+pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
     match then {
         Then::Nothing => {}
-        Then::ReportFailure { failed } => {
-            if let Err(e) = result {
-                set_status(app, format!("{failed}{e}"));
-            }
-        }
+        Then::ReportFailure { failed } => report_failure(app, failed, result),
         Then::Report { ok, failed } => report(app, &ok, failed, result),
         Then::SelectCreated { id, ok, failed } => {
             if result.is_ok() {
@@ -97,13 +116,35 @@ pub fn after(app: &mut App, then: Then, result: Result<(), String>) {
             }
             report(app, ok, failed, result);
         }
-        Then::AddEnvironment(env) => add_environment(app, env, result),
+        Then::AddEnvironment(env) => add_environment(app, env, result.map(drop)),
+        Then::ShowHistory { title } => show_history(app, title, result),
     }
 }
 
-fn report(app: &mut App, ok: &str, failed: &str, result: Result<(), String>) {
+/// Opens the history popup on `entries`, newest first, or says there are none.
+fn show_history(app: &mut App, title: String, result: Result<Output, String>) {
+    match result {
+        Err(e) => set_status(app, format!("❌ History not read: {e}")),
+        Ok(Output::History(entries)) if !entries.is_empty() => {
+            app.history_list = Some(HistoryList {
+                title,
+                entries,
+                selected: 0,
+            })
+        }
+        Ok(_) => set_status(app, format!("📜 No history for '{title}' yet.")),
+    }
+}
+
+fn report_failure<T>(app: &mut App, failed: &str, result: Result<T, String>) {
+    if let Err(e) = result {
+        set_status(app, format!("{failed}{e}"));
+    }
+}
+
+fn report<T>(app: &mut App, ok: &str, failed: &str, result: Result<T, String>) {
     let message = match result {
-        Ok(()) => ok.to_string(),
+        Ok(_) => ok.to_string(),
         Err(e) => format!("{failed}{e}"),
     };
     set_status(app, message);
@@ -187,6 +228,7 @@ const POPUPS: &[Popup] = &[
         Some(PasteInto::Line(TextLine::Filter)),
     ),
     (|app| app.pending_delete.is_some(), confirm_delete_key, None),
+    (|app| app.history_list.is_some(), history_key, None),
 ];
 
 /// Shortcuts that work from any pane, checked in order. They win over the focused pane's keys.
@@ -926,15 +968,71 @@ fn toggle_vim(app: &mut App) -> Vec<Effect> {
 
 fn sidebar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     match key.code {
-        KeyCode::Char('q') => app.current_screen = CurrentScreen::Exiting,
-        KeyCode::Down | KeyCode::Char('j') => select_next(app),
-        KeyCode::Up | KeyCode::Char('k') => select_previous(app),
+        KeyCode::Char(c) => return sidebar_letter(app, c),
+        KeyCode::Down => select_next(app),
+        KeyCode::Up => select_previous(app),
         KeyCode::Enter => return activate_selected(app),
-        KeyCode::Char('e') => app.focus = Focus::UrlBar,
         KeyCode::Delete | KeyCode::Backspace => ask_to_delete_selected(app),
         _ => {}
     }
     vec![]
+}
+
+fn sidebar_letter(app: &mut App, c: char) -> Vec<Effect> {
+    match c {
+        'q' => app.current_screen = CurrentScreen::Exiting,
+        'j' => select_next(app),
+        'k' => select_previous(app),
+        'e' => app.focus = Focus::UrlBar,
+        'h' => return open_history(app),
+        _ => {}
+    }
+    vec![]
+}
+
+/// Reads the selected request's history, to open it in the history popup.
+fn open_history(app: &mut App) -> Vec<Effect> {
+    let found = selected_request(app)
+        .and_then(|req| history::find(&app.root_collection, &req.id).map(|(key, _)| (key, req)));
+    let Some((key, req)) = found else {
+        set_status(app, "📜 History is kept per request: select one.");
+        return vec![];
+    };
+    vec![Effect::new(
+        Io::LoadHistory(key),
+        Then::ShowHistory { title: req.name },
+    )]
+}
+
+/// Keys in the history popup: move with Up/Down (`k`/`j`), show the selected response
+/// with Enter, close with Esc.
+fn history_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    let Some(list) = app.history_list.as_mut() else {
+        return vec![];
+    };
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            list.selected = (list.selected + 1).min(list.entries.len() - 1)
+        }
+        KeyCode::Up | KeyCode::Char('k') => list.selected = list.selected.saturating_sub(1),
+        KeyCode::Enter => show_past_response(app),
+        KeyCode::Esc => app.history_list = None,
+        _ => {}
+    }
+    vec![]
+}
+
+/// Shows the selected past response in the response pane and closes the popup.
+fn show_past_response(app: &mut App) {
+    let Some(list) = app.history_list.take() else {
+        return;
+    };
+    let entry = &list.entries[list.selected];
+    app.is_loading = false;
+    app.response_viewer.reset_scroll();
+    app.active_response = Some(entry.response.clone());
+    let when = history::utc(entry.received_at);
+    set_status(app, format!("📜 '{}' as answered at {when}.", list.title));
 }
 
 fn select_next(app: &mut App) {
@@ -1153,6 +1251,10 @@ fn request_completed(
     result: Result<ApiResponse, String>,
 ) -> Vec<Effect> {
     app.loading_requests.remove(&id);
+    let recorded = match &result {
+        Ok(response) => record_history(app, &id, response),
+        Err(_) => None,
+    };
     let stored = match &result {
         Ok(response) => store_response(app, &id, response),
         Err(_) => Ok(vec![]),
@@ -1161,10 +1263,23 @@ fn request_completed(
         show_result(app, result);
     }
     // After `show_result`, so "Request completed." cannot hide the error.
-    stored.unwrap_or_else(|e| {
+    let stored = stored.unwrap_or_else(|e| {
         set_status(app, format!("❌ Response cookies not stored: {e}"));
         vec![]
-    })
+    });
+    recorded.into_iter().chain(stored).collect()
+}
+
+/// Adds the response to its request's history, if the request is still in the tree.
+fn record_history(app: &App, id: &str, response: &ApiResponse) -> Option<Effect> {
+    let (key, req) = history::find(&app.root_collection, id)?;
+    let entry = history::entry(req.method.clone(), response, app.clock);
+    Some(Effect::new(
+        Io::RecordHistory(key, Box::new(entry)),
+        Then::ReportFailure {
+            failed: "❌ History not saved: ",
+        },
+    ))
 }
 
 /// Keeps the response and stores its `Set-Cookie` cookies in the jar, under the rules of
@@ -1413,6 +1528,14 @@ mod tests {
         CookieJar::from_lines(lines.iter().copied(), 0).unwrap()
     }
 
+    /// `effects` without those that record history.
+    fn without_history(effects: Vec<Effect>) -> Vec<Effect> {
+        effects
+            .into_iter()
+            .filter(|e| !matches!(e.io, Io::RecordHistory(..)))
+            .collect()
+    }
+
     /// The single effect in `effects`.
     fn only(mut effects: Vec<Effect>) -> Effect {
         assert_eq!(effects.len(), 1, "{effects:?}");
@@ -1445,7 +1568,7 @@ mod tests {
             ok: "done".into(),
             failed: "bad: ",
         };
-        after(&mut app, then(), Ok(()));
+        after(&mut app, then(), Ok(Output::Nothing));
         assert_eq!(status(&app), "done");
         after(&mut app, then(), Err("disk".into()));
         assert_eq!(status(&app), "bad: disk");
@@ -1461,7 +1584,7 @@ mod tests {
         };
         after(&mut app, then(), Err("disk".into()));
         assert_eq!((app.selected_node_idx, status(&app)), (0, "no: disk"));
-        after(&mut app, then(), Ok(()));
+        after(&mut app, then(), Ok(Output::Nothing));
         assert_eq!((app.selected_node_idx, status(&app)), (1, "made"));
     }
 
@@ -1476,7 +1599,11 @@ mod tests {
         assert_eq!(app.environments.len(), 2);
         assert_eq!(status(&app), "❌ Failed to save environment: disk");
 
-        after(&mut app, Then::AddEnvironment(env("New")), Ok(()));
+        after(
+            &mut app,
+            Then::AddEnvironment(env("New")),
+            Ok(Output::Nothing),
+        );
         assert_eq!(app.environments.len(), 3);
         assert_eq!(app.active_env_idx, Some(2));
         assert_eq!(status(&app), "🌍 New environment created!");
@@ -1512,7 +1639,7 @@ mod tests {
         let effect = only(step(&mut app, ctrl('s')));
         assert!(matches!(effect.io, Io::SaveCookies));
         assert!(!app.cookie_popup_open);
-        after(&mut app, effect.then, Ok(()));
+        after(&mut app, effect.then, Ok(Output::Nothing));
         assert_eq!(status(&app), "🍪 Cookie Jar saved!");
         assert_eq!(app.cookie_jar, jar(&["api.example.com sid=1"]));
     }
@@ -1556,7 +1683,7 @@ mod tests {
         let effect = only(step(&mut app, ctrl('s')));
         assert!(matches!(effect.io, Io::SaveCollection));
         assert!(!app.import_popup_open);
-        after(&mut app, effect.then, Ok(()));
+        after(&mut app, effect.then, Ok(Output::Nothing));
         assert_eq!(status(&app), "🚀 Successfully imported cURL command!");
         assert_eq!(app.get_visible_nodes().len(), 3);
     }
@@ -2228,7 +2355,7 @@ mod tests {
                 panic!("expected SelectCreated");
             };
             assert_eq!(*got_ok, ok);
-            after(&mut app, effect.then, Ok(()));
+            after(&mut app, effect.then, Ok(Output::Nothing));
             assert_eq!(app.get_visible_nodes().len(), rows_after);
             assert_eq!(
                 app.selected_node_idx, 1,
@@ -2243,7 +2370,7 @@ mod tests {
         let mut seen = vec![];
         for _ in 0..7 {
             let effect = only(step(&mut app, ctrl('y')));
-            after(&mut app, effect.then, Ok(()));
+            after(&mut app, effect.then, Ok(Output::Nothing));
             let r = tree_request(&app, "r1");
             seen.push(format!("{:?}/{:?}", r.method, r.body.body_type));
         }
@@ -2314,7 +2441,7 @@ mod tests {
         let mut seen = vec![];
         for _ in 0..4 {
             let effect = only(step(&mut app, ctrl('b')));
-            after(&mut app, effect.then, Ok(()));
+            after(&mut app, effect.then, Ok(Output::Nothing));
             seen.push(format!("{:?}", tree_request(&app, "r1").body.body_type));
         }
         assert_eq!(seen, ["RawJson", "RawText", "FormData", "None"]);
@@ -2751,7 +2878,7 @@ mod tests {
             &mut app,
             UiMessage::RequestCompleted("r1".into(), Ok(response("ok", &[]))),
         );
-        assert!(effects.is_empty());
+        assert!(matches!(only(effects).io, Io::RecordHistory(..)));
         assert!(!app.is_loading && !app.loading_requests.contains("r1"));
         assert_eq!(app.active_response.as_ref().unwrap().body, "ok");
         assert!(app.responses.contains_key("r1"));
@@ -2790,17 +2917,17 @@ mod tests {
     fn response_cookies_are_stored_for_their_host_and_saved() {
         let mut app = app();
         app.cookie_jar = jar(&["example.com old=1"]);
-        let effect = only(on_ui_message(
+        let effect = only(without_history(on_ui_message(
             &mut app,
             UiMessage::RequestCompleted("r1".into(), Ok(response("", &["sid=2; Path=/"]))),
-        ));
+        )));
         assert!(matches!(effect.io, Io::SaveCookies));
         assert_eq!(
             app.cookie_jar,
             jar(&["example.com old=1", "localhost sid=2; Path=/"])
         );
 
-        after(&mut app, effect.then, Ok(()));
+        after(&mut app, effect.then, Ok(Output::Nothing));
         assert_eq!(status(&app), "✅ Request completed.");
     }
 
@@ -2826,7 +2953,10 @@ mod tests {
 
         let effects = on_ui_message(&mut app, UiMessage::RequestCompleted("r1".into(), Ok(bad)));
 
-        assert!(effects.is_empty());
+        assert!(
+            without_history(effects).is_empty(),
+            "the response is still recorded"
+        );
         assert!(app.cookie_jar.cookies().is_empty());
         assert!(
             status(&app).starts_with("❌ Response cookies not stored: invalid URL"),
@@ -2846,12 +2976,131 @@ mod tests {
     }
 
     #[test]
+    fn a_response_is_recorded_under_its_folders_and_name_once_it_arrives() {
+        let mut app = app();
+        app.clock = 1_764_800_000;
+        let effects = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r2".into(), Ok(response("hi", &[]))),
+        );
+        let Io::RecordHistory(key, entry) = only(effects).io else {
+            panic!("expected RecordHistory");
+        };
+        assert_eq!(
+            (key.folders, key.name.as_str()),
+            (vec!["Folder".to_string()], "Two")
+        );
+        assert_eq!(
+            (entry.received_at, &entry.method),
+            (1_764_800_000, &HttpMethod::POST)
+        );
+        assert_eq!(entry.response.body, "hi");
+
+        let gone = UiMessage::RequestCompleted("deleted".into(), Ok(response("x", &[])));
+        assert!(
+            on_ui_message(&mut app, gone).is_empty(),
+            "a request no longer in the tree"
+        );
+        let failed = UiMessage::RequestCompleted("r1".into(), Err("refused".into()));
+        assert!(
+            on_ui_message(&mut app, failed).is_empty(),
+            "only responses are kept"
+        );
+    }
+
+    #[test]
+    fn a_failed_history_save_is_reported() {
+        let mut app = app();
+        let effects = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("", &[]))),
+        );
+        after(&mut app, only(effects).then, Err("disk full".into()));
+        assert_eq!(status(&app), "❌ History not saved: disk full");
+    }
+
+    fn past(body: &str, at: i64) -> HistoryEntry {
+        history::entry(HttpMethod::GET, &response(body, &[]), at)
+    }
+
+    #[test]
+    fn h_on_a_request_reads_its_history_and_opens_it() {
+        let mut app = app();
+        let effect = only(step(&mut app, ch('h')));
+        let Io::LoadHistory(key) = &effect.io else {
+            panic!("expected LoadHistory");
+        };
+        assert_eq!((key.folders.len(), key.name.as_str()), (0, "One"));
+
+        let entries = vec![past("new", 2), past("old", 1)];
+        after(&mut app, effect.then, Ok(Output::History(entries.clone())));
+        let list = app.history_list.as_ref().expect("the popup opens");
+        assert_eq!(
+            (list.title.as_str(), &list.entries, list.selected),
+            ("One", &entries, 0)
+        );
+    }
+
+    #[test]
+    fn history_that_is_empty_or_unreadable_says_so_and_folders_have_none() {
+        let mut app = app();
+        let then = || Then::ShowHistory {
+            title: "One".into(),
+        };
+        after(&mut app, then(), Ok(Output::History(vec![])));
+        assert_eq!(status(&app), "📜 No history for 'One' yet.");
+        after(&mut app, then(), Err("locked".into()));
+        assert_eq!(status(&app), "❌ History not read: locked");
+        assert!(app.history_list.is_none());
+
+        app.selected_node_idx = 1; // the folder
+        assert!(step(&mut app, ch('h')).is_empty());
+        assert_eq!(status(&app), "📜 History is kept per request: select one.");
+    }
+
+    #[test]
+    fn the_history_popup_moves_within_its_rows_and_shows_the_chosen_response() {
+        let mut app = app();
+        app.is_loading = true;
+        app.history_list = Some(HistoryList {
+            title: "One".into(),
+            entries: vec![past("new", 86_400), past("old", 0)],
+            selected: 0,
+        });
+        let selected = |app: &App| app.history_list.as_ref().map(|l| l.selected);
+        for (key, want) in [('k', 0), ('j', 1), ('j', 1), ('k', 0), ('j', 1)] {
+            assert!(step(&mut app, ch(key)).is_empty());
+            assert_eq!(selected(&app), Some(want), "after {key}");
+        }
+        step(&mut app, ch('x'));
+        assert_eq!(selected(&app), Some(1), "other keys do nothing");
+
+        step(&mut app, key(KeyCode::Enter));
+        assert!(app.history_list.is_none() && !app.is_loading);
+        assert_eq!(app.active_response.as_ref().unwrap().body, "old");
+        assert_eq!(
+            status(&app),
+            "📜 'One' as answered at 1970-01-01 00:00:00Z."
+        );
+
+        app.history_list = Some(HistoryList {
+            title: "One".into(),
+            entries: vec![past("a", 0)],
+            selected: 0,
+        });
+        step(&mut app, key(KeyCode::Down));
+        step(&mut app, key(KeyCode::Up));
+        step(&mut app, key(KeyCode::Esc));
+        assert!(app.history_list.is_none());
+    }
+
+    #[test]
     fn a_failed_cookie_save_after_a_response_is_reported() {
         let mut app = app();
-        let effect = only(on_ui_message(
+        let effect = only(without_history(on_ui_message(
             &mut app,
             UiMessage::RequestCompleted("r1".into(), Ok(response("", &["sid=2"]))),
-        ));
+        )));
 
         after(&mut app, effect.then, Err("disk full".into()));
 

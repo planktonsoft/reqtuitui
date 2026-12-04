@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::cookies::CookieJar;
+use crate::history::HistoryEntry;
 use crate::models::{ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder};
 use crate::response_viewer::ResponseViewer;
 use crate::vim::VimMode;
@@ -12,6 +13,16 @@ pub enum NodeType {
     Folder { expanded: bool },
     // Boxed: ApiRequest is ~256 bytes, while Folder is one bool.
     Request(Box<ApiRequest>),
+}
+
+/// A request's past responses, shown in the history popup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryList {
+    /// The request's name, for the popup's title.
+    pub title: String,
+    /// Newest first; never empty.
+    pub entries: Vec<HistoryEntry>,
+    pub selected: usize,
 }
 
 /// A node to delete once the user confirms: its id, and what it is in words for the prompt
@@ -88,6 +99,9 @@ pub struct App<'a> {
     /// A delete asked for in the sidebar and waiting for the user to confirm it.
     pub pending_delete: Option<PendingDelete>,
 
+    /// The history popup: a request's past responses, newest first.
+    pub history_list: Option<HistoryList>,
+
     // --- Tree State ---
     pub root_collection: Collection,
     pub expanded_folders: HashSet<String>, // Stores IDs of open Folders
@@ -145,6 +159,7 @@ impl<'a> App<'a> {
             rename_popup_open: false,
             rename_input: Input::default(),
             pending_delete: None,
+            history_list: None,
             new_env_popup_open: false,
             new_env_input: Input::default(),
             env_var_popup_open: false,
