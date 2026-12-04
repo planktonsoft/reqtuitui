@@ -64,15 +64,35 @@ pub fn open(
     let (tree, moved) = with_old_workspace(&storage, &workspace, tree)?;
     let (envs, envs_moved) = environments(&storage, &workspace, &env_files)?;
     let mut app = App::new(tree, envs);
+    restore_cookies(
+        &storage,
+        &mut app,
+        &unread,
+        moved_message(moved, envs_moved),
+    )?;
+    Ok((storage, app, workspace))
+}
+
+/// What moved from the database at startup, in one status line.
+fn moved_message(requests: Option<String>, environments: Option<String>) -> Option<String> {
+    [requests, environments]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a} {b}"))
+}
+
+/// Loads the cookie jar, drops expired and legacy cookies, and sets the startup status line.
+fn restore_cookies(
+    storage: &StorageManager,
+    app: &mut App,
+    unread: &[LoadError],
+    moved: Option<String>,
+) -> Result<(), StorageError> {
     app.clock = unix_now();
     app.cookie_jar = storage.load_cookie_jar()?.without_expired(app.clock);
     let legacy = storage.take_legacy_cookie_names()?;
-    let moved = [moved, envs_moved]
-        .into_iter()
-        .flatten()
-        .reduce(|a, b| format!("{a} {b}"));
-    app.status_message = startup_status(&legacy, &unread, moved).or(app.status_message);
-    Ok((storage, app, workspace))
+    app.status_message = startup_status(&legacy, unread, moved).or(app.status_message.take());
+    Ok(())
 }
 
 /// `tree`, or the workspace older versions saved in the database, moved to files, with
