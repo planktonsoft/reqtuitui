@@ -199,7 +199,7 @@ fn render_env_var_popup(f: &mut Frame, app: &mut App) {
     app.env_var_input.set_block(
         Block::default()
             .title(format!(
-                " Edit Variables for '{}' (Format: KEY=VALUE, Ctrl+S to save) ",
+                " Variables for '{}' (KEY=VALUE, secrets under '# private', Ctrl+S saves) ",
                 env_name
             ))
             .borders(Borders::ALL)

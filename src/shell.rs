@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ use tokio::sync::mpsc;
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
 use crate::cookies::{CookieJar, unix_now};
 use crate::engine::HttpManager;
+use crate::env_file::{self, EnvFiles};
 use crate::errors;
 use crate::input::{self, Effect, Io, UserInput};
 use crate::models::{
@@ -28,36 +30,143 @@ use crate::models::{
 };
 use crate::storage::{StorageError, StorageManager};
 use crate::ui;
+use crate::workspace::{self, LoadError, Snapshot};
+use crate::workspace_dir::{self, SaveError, Workspace, WorkspaceIoError};
 
-const ROOT_WORKSPACE_ID: &str = "root_workspace";
+/// What `start` gives the app: the database, the app restored, the workspace directory and
+/// the HTTP client.
+pub type Started = (StorageManager, App<'static>, Workspace, Arc<HttpManager>);
 
 /// Everything the app needs from outside before the terminal is taken over: the database at
-/// `path`, the app restored from it, and the HTTP client. Failing here stops startup while
-/// stderr is still visible.
-pub fn start(
-    path: &str,
-) -> Result<(StorageManager, App<'static>, Arc<HttpManager>), Box<dyn Error>> {
-    let (storage, app) = open(path)?;
+/// `db`, the requests in `root`, the app restored from both, and the HTTP client. Failing
+/// here stops startup while stderr is still visible.
+pub fn start(db: &str, root: &Path) -> Result<Started, Box<dyn Error>> {
+    let (storage, app, workspace) = open(db, root)?;
     let http = HttpManager::new()?;
-    Ok((storage, app, Arc::new(http)))
+    Ok((storage, app, workspace, Arc::new(http)))
 }
 
-/// Opens (or creates) the database at `path` and restores the app from it, with a default
-/// environment and workspace on first run. Cookies saved without a host by older versions
-/// are removed, and the status line names them so they can be re-added.
+/// Opens (or creates) the database at `db`, reads the `.http` files under `root`, and
+/// restores the app from both, with a default environment and a sample workspace on first
+/// run. Cookies saved without a host by older versions are removed, and the status line
+/// names them so they can be re-added; requests that can't be read are named there too.
 ///
-/// Any load failure stops startup: falling back to defaults would hide a corrupt database,
-/// and the next save would overwrite what is left of it.
-pub fn open(path: &str) -> Result<(StorageManager, App<'static>), Box<dyn Error>> {
-    let storage = StorageManager::new(path)?;
-    let mut app = App::new(load_workspace(&storage)?, load_environments(&storage)?);
+/// Any other load failure stops startup: falling back to defaults would hide a corrupt
+/// database, and the next save would overwrite what is left of it.
+pub fn open(
+    db: &str,
+    root: &Path,
+) -> Result<(StorageManager, App<'static>, Workspace), Box<dyn Error>> {
+    let storage = StorageManager::new(db)?;
+    let (tree, snapshot, unread) = load_workspace(root)?;
+    let env_files = read_env_files(root)?;
+    let workspace = Workspace::new(root.to_path_buf(), snapshot, env_files.clone());
+    let (tree, moved) = with_old_workspace(&storage, &workspace, tree)?;
+    let (envs, envs_moved) = environments(&storage, &workspace, &env_files)?;
+    let mut app = App::new(tree, envs);
+    restore_cookies(
+        &storage,
+        &mut app,
+        &unread,
+        moved_message(moved, envs_moved),
+    )?;
+    Ok((storage, app, workspace))
+}
+
+/// What moved from the database at startup, in one status line.
+fn moved_message(requests: Option<String>, environments: Option<String>) -> Option<String> {
+    [requests, environments]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a} {b}"))
+}
+
+/// Loads the cookie jar, drops expired and legacy cookies, and sets the startup status line.
+fn restore_cookies(
+    storage: &StorageManager,
+    app: &mut App,
+    unread: &[LoadError],
+    moved: Option<String>,
+) -> Result<(), StorageError> {
     app.clock = unix_now();
     app.cookie_jar = storage.load_cookie_jar()?.without_expired(app.clock);
     let legacy = storage.take_legacy_cookie_names()?;
-    if !legacy.is_empty() {
-        app.status_message = Some(legacy_cookies_message(&legacy));
+    app.status_message = startup_status(&legacy, unread, moved).or(app.status_message.take());
+    Ok(())
+}
+
+/// `tree`, or the workspace older versions saved in the database, moved to files, with
+/// the status line the move leaves.
+fn with_old_workspace(
+    storage: &StorageManager,
+    workspace: &Workspace,
+    tree: Collection,
+) -> Result<(Collection, Option<String>), Box<dyn Error>> {
+    match old_workspace(storage, workspace)? {
+        Some(old) => {
+            let moved = move_to_files(storage, workspace, &old)?;
+            Ok((old, Some(moved)))
+        }
+        None => Ok((tree, None)),
     }
-    Ok((storage, app))
+}
+
+/// The workspace older versions saved in the database, if the directory has no `.http`
+/// files to take its place.
+fn old_workspace(
+    storage: &StorageManager,
+    workspace: &Workspace,
+) -> Result<Option<Collection>, StorageError> {
+    match workspace.is_empty() {
+        true => storage.get_collection(workspace::ROOT_ID),
+        false => Ok(None),
+    }
+}
+
+/// The status line to start with, if startup has something to say; the most important
+/// news last wins.
+fn startup_status(
+    legacy_cookies: &[String],
+    unread: &[LoadError],
+    moved: Option<String>,
+) -> Option<String> {
+    let cookies = (!legacy_cookies.is_empty()).then(|| legacy_cookies_message(legacy_cookies));
+    let unread = (!unread.is_empty()).then(|| unread_requests_message(unread));
+    moved.or(unread).or(cookies)
+}
+
+/// Saves `old`, the workspace from the database, as `.http` files, then removes it from the
+/// database, so it moves once. Ok is the status line to show.
+///
+/// A tree files can't hold yet (two folders with one name, say) is not a startup error: the
+/// app opens on the database's tree with the reason in the status line, and the next save
+/// that succeeds writes the files; the database then keeps an unused copy. A write that
+/// fails is an error.
+fn move_to_files(
+    storage: &StorageManager,
+    workspace: &Workspace,
+    old: &Collection,
+) -> Result<String, Box<dyn Error>> {
+    match workspace.save(old) {
+        Ok(()) => {
+            storage.remove_collection(workspace::ROOT_ID)?;
+            Ok("📦 Requests moved from the database to .http files in ./http.".into())
+        }
+        Err(SaveError::Render(e)) => Ok(format!(
+            "❗ Requests not moved to .http files yet: {e}. Fix it here, then save."
+        )),
+        Err(e @ SaveError::Io(_)) => Err(e.into()),
+    }
+}
+
+/// Status line for requests left out of the tree. They stay in their files untouched.
+fn unread_requests_message(unread: &[LoadError]) -> String {
+    let list: Vec<String> = unread.iter().map(ToString::to_string).collect();
+    format!(
+        "❗ {} request(s) not loaded, left in their files as they are: {}",
+        unread.len(),
+        list.join("; ")
+    )
 }
 
 /// Status line for cookies dropped by the move to host-bound cookies: they were saved with
@@ -70,39 +179,82 @@ fn legacy_cookies_message(names: &[String]) -> String {
     )
 }
 
-/// The saved environments, or a saved "Local Dev" one when there are none yet.
-fn load_environments(storage: &StorageManager) -> Result<Vec<Environment>, StorageError> {
-    let saved = storage.get_all_environments()?;
-    if !saved.is_empty() {
-        return Ok(saved);
+/// The env files under `root`, read.
+fn read_env_files(root: &Path) -> Result<EnvFiles, Box<dyn Error>> {
+    let (shared, private) = workspace_dir::read_env_files(root)?;
+    Ok(env_file::parse(shared.as_deref(), private.as_deref())?)
+}
+
+/// The environments in the env files. With none there, those older versions saved in the
+/// database are moved to the files once, with the status line the move leaves; with none
+/// anywhere, a "Local Dev" one, not saved until it is edited.
+fn environments(
+    storage: &StorageManager,
+    workspace: &Workspace,
+    files: &EnvFiles,
+) -> Result<(Vec<Environment>, Option<String>), Box<dyn Error>> {
+    if *files != EnvFiles::default() {
+        return Ok((files.environments(), None));
     }
-    let default_env = Environment {
+    let old = storage.get_all_environments()?;
+    if old.is_empty() {
+        return Ok((vec![local_dev()], None));
+    }
+    let moved = all_private(old);
+    workspace.save_environments(&moved)?;
+    storage.remove_environments()?;
+    Ok((moved, Some(ENVIRONMENTS_MOVED.into())))
+}
+
+const ENVIRONMENTS_MOVED: &str = "🔐 Environments moved to ./http/http-client.env.json, with every value in the git-ignored http-client.private.env.json; move values that aren't secret above '# private' to share them.";
+
+/// `envs` with every variable private and the name as the id. Older versions had no
+/// secret flag, so a value could be a token: it must not land in a file that is committed.
+fn all_private(envs: Vec<Environment>) -> Vec<Environment> {
+    envs.into_iter()
+        .map(|env| Environment {
+            id: env.name.clone(),
+            variables: env
+                .variables
+                .into_iter()
+                .map(|v| EnvVariable { private: true, ..v })
+                .collect(),
+            ..env
+        })
+        .collect()
+}
+
+fn local_dev() -> Environment {
+    Environment {
         accept_invalid_certs: false,
-        id: "env_default_1".into(),
+        id: "Local Dev".into(),
         name: "Local Dev".into(),
         variables: vec![EnvVariable {
             key: "base_url".into(),
             value: "http://localhost:8080".into(),
             enabled: true,
+            private: false,
         }],
-    };
-    // A failure stops startup like any other storage error; printing it here would be
-    // wiped when the TUI takes over the terminal.
-    storage.save_environment(&default_env)?;
-    Ok(vec![default_env])
+    }
 }
 
-/// The saved workspace, or a sample one (not saved until the first edit) when none is saved.
-fn load_workspace(storage: &StorageManager) -> Result<Collection, StorageError> {
-    Ok(storage
-        .get_collection(ROOT_WORKSPACE_ID)?
-        .unwrap_or_else(sample_workspace))
+/// The requests in the `.http` files under `root`, or a sample workspace (not saved until
+/// the first edit) when there are none.
+fn load_workspace(root: &Path) -> Result<(Collection, Snapshot, Vec<LoadError>), WorkspaceIoError> {
+    let files = workspace_dir::scan(root)?;
+    if files.is_empty() {
+        return Ok((sample_workspace(), Snapshot::default(), vec![]));
+    }
+    Ok(workspace::load(WORKSPACE_NAME, files))
 }
+
+/// The tree's root name. The root folder is the workspace directory, `./http`.
+const WORKSPACE_NAME: &str = "My Workspace";
 
 fn sample_workspace() -> Collection {
     Collection {
-        id: ROOT_WORKSPACE_ID.to_string(),
-        name: "My Workspace".into(),
+        id: workspace::ROOT_ID.to_string(),
+        name: WORKSPACE_NAME.into(),
         description: None,
         items: vec![CollectionItem::Folder(Folder {
             id: "f_1".into(),
@@ -123,9 +275,21 @@ fn sample_workspace() -> Collection {
     }
 }
 
-/// Where effects go: the database, the network worker and the clipboard.
+/// `envs` with `env` in place of the one with its id, or added after them.
+fn with_saved(envs: &[Environment], env: Environment) -> Vec<Environment> {
+    let mut all = envs.to_vec();
+    match all.iter_mut().find(|e| e.id == env.id) {
+        Some(old) => *old = env,
+        None => all.push(env),
+    }
+    all
+}
+
+/// Where effects go: the database, the workspace directory, the network worker and the
+/// clipboard.
 pub struct Shell<'a> {
     pub storage: &'a StorageManager,
+    pub workspace: &'a Workspace,
     pub worker: mpsc::Sender<WorkMessage>,
     pub copy: fn(String) -> Result<(), String>,
 }
@@ -139,8 +303,16 @@ impl Shell<'_> {
         io: Io,
     ) -> Result<Result<(), String>, Box<dyn Error>> {
         let result = match io {
-            Io::SaveCollection => self.storage.save_collection(&app.root_collection),
-            Io::SaveEnvironment(env) => self.storage.save_environment(&env),
+            Io::SaveCollection => {
+                let saved = self.workspace.save(&app.root_collection);
+                return Ok(saved.map_err(|e| errors::chain(&e)));
+            }
+            Io::SaveEnvironment(env) => {
+                let saved = self
+                    .workspace
+                    .save_environments(&with_saved(&app.environments, env));
+                return Ok(saved.map_err(|e| errors::chain(&e)));
+            }
             Io::SaveCookies => self.storage.save_cookie_jar(&app.cookie_jar),
             Io::CopyToClipboard(text) => return Ok((self.copy)(text)),
             Io::SendRequest(req, env) => return self.send(*req, env, app.cookie_jar.clone()).await,
@@ -305,15 +477,26 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::collections::HashMap;
 
-    /// A database directory that is deleted when dropped.
+    /// A database and a workspace directory, deleted when dropped.
     struct TempDir(std::path::PathBuf);
 
     impl TempDir {
         fn new() -> Self {
-            Self(std::env::temp_dir().join(format!("reqtuitui-shell-{}", uuid::Uuid::new_v4())))
+            let dir =
+                std::env::temp_dir().join(format!("reqtuitui-shell-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("ws")).unwrap();
+            Self(dir)
         }
-        fn path(&self) -> &str {
-            self.0.to_str().unwrap()
+        /// The database.
+        fn path(&self) -> String {
+            self.0.join("db").to_str().unwrap().to_string()
+        }
+        /// The directory holding the `.http` files.
+        fn ws(&self) -> std::path::PathBuf {
+            self.0.join("ws")
+        }
+        fn http_files(&self) -> std::collections::BTreeMap<String, String> {
+            workspace_dir::scan(&self.ws()).unwrap()
         }
     }
 
@@ -361,15 +544,18 @@ mod tests {
     #[test]
     fn first_open_creates_default_environment_and_sample_workspace() {
         let dir = TempDir::new();
-        let (storage, app) = open(dir.path()).unwrap();
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
         assert_eq!(app.environments[0].name, "Local Dev");
-        assert_eq!(
-            storage.get_all_environments().unwrap().len(),
-            1,
-            "default env is saved"
+        assert!(storage.get_all_environments().unwrap().is_empty());
+        assert!(
+            !dir.ws().join(env_file::SHARED_FILE).exists(),
+            "the default environment is saved on the first edit"
         );
         assert_eq!(app.root_collection.name, "My Workspace");
-        assert!(storage.get_collection(ROOT_WORKSPACE_ID).unwrap().is_none());
+        assert!(
+            dir.http_files().is_empty(),
+            "the sample is saved on the first edit"
+        );
         assert!(app.cookie_jar.cookies().is_empty());
         assert!(
             app.clock > 0,
@@ -381,17 +567,24 @@ mod tests {
     fn reopen_restores_saved_state() {
         let dir = TempDir::new();
         {
-            let (storage, mut app) = open(dir.path()).unwrap();
-            app.root_collection.name = "Mine".into();
-            storage.save_collection(&app.root_collection).unwrap();
+            let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let CollectionItem::Folder(folder) = &mut app.root_collection.items[0] else {
+                panic!("the sample's folder")
+            };
+            folder.name = "Mine".into();
+            workspace.save(&app.root_collection).unwrap();
             let mut extra = app.environments[0].clone();
+            extra.name = "e2".into();
             extra.id = "e2".into();
-            storage.save_environment(&extra).unwrap();
+            let envs = [app.environments[0].clone(), extra];
+            workspace.save_environments(&envs).unwrap();
             let jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
             storage.save_cookie_jar(&jar).unwrap();
         }
-        let (_storage, app) = open(dir.path()).unwrap();
-        assert_eq!(app.root_collection.name, "Mine");
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        assert!(
+            matches!(&app.root_collection.items[0], CollectionItem::Folder(f) if f.name == "Mine")
+        );
         assert_eq!(app.environments.len(), 2);
         assert_eq!(app.cookie_jar.to_lines(0), ["example.com sid=1; Path=/"]);
     }
@@ -409,7 +602,7 @@ mod tests {
             db.flush().unwrap();
         }
 
-        let (storage, app) = open(dir.path()).unwrap();
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
         assert_eq!(
             app.status_message.as_deref(),
             Some(legacy_cookies_message(&["sid".into()]).as_str())
@@ -417,7 +610,7 @@ mod tests {
         assert!(app.cookie_jar.cookies().is_empty());
         drop(storage);
 
-        let (_storage, app) = open(dir.path()).unwrap();
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
         assert_ne!(
             app.status_message.as_deref(),
             Some(legacy_cookies_message(&[]).as_str()),
@@ -436,16 +629,16 @@ mod tests {
     #[test]
     fn start_opens_the_database_and_builds_the_client() {
         let dir = TempDir::new();
-        let (storage, app, _http) = start(dir.path()).unwrap();
+        let (_storage, app, _workspace, _http) = start(&dir.path(), &dir.ws()).unwrap();
         assert_eq!(app.root_collection.name, "My Workspace");
-        assert_eq!(storage.get_all_environments().unwrap().len(), 1);
+        assert_eq!(app.environments.len(), 1);
     }
 
     #[test]
     fn start_fails_when_open_does() {
         let dir = TempDir::new();
-        let _first = open(dir.path()).unwrap();
-        assert!(start(dir.path()).is_err());
+        let _first = open(&dir.path(), &dir.ws()).unwrap();
+        assert!(start(&dir.path(), &dir.ws()).is_err());
     }
 
     #[test]
@@ -455,12 +648,12 @@ mod tests {
             let db = sled::open(dir.path()).unwrap();
             db.open_tree("collections")
                 .unwrap()
-                .insert(ROOT_WORKSPACE_ID, b"not json".to_vec())
+                .insert(workspace::ROOT_ID, b"not json".to_vec())
                 .unwrap();
             db.flush().unwrap();
         }
 
-        let err = open(dir.path())
+        let err = open(&dir.path(), &dir.ws())
             .err()
             .expect("a corrupt workspace must not load");
 
@@ -472,11 +665,246 @@ mod tests {
     }
 
     #[test]
+    fn the_databases_old_workspace_moves_to_files_once() {
+        let dir = TempDir::new();
+        let old = {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage.save_collection(&app.root_collection).unwrap();
+            app.root_collection
+        };
+
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("📦 Requests moved from the database to .http files in ./http.")
+        );
+        assert_eq!(app.root_collection.items.len(), old.items.len());
+        assert!(dir.http_files().contains_key("User API/User API.http"));
+        assert!(
+            storage
+                .get_collection(workspace::ROOT_ID)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_workspace_folder_opens_the_sample_and_the_first_save_creates_it() {
+        let dir = TempDir::new();
+        let root = dir.ws().join("http");
+        let (storage, app, workspace) = open(&dir.path(), &root).unwrap();
+        assert_eq!(app.root_collection.name, "My Workspace");
+        assert!(!root.exists());
+
+        let (worker, _requests) = mpsc::channel(1);
+        let shell = Shell {
+            storage: &storage,
+            workspace: &workspace,
+            worker,
+            copy: copy_ok,
+        };
+        assert_eq!(
+            shell.perform(&app, Io::SaveCollection).await.unwrap(),
+            Ok(())
+        );
+
+        assert!(root.join("User API/User API.http").exists());
+    }
+
+    fn old_environment(name: &str, accept_invalid_certs: bool) -> Environment {
+        Environment {
+            id: format!("uuid-{name}"),
+            name: name.into(),
+            variables: vec![EnvVariable {
+                key: "token".into(),
+                value: "s3cret".into(),
+                enabled: true,
+                private: false,
+            }],
+            accept_invalid_certs,
+        }
+    }
+
+    #[test]
+    fn the_databases_environments_move_to_the_private_env_file_once() {
+        let dir = TempDir::new();
+        {
+            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage
+                .save_environment(&old_environment("dev", true))
+                .unwrap();
+        }
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        assert_eq!(app.status_message.as_deref(), Some(ENVIRONMENTS_MOVED));
+        assert!(storage.get_all_environments().unwrap().is_empty());
+        let dev = &app.environments[0];
+        assert_eq!((dev.id.as_str(), dev.accept_invalid_certs), ("dev", true));
+        assert!(dev.variables[0].private);
+
+        let read = |name: &str| std::fs::read_to_string(dir.ws().join(name)).unwrap();
+        assert!(!read(env_file::SHARED_FILE).contains("s3cret"));
+        assert!(read(env_file::PRIVATE_FILE).contains("s3cret"));
+        assert_eq!(read(".gitignore"), "http-client.private.env.json\n");
+        drop(storage);
+
+        let (_storage, again, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        assert_eq!(again.environments, app.environments);
+        assert_ne!(again.status_message.as_deref(), Some(ENVIRONMENTS_MOVED));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_private_env_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let file = dir.ws().join(env_file::PRIVATE_FILE);
+        std::fs::create_dir_all(dir.ws()).unwrap();
+        std::fs::write(&file, "{}").unwrap(); // made by hand, readable by all
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let mut env = app.environments[0].clone();
+        env.variables[0].private = true;
+        workspace.save_environments(&[env]).unwrap();
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn env_files_win_over_the_database_and_a_broken_one_stops_startup() {
+        let dir = TempDir::new();
+        {
+            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage
+                .save_environment(&old_environment("old", false))
+                .unwrap();
+        }
+        std::fs::create_dir_all(dir.ws()).unwrap();
+        let shared = dir.ws().join(env_file::SHARED_FILE);
+        std::fs::write(&shared, r#"{"mine": {"a": "1"}}"#).unwrap();
+        {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let names: Vec<_> = app.environments.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["mine"]);
+            assert_eq!(
+                storage.get_all_environments().unwrap().len(),
+                1,
+                "left alone"
+            );
+        }
+        std::fs::write(&shared, "{").unwrap();
+        let err = open(&dir.path(), &dir.ws())
+            .err()
+            .expect("a broken file stops startup");
+        assert!(errors::chain(err.as_ref()).starts_with("read http-client.env.json: "));
+    }
+
+    #[test]
+    fn saving_an_environment_replaces_the_one_with_its_id_or_adds_it() {
+        let a = old_environment("a", false);
+        let mut a2 = a.clone();
+        a2.accept_invalid_certs = true;
+        let b = old_environment("b", false);
+        assert_eq!(with_saved(std::slice::from_ref(&a), a2.clone()), [a2]);
+        assert_eq!(with_saved(std::slice::from_ref(&a), b.clone()), [a, b]);
+    }
+
+    #[test]
+    fn http_files_win_over_the_databases_old_workspace() {
+        let dir = TempDir::new();
+        {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage.save_collection(&app.root_collection).unwrap();
+        }
+        std::fs::write(dir.ws().join("requests.http"), "### Mine\nGET /mine\n").unwrap();
+
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+
+        assert!(
+            matches!(&app.root_collection.items[..], [CollectionItem::Request(r)] if r.name == "Mine")
+        );
+        assert!(
+            storage
+                .get_collection(workspace::ROOT_ID)
+                .unwrap()
+                .is_some(),
+            "left alone"
+        );
+        assert_eq!(dir.http_files().len(), 1);
+    }
+
+    #[test]
+    fn an_old_workspace_files_cannot_hold_opens_from_the_database() {
+        let dir = TempDir::new();
+        {
+            let (storage, mut app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let twin = app.root_collection.items[0].clone();
+            app.root_collection.items.push(twin);
+            storage.save_collection(&app.root_collection).unwrap();
+        }
+
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(
+                "❗ Requests not moved to .http files yet: two folders would be saved as \"User API\". Fix it here, then save."
+            )
+        );
+        assert_eq!(app.root_collection.items.len(), 2);
+        assert!(dir.http_files().is_empty());
+        assert!(
+            storage
+                .get_collection(workspace::ROOT_ID)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_failed_move_to_files_stops_startup() {
+        let dir = TempDir::new();
+        {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage.save_collection(&app.root_collection).unwrap();
+        }
+        // A file where the folder's directory must go.
+        std::fs::write(dir.ws().join("User API"), "in the way").unwrap();
+
+        let err = open(&dir.path(), &dir.ws()).err().expect("the write fails");
+
+        assert!(err.to_string().starts_with("create directory "), "{err}");
+    }
+
+    #[test]
+    fn requests_that_cannot_be_read_are_named_and_the_rest_load() {
+        let dir = TempDir::new();
+        std::fs::write(
+            dir.ws().join("api.http"),
+            "### A\nTRACE /a\n### B\nGET /b\n",
+        )
+        .unwrap();
+
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(
+                "❗ 1 request(s) not loaded, left in their files as they are: api.http request 1: method \"TRACE\" is not supported"
+            )
+        );
+        let CollectionItem::Folder(api) = &app.root_collection.items[0] else {
+            panic!()
+        };
+        assert_eq!(api.items.len(), 1);
+    }
+
+    #[test]
     fn open_fails_when_database_is_locked() {
         let dir = TempDir::new();
-        let _first = open(dir.path()).unwrap();
+        let _first = open(&dir.path(), &dir.ws()).unwrap();
         assert!(
-            open(dir.path()).is_err(),
+            open(&dir.path(), &dir.ws()).is_err(),
             "sled allows one process per database"
         );
     }
@@ -484,21 +912,30 @@ mod tests {
     #[tokio::test]
     async fn perform_saves_copies_and_sends() {
         let dir = TempDir::new();
-        let (storage, mut app) = open(dir.path()).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, mut requests) = mpsc::channel(4);
         let shell = Shell {
             storage: &storage,
+            workspace: &workspace,
             worker,
             copy: copy_ok,
         };
 
-        app.root_collection.name = "Saved".into();
         assert_eq!(
             shell.perform(&app, Io::SaveCollection).await.unwrap(),
             Ok(())
         );
-        let saved = storage.get_collection(ROOT_WORKSPACE_ID).unwrap().unwrap();
-        assert_eq!(saved.name, "Saved");
+        assert!(dir.http_files()["User API/User API.http"].contains("### Get JSON data"));
+
+        app.root_collection
+            .items
+            .push(app.root_collection.items[0].clone());
+        let refused = shell.perform(&app, Io::SaveCollection).await.unwrap();
+        assert_eq!(
+            refused,
+            Err("two folders would be saved as \"User API\"".into())
+        );
+        app.root_collection.items.pop();
 
         let mut env = app.environments[0].clone();
         env.name = "Renamed".into();
@@ -506,7 +943,8 @@ mod tests {
             shell.perform(&app, Io::SaveEnvironment(env)).await.unwrap(),
             Ok(())
         );
-        assert_eq!(storage.get_all_environments().unwrap()[0].name, "Renamed");
+        let shared = std::fs::read_to_string(dir.ws().join(env_file::SHARED_FILE)).unwrap();
+        assert!(shared.contains("\"Renamed\"") && !shared.contains("Local Dev"));
 
         app.cookie_jar = CookieJar::from_lines(["example.com c=1"], 0).unwrap();
         assert_eq!(shell.perform(&app, Io::SaveCookies).await.unwrap(), Ok(()));
@@ -530,11 +968,12 @@ mod tests {
     #[tokio::test]
     async fn perform_reports_copy_failure_and_stopped_worker() {
         let dir = TempDir::new();
-        let (storage, app) = open(dir.path()).unwrap();
+        let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, requests) = mpsc::channel(1);
         drop(requests);
         let shell = Shell {
             storage: &storage,
+            workspace: &workspace,
             worker,
             copy: copy_fails,
         };
@@ -553,10 +992,11 @@ mod tests {
     #[tokio::test]
     async fn run_effects_records_results_and_stops_on_fatal_error() {
         let dir = TempDir::new();
-        let (storage, mut app) = open(dir.path()).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, requests) = mpsc::channel(1);
         let shell = Shell {
             storage: &storage,
+            workspace: &workspace,
             worker,
             copy: copy_fails,
         };
@@ -580,11 +1020,12 @@ mod tests {
     #[tokio::test]
     async fn run_loop_applies_keys_and_worker_messages_until_quit() {
         let dir = TempDir::new();
-        let (storage, mut app) = open(dir.path()).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (results, mut messages) = mpsc::channel(4);
         let shell = Shell {
             storage: &storage,
+            workspace: &workspace,
             worker,
             copy: copy_ok,
         };
@@ -620,18 +1061,22 @@ mod tests {
 
         assert!(matches!(app.current_screen, CurrentScreen::Exiting));
         assert_eq!(app.responses["1"].body, "pong");
-        let saved = storage.get_collection(ROOT_WORKSPACE_ID).unwrap().unwrap();
-        assert_eq!(saved.items.len(), 2, "Ctrl+N's new request was saved");
+        let saved = dir.http_files().into_values().collect::<String>();
+        assert!(
+            saved.contains("### New Request"),
+            "Ctrl+N's new request was saved"
+        );
     }
 
     #[tokio::test]
     async fn run_loop_stops_on_key_source_error() {
         let dir = TempDir::new();
-        let (storage, mut app) = open(dir.path()).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (_results, mut messages) = mpsc::channel(1);
         let shell = Shell {
             storage: &storage,
+            workspace: &workspace,
             worker,
             copy: copy_ok,
         };

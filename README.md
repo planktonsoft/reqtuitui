@@ -8,7 +8,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **cURL Support:** Import and parse cURL commands directly into the UI.
 - **JSON Support:** Built-in JSON formatting and request bodies.
 - **Zen Mode:** Full-screen zoom for Headers and Body editors to focus on editing.
-- **State Persistence:** Automatically saves your session state and requests history.
+- **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
 
 ## Installation
@@ -90,9 +90,42 @@ When the response pane is focused (`Tab` to it):
 - **`Up` / `k`** and **`Down` / `j`**: Move selection ("No Environment" is the first row)
 - **`Enter`**: Make the selected environment active
 - **`n`**: Create a new environment
-- **`v`**: Edit the selected environment's variables
+- **`v`**: Edit the selected environment's variables, one `KEY=VALUE` per line. Lines under the `# private` line are secrets; see [Environments on disk](#environments-on-disk).
 - **`c`**: Turn TLS certificate checks off, or back on, for the selected environment (for dev servers with self-signed certificates). While the active environment has checks off, the status bar says so in red.
 - **`Esc`**: Close the popup
+
+### Requests on disk
+
+reqtuitui reads every `.http` file in the `http/` folder of the directory it starts in (skipping hidden folders), and saves your edits back to them. The folder is created on the first save. Other `.http` files in your project stay out of the sidebar.
+
+- A directory is a folder, and a `.http` file is a folder of the requests in it.
+- Requests directly in a folder are kept in that folder's own file, `<folder>/<folder>.http`; at the top level, `http/requests.http`.
+- Requests are separated by `###` lines, and the text after `###` is the request's name.
+- Saving rewrites only the requests you changed. Comments, `@variables`, `# @directives` and `> {% %}` response handlers stay as they are; handlers are not run yet.
+- A request reqtuitui can't read (a `TRACE` request, say) is named in the status line and left in its file untouched.
+
+Workspaces saved by earlier versions in the local database are moved to `.http` files in `http/` on first start, when it has none yet.
+
+### Environments on disk
+
+Environments are kept in the two files JetBrains HTTP Client reads, in `http/`:
+
+- `http-client.env.json` holds what your team shares, such as hosts. Commit it.
+- `http-client.private.env.json` holds secrets, such as tokens. Don't commit it. reqtuitui adds it to `http/.gitignore` when it first writes it, and makes it readable by you only.
+
+Both map an environment's name to its variables. A variable in both files takes the private value, so the shared file can list a secret with an empty value to tell teammates what to fill in:
+
+```json
+{ "dev": { "host": "http://localhost:8080", "token": "" } }
+```
+
+```json
+{ "dev": { "token": "your-token" } }
+```
+
+Saving changes only the values you edited; keys reqtuitui doesn't use, such as `$shared`, stay. Turning certificate checks off (`c`) writes JetBrains' `"SSLConfiguration": { "verifyHostCertificate": false }`.
+
+Environments saved by earlier versions in the local database are moved to these files on first start. Every value goes to the private file, as reqtuitui can't tell which ones are secrets; move the others above the `# private` line to share them.
 
 ### Cookie Jar Management
 

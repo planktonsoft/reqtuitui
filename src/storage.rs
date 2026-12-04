@@ -50,6 +50,20 @@ struct CookieJarRecord {
     cookies: Vec<StoredCookie>,
 }
 
+/// Puts a `.gitignore` of `*` in the database folder, so git skips the folder in any
+/// project without an entry in the project's own `.gitignore`: the database holds cookies.
+/// One that is there already is left as it is.
+fn ignore_in_git(path: &str) -> std::io::Result<()> {
+    let file = std::path::Path::new(path).join(".gitignore");
+    match std::fs::exists(&file)? {
+        true => Ok(()),
+        false => std::fs::write(
+            file,
+            "# Written by reqtuitui: its database stays out of git.\n*\n",
+        ),
+    }
+}
+
 /// Cookies and saved auth headers live in the database, so only its owner may open it.
 #[cfg(unix)]
 fn restrict_to_owner(path: &str) -> std::io::Result<()> {
@@ -78,6 +92,7 @@ impl StorageManager {
     pub fn new(path: &str) -> Result<Self, StorageError> {
         let db = sled::open(path).map_err(context("open database", path))?;
         restrict_to_owner(path).map_err(context("restrict database to its owner", path))?;
+        ignore_in_git(path).map_err(context("keep database out of git", path))?;
 
         // Create isolated namespaces (trees) for different data types
         let open_tree = |name: &str| {
@@ -98,6 +113,9 @@ impl StorageManager {
 
     // --- ENVIRONMENT STORAGE ---
 
+    /// Environments are saved in env files now (ADR 0001); only tests still write the old
+    /// record, to set up the one-time move to files.
+    #[cfg(test)]
     pub fn save_environment(&self, env: &Environment) -> Result<(), StorageError> {
         const OP: &str = "save environment";
         let value = serde_json::to_vec(env).map_err(context(OP, &env.id))?;
@@ -126,6 +144,20 @@ impl StorageManager {
             .transpose()
     }
 
+    /// Removes every environment, once they are moved to env files.
+    pub fn remove_environments(&self) -> Result<(), StorageError> {
+        const OP: &str = "remove environments";
+        let where_ = "<environments tree>";
+        self.environments_tree
+            .clear()
+            .map_err(context(OP, where_))?;
+        self.environments_tree
+            .flush()
+            .map_err(context(OP, where_))?;
+        Ok(())
+    }
+
+    /// The environments saved by versions before env files, if any are still here.
     pub fn get_all_environments(&self) -> Result<Vec<Environment>, StorageError> {
         const OP: &str = "load environment";
         self.environments_tree
@@ -140,6 +172,9 @@ impl StorageManager {
 
     // --- COLLECTION STORAGE ---
 
+    /// Requests are saved as `.http` files now (ADR 0001); only tests still write the old
+    /// record, to set up the one-time move to files.
+    #[cfg(test)]
     pub fn save_collection(&self, collection: &Collection) -> Result<(), StorageError> {
         const OP: &str = "save collection";
         let id = &collection.id;
@@ -152,6 +187,7 @@ impl StorageManager {
         Ok(())
     }
 
+    /// The workspace saved by versions before `.http` files, if it is still here.
     pub fn get_collection(&self, id: &str) -> Result<Option<Collection>, StorageError> {
         const OP: &str = "load collection";
         let found = self
@@ -161,6 +197,16 @@ impl StorageManager {
         found
             .map(|bytes| serde_json::from_slice(&bytes).map_err(context(OP, id)))
             .transpose()
+    }
+
+    /// Removes the old workspace record, once its requests are saved as files.
+    pub fn remove_collection(&self, id: &str) -> Result<(), StorageError> {
+        const OP: &str = "remove collection";
+        self.collections_tree
+            .remove(id.as_bytes())
+            .map_err(context(OP, id))?;
+        self.collections_tree.flush().map_err(context(OP, id))?;
+        Ok(())
     }
 
     /// Serializes an ApiRequest to JSON and saves it to sled
@@ -325,6 +371,7 @@ mod tests {
                 key: "base".to_string(),
                 value: "http://x".to_string(),
                 enabled: true,
+                private: false,
             }],
         }
     }
@@ -456,6 +503,17 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn the_database_folder_ignores_itself_in_git() {
+        let t = temp_storage();
+        let ignore = std::path::Path::new(&t.dir).join(".gitignore");
+        assert!(std::fs::read_to_string(&ignore).unwrap().ends_with("\n*\n"));
+
+        std::fs::write(&ignore, "mine\n").unwrap();
+        ignore_in_git(t.dir.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "mine\n", "kept");
     }
 
     #[cfg(unix)]

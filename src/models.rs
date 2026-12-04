@@ -5,14 +5,18 @@ use std::collections::HashMap;
 // 1. ENVIRONMENT MODELS
 // -----------------------------------------
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct EnvVariable {
     pub key: String,
     pub value: String,
     pub enabled: bool,
+    /// Kept in the git-ignored `http-client.private.env.json` instead of the shared
+    /// `http-client.env.json`, because it is a secret.
+    #[serde(default)]
+    pub private: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct Environment {
     pub id: String,
     pub name: String,

@@ -29,7 +29,8 @@ fn map_method(method: HttpMethod) -> Method {
     }
 }
 
-fn default_content_type(body_type: &BodyType) -> Option<&'static str> {
+/// The `Content-Type` sent for a body of `body_type` when the request sets none.
+pub(crate) fn default_content_type(body_type: &BodyType) -> Option<&'static str> {
     match body_type {
         BodyType::RawJson => Some("application/json"),
         BodyType::RawText => Some("text/plain"),

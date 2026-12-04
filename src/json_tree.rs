@@ -424,10 +424,11 @@ mod tests {
                 .find(|s| s.content == text)
                 .and_then(|s| s.style.fg)
         };
-        assert_eq!(color_of(1, "\"b\""), Some(KEY));
-        assert_eq!(color_of(1, "true"), Some(Color::LightMagenta));
+        // Keys keep the response's order.
+        assert_eq!(color_of(1, "\"s\""), Some(KEY));
+        assert_eq!(color_of(1, "\"x\""), Some(Color::LightGreen));
         assert_eq!(color_of(2, "1"), Some(Color::LightYellow));
-        assert_eq!(color_of(3, "\"x\""), Some(Color::LightGreen));
+        assert_eq!(color_of(3, "true"), Some(Color::LightMagenta));
     }
 
     #[test]
