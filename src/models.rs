@@ -99,7 +99,7 @@ pub struct Collection {
     pub items: Vec<CollectionItem>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ApiResponse {
     pub status_code: u16,
     /// Every header in the order received; a name sent more than once (e.g. two

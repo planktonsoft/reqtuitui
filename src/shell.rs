@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -23,7 +23,8 @@ use crate::cookies::{CookieJar, unix_now};
 use crate::engine::HttpManager;
 use crate::env_file::{self, EnvFiles};
 use crate::errors;
-use crate::input::{self, Effect, Io, UserInput};
+use crate::history_store::{self, HistoryStore};
+use crate::input::{self, Effect, Io, Output, UserInput};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
@@ -33,17 +34,41 @@ use crate::ui;
 use crate::workspace::{self, LoadError, Snapshot};
 use crate::workspace_dir::{self, SaveError, Workspace, WorkspaceIoError};
 
-/// What `start` gives the app: the database, the app restored, the workspace directory and
-/// the HTTP client.
-pub type Started = (StorageManager, App<'static>, Workspace, Arc<HttpManager>);
+/// What `start` gives the app: the database, the app restored, the workspace directory,
+/// the request history and the HTTP client.
+pub struct Started {
+    pub storage: StorageManager,
+    pub app: App<'static>,
+    pub workspace: Workspace,
+    pub history: HistoryStore,
+    pub http: Arc<HttpManager>,
+}
 
-/// Everything the app needs from outside before the terminal is taken over: the database at
-/// `db`, the requests in `root`, the app restored from both, and the HTTP client. Failing
-/// here stops startup while stderr is still visible.
-pub fn start(db: &str, root: &Path) -> Result<Started, Box<dyn Error>> {
-    let (storage, app, workspace) = open(db, root)?;
-    let http = HttpManager::new()?;
-    Ok((storage, app, workspace, Arc::new(http)))
+/// Where the app finds what it needs: the database, the folder of `.http` files, the
+/// project (the directory the app starts in) and the user's data directory, which holds
+/// the request history. The last two are as looked up, so a failed lookup is reported
+/// here.
+pub struct Places {
+    pub db: String,
+    pub root: PathBuf,
+    pub project: io::Result<PathBuf>,
+    pub data: Option<PathBuf>,
+}
+
+/// Everything the app needs from outside before the terminal is taken over: the database,
+/// the requests, the app restored from both, the request history and the HTTP client.
+/// Failing here stops startup while stderr is still visible.
+pub fn start(places: Places) -> Result<Started, Box<dyn Error>> {
+    let (storage, app, workspace) = open(&places.db, &places.root)?;
+    let history = open_history(places.project, places.data)?;
+    let http = Arc::new(HttpManager::new()?);
+    Ok(Started {
+        storage,
+        app,
+        workspace,
+        history,
+        http,
+    })
 }
 
 /// Opens (or creates) the database at `db`, reads the `.http` files under `root`, and
@@ -275,6 +300,25 @@ fn sample_workspace() -> Collection {
     }
 }
 
+/// The history of `project`, in the user's `data` directory. The project is canonical, so
+/// one folder reached through a symlink has one history.
+fn open_history(
+    project: io::Result<PathBuf>,
+    data: Option<PathBuf>,
+) -> Result<HistoryStore, Box<dyn Error>> {
+    let project = project
+        .and_then(|dir| dir.canonicalize())
+        .map_err(|e| format!("find the current directory: {e}"))?;
+    let data = data.ok_or("find the user's data directory for request history")?;
+    let dir = history_store::project_dir(&data, &project);
+    Ok(HistoryStore::open(&dir, &project)?)
+}
+
+/// `result` with its error as the full chain of causes, for the status line.
+fn chained<T, E: Error + 'static>(result: Result<T, E>) -> Result<T, String> {
+    result.map_err(|e| errors::chain(&e))
+}
+
 /// `envs` with `env` in place of the one with its id, or added after them.
 fn with_saved(envs: &[Environment], env: Environment) -> Vec<Environment> {
     let mut all = envs.to_vec();
@@ -285,11 +329,12 @@ fn with_saved(envs: &[Environment], env: Environment) -> Vec<Environment> {
     all
 }
 
-/// Where effects go: the database, the workspace directory, the network worker and the
-/// clipboard.
+/// Where effects go: the database, the workspace directory, the request history, the
+/// network worker and the clipboard.
 pub struct Shell<'a> {
     pub storage: &'a StorageManager,
     pub workspace: &'a Workspace,
+    pub history: &'a HistoryStore,
     pub worker: mpsc::Sender<WorkMessage>,
     pub copy: fn(String) -> Result<(), String>,
 }
@@ -301,23 +346,33 @@ impl Shell<'_> {
         &self,
         app: &App<'_>,
         io: Io,
-    ) -> Result<Result<(), String>, Box<dyn Error>> {
-        let result = match io {
-            Io::SaveCollection => {
-                let saved = self.workspace.save(&app.root_collection);
-                return Ok(saved.map_err(|e| errors::chain(&e)));
-            }
+    ) -> Result<Result<Output, String>, Box<dyn Error>> {
+        let done = |result: Result<(), String>| Ok(result.map(Output::from));
+        match io {
+            Io::SaveCollection => done(chained(self.workspace.save(&app.root_collection))),
             Io::SaveEnvironment(env) => {
-                let saved = self
-                    .workspace
-                    .save_environments(&with_saved(&app.environments, env));
-                return Ok(saved.map_err(|e| errors::chain(&e)));
+                let envs = with_saved(&app.environments, env);
+                done(chained(self.workspace.save_environments(&envs)))
             }
-            Io::SaveCookies => self.storage.save_cookie_jar(&app.cookie_jar),
-            Io::CopyToClipboard(text) => return Ok((self.copy)(text)),
-            Io::SendRequest(req, env) => return self.send(*req, env, app.cookie_jar.clone()).await,
-        };
-        Ok(result.map_err(|e| errors::chain(&e)))
+            Io::SaveCookies => done(chained(self.storage.save_cookie_jar(&app.cookie_jar))),
+            Io::CopyToClipboard(text) => done((self.copy)(text)),
+            Io::SendRequest(req, env) => {
+                let sent = self.send(*req, env, app.cookie_jar.clone()).await?;
+                done(sent)
+            }
+            Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
+        }
+    }
+
+    /// Performs an effect on the request history.
+    fn history_io(&self, io: Io) -> Result<Output, String> {
+        match io {
+            Io::RecordHistory(key, entry) => {
+                chained(self.history.record(&key, &entry)).map(Output::from)
+            }
+            Io::LoadHistory(key) => chained(self.history.load(&key)).map(Output::History),
+            other => unreachable!("not a history effect: {other:?}"),
+        }
     }
 
     async fn send(
@@ -495,6 +550,17 @@ mod tests {
         fn ws(&self) -> std::path::PathBuf {
             self.0.join("ws")
         }
+        fn history(&self) -> HistoryStore {
+            HistoryStore::open(&self.0.join("history"), &self.0).unwrap()
+        }
+        fn places(&self) -> Places {
+            Places {
+                db: self.path(),
+                root: self.ws(),
+                project: Ok(self.0.clone()),
+                data: Some(self.0.join("data")),
+            }
+        }
         fn http_files(&self) -> std::collections::BTreeMap<String, String> {
             workspace_dir::scan(&self.ws()).unwrap()
         }
@@ -629,16 +695,37 @@ mod tests {
     #[test]
     fn start_opens_the_database_and_builds_the_client() {
         let dir = TempDir::new();
-        let (_storage, app, _workspace, _http) = start(&dir.path(), &dir.ws()).unwrap();
-        assert_eq!(app.root_collection.name, "My Workspace");
-        assert_eq!(app.environments.len(), 1);
+        let started = start(dir.places()).unwrap();
+        assert_eq!(started.app.root_collection.name, "My Workspace");
+        assert_eq!(started.app.environments.len(), 1);
+        let project = dir.0.canonicalize().unwrap();
+        let history = history_store::project_dir(&dir.0.join("data"), &project);
+        let named = std::fs::read_to_string(history.join("project")).unwrap();
+        assert_eq!(named.trim_end(), project.to_string_lossy());
+    }
+
+    #[test]
+    fn start_fails_without_a_project_or_a_data_directory() {
+        let dir = TempDir::new();
+        let no_cwd = Places {
+            project: Err(io::Error::other("gone")),
+            ..dir.places()
+        };
+        let err = start(no_cwd).err().unwrap().to_string();
+        assert_eq!(err, "find the current directory: gone");
+        let no_data = Places {
+            data: None,
+            ..dir.places()
+        };
+        let err = start(no_data).err().unwrap().to_string();
+        assert_eq!(err, "find the user's data directory for request history");
     }
 
     #[test]
     fn start_fails_when_open_does() {
         let dir = TempDir::new();
         let _first = open(&dir.path(), &dir.ws()).unwrap();
-        assert!(start(&dir.path(), &dir.ws()).is_err());
+        assert!(start(dir.places()).is_err());
     }
 
     #[test]
@@ -698,15 +785,17 @@ mod tests {
         assert!(!root.exists());
 
         let (worker, _requests) = mpsc::channel(1);
+        let history = dir.history();
         let shell = Shell {
             storage: &storage,
             workspace: &workspace,
+            history: &history,
             worker,
             copy: copy_ok,
         };
         assert_eq!(
             shell.perform(&app, Io::SaveCollection).await.unwrap(),
-            Ok(())
+            Ok(Output::Nothing)
         );
 
         assert!(root.join("User API/User API.http").exists());
@@ -910,20 +999,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn perform_records_and_reads_request_history() {
+        let dir = TempDir::new();
+        let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let history = dir.history();
+        let (worker, _requests) = mpsc::channel(1);
+        let shell = Shell {
+            storage: &storage,
+            workspace: &workspace,
+            history: &history,
+            worker,
+            copy: copy_ok,
+        };
+        let key = crate::history::HistoryKey {
+            folders: vec!["User API".into()],
+            name: "Get JSON data".into(),
+        };
+        let entry = crate::history::entry(HttpMethod::GET, &response("pong"), 9);
+        let record = Io::RecordHistory(key.clone(), Box::new(entry.clone()));
+        assert_eq!(
+            shell.perform(&app, record).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        let read = shell.perform(&app, Io::LoadHistory(key)).await.unwrap();
+        assert_eq!(read, Ok(Output::History(vec![entry])));
+    }
+
+    #[tokio::test]
     async fn perform_saves_copies_and_sends() {
         let dir = TempDir::new();
         let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, mut requests) = mpsc::channel(4);
+        let history = dir.history();
         let shell = Shell {
             storage: &storage,
             workspace: &workspace,
+            history: &history,
             worker,
             copy: copy_ok,
         };
 
         assert_eq!(
             shell.perform(&app, Io::SaveCollection).await.unwrap(),
-            Ok(())
+            Ok(Output::Nothing)
         );
         assert!(dir.http_files()["User API/User API.http"].contains("### Get JSON data"));
 
@@ -941,23 +1059,29 @@ mod tests {
         env.name = "Renamed".into();
         assert_eq!(
             shell.perform(&app, Io::SaveEnvironment(env)).await.unwrap(),
-            Ok(())
+            Ok(Output::Nothing)
         );
         let shared = std::fs::read_to_string(dir.ws().join(env_file::SHARED_FILE)).unwrap();
         assert!(shared.contains("\"Renamed\"") && !shared.contains("Local Dev"));
 
         app.cookie_jar = CookieJar::from_lines(["example.com c=1"], 0).unwrap();
-        assert_eq!(shell.perform(&app, Io::SaveCookies).await.unwrap(), Ok(()));
+        assert_eq!(
+            shell.perform(&app, Io::SaveCookies).await.unwrap(),
+            Ok(Output::Nothing)
+        );
         assert_eq!(storage.load_cookie_jar().unwrap(), app.cookie_jar);
 
         let copied = shell
             .perform(&app, Io::CopyToClipboard("x".into()))
             .await
             .unwrap();
-        assert_eq!(copied, Ok(()));
+        assert_eq!(copied, Ok(Output::Nothing));
 
         let send = Io::SendRequest(Box::new(sample_request("s1")), None);
-        assert_eq!(shell.perform(&app, send).await.unwrap(), Ok(()));
+        assert_eq!(
+            shell.perform(&app, send).await.unwrap(),
+            Ok(Output::Nothing)
+        );
         // `try_recv`, not `recv`: `perform` has returned, so the request is already queued,
         // and a send that never happened fails here instead of waiting forever.
         let WorkMessage::RunRequest(sent, _, jar) = requests.try_recv().expect("request sent");
@@ -971,9 +1095,11 @@ mod tests {
         let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, requests) = mpsc::channel(1);
         drop(requests);
+        let history = dir.history();
         let shell = Shell {
             storage: &storage,
             workspace: &workspace,
+            history: &history,
             worker,
             copy: copy_fails,
         };
@@ -994,9 +1120,11 @@ mod tests {
         let dir = TempDir::new();
         let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, requests) = mpsc::channel(1);
+        let history = dir.history();
         let shell = Shell {
             storage: &storage,
             workspace: &workspace,
+            history: &history,
             worker,
             copy: copy_fails,
         };
@@ -1023,9 +1151,11 @@ mod tests {
         let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (results, mut messages) = mpsc::channel(4);
+        let history = dir.history();
         let shell = Shell {
             storage: &storage,
             workspace: &workspace,
+            history: &history,
             worker,
             copy: copy_ok,
         };
@@ -1074,9 +1204,11 @@ mod tests {
         let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (_results, mut messages) = mpsc::channel(1);
+        let history = dir.history();
         let shell = Shell {
             storage: &storage,
             workspace: &workspace,
+            history: &history,
             worker,
             copy: copy_ok,
         };

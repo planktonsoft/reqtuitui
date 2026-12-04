@@ -2,10 +2,11 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Flex, Layout, Position, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
 
 use crate::app::{App, Focus, NodeType};
+use crate::history;
 use crate::models::{ApiRequest, Environment};
 
 pub fn render(f: &mut Frame, app: &mut App) {
@@ -54,6 +55,10 @@ const POPUPS: &[Popup] = &[
     (
         |app| app.zoom_editor_open,
         |f, app| render_zoomed_editor(f, app),
+    ),
+    (
+        |app| app.history_list.is_some(),
+        |f, app| render_history_popup(f, app),
     ),
     (
         |app| app.pending_delete.is_some(),
@@ -178,6 +183,34 @@ fn render_env_popup(f: &mut Frame, app: &App) {
     );
 
     f.render_widget(list, area);
+}
+
+/// A request's past responses, newest first; the list scrolls to keep the selection in view.
+fn render_history_popup(f: &mut Frame, app: &App) {
+    let Some(list) = &app.history_list else {
+        return;
+    };
+    let area = centered_rect(80, 60, f.area());
+    f.render_widget(Clear, area);
+    let rows: Vec<ListItem> = list
+        .entries
+        .iter()
+        .map(|entry| ListItem::new(history::row(entry)))
+        .collect();
+    let title = format!(
+        " History of '{}' ({} kept; Enter show, Esc close) ",
+        list.title,
+        list.entries.len()
+    );
+    let widget = List::new(rows)
+        .block(Block::default().title(title).borders(Borders::ALL))
+        .highlight_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::REVERSED),
+        );
+    let mut state = ListState::default().with_selected(Some(list.selected));
+    f.render_stateful_widget(widget, area, &mut state);
 }
 
 fn render_env_var_popup(f: &mut Frame, app: &mut App) {
@@ -713,7 +746,24 @@ mod tests {
 
     #[test]
     fn render_draws_each_open_popup() {
-        let setters: [fn(&mut App); 8] = [
+        let setters: [fn(&mut App); 9] = [
+            |a| {
+                a.history_list = Some(crate::app::HistoryList {
+                    title: "List users".into(),
+                    entries: vec![crate::history::entry(
+                        HttpMethod::GET,
+                        &ApiResponse {
+                            status_code: 200,
+                            headers: vec![],
+                            body: "{}".into(),
+                            duration_ms: 5,
+                            url: "https://example.test/users".into(),
+                        },
+                        0,
+                    )],
+                    selected: 0,
+                })
+            },
             |a| a.env_popup_open = true,
             |a| a.rename_popup_open = true,
             |a| a.new_env_popup_open = true,

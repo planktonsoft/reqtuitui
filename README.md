@@ -77,6 +77,7 @@ When the sidebar is focused:
 - **`Enter`**: Toggle folder expansion or execute the selected request
 - **`e`**: Edit the URL of the selected request
 - **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
+- **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, and **`Esc`** closes it. See [Request history](#request-history).
 - **`q`**: Quit application
 
 #### Response Pane
@@ -128,6 +129,14 @@ Both map an environment's name to its variables. A variable in both files takes 
 Saving changes only the values you edited; keys reqtuitui doesn't use, such as `$shared`, stay. Turning certificate checks off (`c`) writes JetBrains' `"SSLConfiguration": { "verifyHostCertificate": false }`.
 
 Environments saved by earlier versions in the local database are moved to these files on first start. Every value goes to the private file, as reqtuitui can't tell which ones are secrets; move the others above the `# private` line to share them.
+
+### Request history
+
+Every response a request gets is kept, so you can look back at it after a restart: select the request and press **`h`**.
+
+- History is kept per request, by the request's name and the folders above it (which name its `.http` file). Renaming a request, or moving it to another folder, starts a fresh history.
+- The last 50 responses per request are kept. A body over 1 MiB is cut, and the list marks it.
+- History lives outside your project, so it is never committed: in `reqtuitui/history/` under your data directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows), one folder per project directory, readable by you only. A `project` file in each names the directory it belongs to.
 
 ### Cookie Jar Management
 
