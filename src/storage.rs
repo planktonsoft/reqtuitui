@@ -98,6 +98,9 @@ impl StorageManager {
 
     // --- ENVIRONMENT STORAGE ---
 
+    /// Environments are saved in env files now (ADR 0001); only tests still write the old
+    /// record, to set up the one-time move to files.
+    #[cfg(test)]
     pub fn save_environment(&self, env: &Environment) -> Result<(), StorageError> {
         const OP: &str = "save environment";
         let value = serde_json::to_vec(env).map_err(context(OP, &env.id))?;
@@ -126,6 +129,20 @@ impl StorageManager {
             .transpose()
     }
 
+    /// Removes every environment, once they are moved to env files.
+    pub fn remove_environments(&self) -> Result<(), StorageError> {
+        const OP: &str = "remove environments";
+        let where_ = "<environments tree>";
+        self.environments_tree
+            .clear()
+            .map_err(context(OP, where_))?;
+        self.environments_tree
+            .flush()
+            .map_err(context(OP, where_))?;
+        Ok(())
+    }
+
+    /// The environments saved by versions before env files, if any are still here.
     pub fn get_all_environments(&self) -> Result<Vec<Environment>, StorageError> {
         const OP: &str = "load environment";
         self.environments_tree
@@ -339,6 +356,7 @@ mod tests {
                 key: "base".to_string(),
                 value: "http://x".to_string(),
                 enabled: true,
+                private: false,
             }],
         }
     }

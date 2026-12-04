@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
 use crate::cookies::{CookieJar, unix_now};
 use crate::engine::HttpManager;
+use crate::env_file::{self, EnvFiles};
 use crate::errors;
 use crate::input::{self, Effect, Io, UserInput};
 use crate::models::{
@@ -58,12 +59,18 @@ pub fn open(
 ) -> Result<(StorageManager, App<'static>, Workspace), Box<dyn Error>> {
     let storage = StorageManager::new(db)?;
     let (tree, snapshot, unread) = load_workspace(root)?;
-    let workspace = Workspace::new(root.to_path_buf(), snapshot);
+    let env_files = read_env_files(root)?;
+    let workspace = Workspace::new(root.to_path_buf(), snapshot, env_files.clone());
     let (tree, moved) = with_old_workspace(&storage, &workspace, tree)?;
-    let mut app = App::new(tree, load_environments(&storage)?);
+    let (envs, envs_moved) = environments(&storage, &workspace, &env_files)?;
+    let mut app = App::new(tree, envs);
     app.clock = unix_now();
     app.cookie_jar = storage.load_cookie_jar()?.without_expired(app.clock);
     let legacy = storage.take_legacy_cookie_names()?;
+    let moved = [moved, envs_moved]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a} {b}"));
     app.status_message = startup_status(&legacy, &unread, moved).or(app.status_message);
     Ok((storage, app, workspace))
 }
@@ -152,26 +159,63 @@ fn legacy_cookies_message(names: &[String]) -> String {
     )
 }
 
-/// The saved environments, or a saved "Local Dev" one when there are none yet.
-fn load_environments(storage: &StorageManager) -> Result<Vec<Environment>, StorageError> {
-    let saved = storage.get_all_environments()?;
-    if !saved.is_empty() {
-        return Ok(saved);
+/// The env files under `root`, read.
+fn read_env_files(root: &Path) -> Result<EnvFiles, Box<dyn Error>> {
+    let (shared, private) = workspace_dir::read_env_files(root)?;
+    Ok(env_file::parse(shared.as_deref(), private.as_deref())?)
+}
+
+/// The environments in the env files. With none there, those older versions saved in the
+/// database are moved to the files once, with the status line the move leaves; with none
+/// anywhere, a "Local Dev" one, not saved until it is edited.
+fn environments(
+    storage: &StorageManager,
+    workspace: &Workspace,
+    files: &EnvFiles,
+) -> Result<(Vec<Environment>, Option<String>), Box<dyn Error>> {
+    if *files != EnvFiles::default() {
+        return Ok((files.environments(), None));
     }
-    let default_env = Environment {
+    let old = storage.get_all_environments()?;
+    if old.is_empty() {
+        return Ok((vec![local_dev()], None));
+    }
+    let moved = all_private(old);
+    workspace.save_environments(&moved)?;
+    storage.remove_environments()?;
+    Ok((moved, Some(ENVIRONMENTS_MOVED.into())))
+}
+
+const ENVIRONMENTS_MOVED: &str = "🔐 Environments moved to ./http/http-client.env.json, with every value in the git-ignored http-client.private.env.json; move values that aren't secret above '# private' to share them.";
+
+/// `envs` with every variable private and the name as the id. Older versions had no
+/// secret flag, so a value could be a token: it must not land in a file that is committed.
+fn all_private(envs: Vec<Environment>) -> Vec<Environment> {
+    envs.into_iter()
+        .map(|env| Environment {
+            id: env.name.clone(),
+            variables: env
+                .variables
+                .into_iter()
+                .map(|v| EnvVariable { private: true, ..v })
+                .collect(),
+            ..env
+        })
+        .collect()
+}
+
+fn local_dev() -> Environment {
+    Environment {
         accept_invalid_certs: false,
-        id: "env_default_1".into(),
+        id: "Local Dev".into(),
         name: "Local Dev".into(),
         variables: vec![EnvVariable {
             key: "base_url".into(),
             value: "http://localhost:8080".into(),
             enabled: true,
+            private: false,
         }],
-    };
-    // A failure stops startup like any other storage error; printing it here would be
-    // wiped when the TUI takes over the terminal.
-    storage.save_environment(&default_env)?;
-    Ok(vec![default_env])
+    }
 }
 
 /// The requests in the `.http` files under `root`, or a sample workspace (not saved until
@@ -211,6 +255,16 @@ fn sample_workspace() -> Collection {
     }
 }
 
+/// `envs` with `env` in place of the one with its id, or added after them.
+fn with_saved(envs: &[Environment], env: Environment) -> Vec<Environment> {
+    let mut all = envs.to_vec();
+    match all.iter_mut().find(|e| e.id == env.id) {
+        Some(old) => *old = env,
+        None => all.push(env),
+    }
+    all
+}
+
 /// Where effects go: the database, the workspace directory, the network worker and the
 /// clipboard.
 pub struct Shell<'a> {
@@ -233,7 +287,12 @@ impl Shell<'_> {
                 let saved = self.workspace.save(&app.root_collection);
                 return Ok(saved.map_err(|e| errors::chain(&e)));
             }
-            Io::SaveEnvironment(env) => self.storage.save_environment(&env),
+            Io::SaveEnvironment(env) => {
+                let saved = self
+                    .workspace
+                    .save_environments(&with_saved(&app.environments, env));
+                return Ok(saved.map_err(|e| errors::chain(&e)));
+            }
             Io::SaveCookies => self.storage.save_cookie_jar(&app.cookie_jar),
             Io::CopyToClipboard(text) => return Ok((self.copy)(text)),
             Io::SendRequest(req, env) => return self.send(*req, env, app.cookie_jar.clone()).await,
@@ -467,10 +526,10 @@ mod tests {
         let dir = TempDir::new();
         let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
         assert_eq!(app.environments[0].name, "Local Dev");
-        assert_eq!(
-            storage.get_all_environments().unwrap().len(),
-            1,
-            "default env is saved"
+        assert!(storage.get_all_environments().unwrap().is_empty());
+        assert!(
+            !dir.ws().join(env_file::SHARED_FILE).exists(),
+            "the default environment is saved on the first edit"
         );
         assert_eq!(app.root_collection.name, "My Workspace");
         assert!(
@@ -495,8 +554,10 @@ mod tests {
             folder.name = "Mine".into();
             workspace.save(&app.root_collection).unwrap();
             let mut extra = app.environments[0].clone();
+            extra.name = "e2".into();
             extra.id = "e2".into();
-            storage.save_environment(&extra).unwrap();
+            let envs = [app.environments[0].clone(), extra];
+            workspace.save_environments(&envs).unwrap();
             let jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
             storage.save_cookie_jar(&jar).unwrap();
         }
@@ -548,9 +609,9 @@ mod tests {
     #[test]
     fn start_opens_the_database_and_builds_the_client() {
         let dir = TempDir::new();
-        let (storage, app, _workspace, _http) = start(&dir.path(), &dir.ws()).unwrap();
+        let (_storage, app, _workspace, _http) = start(&dir.path(), &dir.ws()).unwrap();
         assert_eq!(app.root_collection.name, "My Workspace");
-        assert_eq!(storage.get_all_environments().unwrap().len(), 1);
+        assert_eq!(app.environments.len(), 1);
     }
 
     #[test]
@@ -629,6 +690,103 @@ mod tests {
         );
 
         assert!(root.join("User API/User API.http").exists());
+    }
+
+    fn old_environment(name: &str, accept_invalid_certs: bool) -> Environment {
+        Environment {
+            id: format!("uuid-{name}"),
+            name: name.into(),
+            variables: vec![EnvVariable {
+                key: "token".into(),
+                value: "s3cret".into(),
+                enabled: true,
+                private: false,
+            }],
+            accept_invalid_certs,
+        }
+    }
+
+    #[test]
+    fn the_databases_environments_move_to_the_private_env_file_once() {
+        let dir = TempDir::new();
+        {
+            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage
+                .save_environment(&old_environment("dev", true))
+                .unwrap();
+        }
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        assert_eq!(app.status_message.as_deref(), Some(ENVIRONMENTS_MOVED));
+        assert!(storage.get_all_environments().unwrap().is_empty());
+        let dev = &app.environments[0];
+        assert_eq!((dev.id.as_str(), dev.accept_invalid_certs), ("dev", true));
+        assert!(dev.variables[0].private);
+
+        let read = |name: &str| std::fs::read_to_string(dir.ws().join(name)).unwrap();
+        assert!(!read(env_file::SHARED_FILE).contains("s3cret"));
+        assert!(read(env_file::PRIVATE_FILE).contains("s3cret"));
+        assert_eq!(read(".gitignore"), "http-client.private.env.json\n");
+        drop(storage);
+
+        let (_storage, again, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        assert_eq!(again.environments, app.environments);
+        assert_ne!(again.status_message.as_deref(), Some(ENVIRONMENTS_MOVED));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_private_env_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let file = dir.ws().join(env_file::PRIVATE_FILE);
+        std::fs::create_dir_all(dir.ws()).unwrap();
+        std::fs::write(&file, "{}").unwrap(); // made by hand, readable by all
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let mut env = app.environments[0].clone();
+        env.variables[0].private = true;
+        workspace.save_environments(&[env]).unwrap();
+        let mode = std::fs::metadata(file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn env_files_win_over_the_database_and_a_broken_one_stops_startup() {
+        let dir = TempDir::new();
+        {
+            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            storage
+                .save_environment(&old_environment("old", false))
+                .unwrap();
+        }
+        std::fs::create_dir_all(dir.ws()).unwrap();
+        let shared = dir.ws().join(env_file::SHARED_FILE);
+        std::fs::write(&shared, r#"{"mine": {"a": "1"}}"#).unwrap();
+        {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let names: Vec<_> = app.environments.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["mine"]);
+            assert_eq!(
+                storage.get_all_environments().unwrap().len(),
+                1,
+                "left alone"
+            );
+        }
+        std::fs::write(&shared, "{").unwrap();
+        let err = open(&dir.path(), &dir.ws())
+            .err()
+            .expect("a broken file stops startup");
+        assert!(errors::chain(err.as_ref()).starts_with("read http-client.env.json: "));
+    }
+
+    #[test]
+    fn saving_an_environment_replaces_the_one_with_its_id_or_adds_it() {
+        let a = old_environment("a", false);
+        let mut a2 = a.clone();
+        a2.accept_invalid_certs = true;
+        let b = old_environment("b", false);
+        assert_eq!(with_saved(std::slice::from_ref(&a), a2.clone()), [a2]);
+        assert_eq!(with_saved(std::slice::from_ref(&a), b.clone()), [a, b]);
     }
 
     #[test]
@@ -765,7 +923,8 @@ mod tests {
             shell.perform(&app, Io::SaveEnvironment(env)).await.unwrap(),
             Ok(())
         );
-        assert_eq!(storage.get_all_environments().unwrap()[0].name, "Renamed");
+        let shared = std::fs::read_to_string(dir.ws().join(env_file::SHARED_FILE)).unwrap();
+        assert!(shared.contains("\"Renamed\"") && !shared.contains("Local Dev"));
 
         app.cookie_jar = CookieJar::from_lines(["example.com c=1"], 0).unwrap();
         assert_eq!(shell.perform(&app, Io::SaveCookies).await.unwrap(), Ok(()));

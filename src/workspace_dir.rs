@@ -10,8 +10,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::env_file::{self, EnvFiles, PRIVATE_FILE, SHARED_FILE};
 use crate::http_file;
-use crate::models::Collection;
+use crate::models::{Collection, Environment};
 use crate::workspace::{self, RenderError, Snapshot};
 
 /// A read or write in the workspace directory that failed.
@@ -126,16 +127,48 @@ fn dir_entries(root: &Path, dir: &str) -> Result<Vec<Entry>, WorkspaceIoError> {
 pub struct Workspace {
     root: PathBuf,
     /// Interior mutability: the shell performs effects through `&self`, and only a save
-    /// changes this.
+    /// changes these.
     snapshot: RefCell<Snapshot>,
+    envs: RefCell<EnvFiles>,
 }
 
 impl Workspace {
-    pub fn new(root: PathBuf, snapshot: Snapshot) -> Self {
+    pub fn new(root: PathBuf, snapshot: Snapshot, envs: EnvFiles) -> Self {
         Self {
             root,
             snapshot: RefCell::new(snapshot),
+            envs: RefCell::new(envs),
         }
+    }
+
+    /// Writes the env files `envs` need. Only a file whose content changed is written. The
+    /// private file is created readable by its owner only, and listed in the workspace's
+    /// `.gitignore` first, so a secret is never in a file git would pick up.
+    pub fn save_environments(&self, envs: &[Environment]) -> Result<(), WorkspaceIoError> {
+        let before = self.envs.borrow().clone();
+        let after = before.with_environments(envs);
+        if before.shared != after.shared {
+            self.write_env_file(SHARED_FILE, &after.shared, |path, text| {
+                fs::write(path, text)
+            })?;
+        }
+        if before.private != after.private {
+            ignore_in_git(&self.root, PRIVATE_FILE)?;
+            self.write_env_file(PRIVATE_FILE, &after.private, write_owner_only)?;
+        }
+        *self.envs.borrow_mut() = after;
+        Ok(())
+    }
+
+    fn write_env_file(
+        &self,
+        name: &str,
+        file: &serde_json::Map<String, serde_json::Value>,
+        write: fn(&Path, String) -> io::Result<()>,
+    ) -> Result<(), WorkspaceIoError> {
+        fs::create_dir_all(&self.root).map_err(context("create directory", &self.root))?;
+        let path = self.root.join(name);
+        write(&path, env_file::print(file)).map_err(context("write", &path))
     }
 
     /// Whether no `.http` file was read or written yet.
@@ -178,6 +211,69 @@ impl Error for SaveError {
             Self::Io(e) => e.source(),
         }
     }
+}
+
+/// The env files' text in `root`; a missing file is `None`.
+pub fn read_env_files(root: &Path) -> Result<(Option<String>, Option<String>), WorkspaceIoError> {
+    Ok((
+        read_if_there(&root.join(SHARED_FILE))?,
+        read_if_there(&root.join(PRIVATE_FILE))?,
+    ))
+}
+
+fn read_if_there(path: &Path) -> Result<Option<String>, WorkspaceIoError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(context("read", path)(e)),
+    }
+}
+
+/// Adds `name` to `root/.gitignore` unless a line there names it already.
+fn ignore_in_git(root: &Path, name: &str) -> Result<(), WorkspaceIoError> {
+    let path = root.join(".gitignore");
+    let before = read_if_there(&path)?.unwrap_or_default();
+    match with_ignored(&before, name) {
+        Some(text) => {
+            fs::create_dir_all(root).map_err(context("create directory", root))?;
+            fs::write(&path, text).map_err(context("write", &path))
+        }
+        None => Ok(()),
+    }
+}
+
+/// `gitignore` with a line for `name` added, or `None` when a line names it already.
+fn with_ignored(gitignore: &str, name: &str) -> Option<String> {
+    let names = |line: &str| line.trim().trim_start_matches('/') == name;
+    if gitignore.lines().any(names) {
+        return None;
+    }
+    let separator = match gitignore.is_empty() || gitignore.ends_with('\n') {
+        true => "",
+        false => "\n",
+    };
+    Some(format!("{gitignore}{separator}{name}\n"))
+}
+
+/// Writes `path` readable and writable by its owner only, as it holds secrets. A new file
+/// is created that way; one made by hand with wider permissions is narrowed first.
+#[cfg(unix)]
+fn write_owner_only(path: &Path, text: String) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_owner_only(path: &Path, text: String) -> io::Result<()> {
+    fs::write(path, text)
 }
 
 /// Brings `root` from `before` to `after`: new and changed files first, so a failure never
@@ -286,6 +382,70 @@ mod tests {
     }
 
     #[test]
+    fn the_private_file_is_added_to_gitignore_once() {
+        let name = "p.json";
+        assert_eq!(with_ignored("", name).as_deref(), Some("p.json\n"));
+        assert_eq!(with_ignored("a", name).as_deref(), Some("a\np.json\n"));
+        assert_eq!(with_ignored("a\n", name).as_deref(), Some("a\np.json\n"));
+        assert_eq!(with_ignored("x\n /p.json \n", name), None);
+        assert_eq!(
+            with_ignored("p.json.bak\n", name).as_deref(),
+            Some("p.json.bak\np.json\n")
+        );
+    }
+
+    #[test]
+    fn saving_environments_writes_only_changed_env_files() {
+        let dir = TempDir::new();
+        let env = |private: bool| Environment {
+            id: "dev".into(),
+            name: "dev".into(),
+            variables: vec![crate::models::EnvVariable {
+                key: "k".into(),
+                value: "v".into(),
+                enabled: true,
+                private,
+            }],
+            accept_invalid_certs: false,
+        };
+        let workspace = Workspace::new(dir.0.clone(), Snapshot::default(), EnvFiles::default());
+        workspace.save_environments(&[env(false)]).unwrap();
+        assert_eq!(
+            dir.read(SHARED_FILE),
+            "{\n  \"dev\": {\n    \"k\": \"v\"\n  }\n}\n"
+        );
+        assert!(!dir.0.join(PRIVATE_FILE).exists() && !dir.0.join(".gitignore").exists());
+
+        fs::write(dir.0.join(SHARED_FILE), "{\"dev\":{\"k\":\"v\"}}").unwrap();
+        workspace.save_environments(&[env(false)]).unwrap();
+        assert_eq!(
+            dir.read(SHARED_FILE),
+            "{\"dev\":{\"k\":\"v\"}}",
+            "unchanged, not rewritten"
+        );
+
+        fs::write(dir.0.join(".gitignore"), "/http-client.private.env.json\n").unwrap();
+        workspace.save_environments(&[env(true)]).unwrap();
+        assert_eq!(
+            dir.read(PRIVATE_FILE),
+            "{\n  \"dev\": {\n    \"k\": \"v\"\n  }\n}\n"
+        );
+        assert_eq!(dir.read(".gitignore"), "/http-client.private.env.json\n");
+    }
+
+    #[test]
+    fn missing_env_files_read_as_none_and_an_unreadable_one_is_named() {
+        let dir = TempDir::new();
+        assert_eq!(read_env_files(&dir.0).unwrap(), (None, None));
+        fs::create_dir_all(dir.0.join(SHARED_FILE)).unwrap();
+        let err = read_env_files(&dir.0).unwrap_err().to_string();
+        assert!(
+            err.starts_with("read ") && err.contains(SHARED_FILE),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn scan_finds_http_files_and_skips_hidden_directories() {
         let dir = TempDir::new();
         dir.put("requests.http", "GET /a\n");
@@ -328,7 +488,7 @@ mod tests {
         dir.put("gone/gone.http", "### G\nGET /g\n");
         dir.put("gone/notes.md", "kept, so the directory stays");
         let (mut tree, snapshot, _) = workspace::load("ws", scan(&dir.0).unwrap());
-        let workspace = Workspace::new(dir.0.clone(), snapshot);
+        let workspace = Workspace::new(dir.0.clone(), snapshot, EnvFiles::default());
         let modified = fs::metadata(dir.0.join("keep.http"))
             .unwrap()
             .modified()
@@ -370,7 +530,7 @@ mod tests {
         dir.put("a/a.http", "GET /a\n");
         dir.put("b/b.http", "GET /b\n");
         let (mut tree, snapshot, _) = workspace::load("ws", scan(&dir.0).unwrap());
-        let workspace = Workspace::new(dir.0.clone(), snapshot);
+        let workspace = Workspace::new(dir.0.clone(), snapshot, EnvFiles::default());
         for item in &mut tree.items {
             if let CollectionItem::Folder(f) = item {
                 f.name = "same".into();
@@ -390,7 +550,7 @@ mod tests {
         let dir = TempDir::new();
         dir.put("a/a.http", "GET /a\n");
         let (mut tree, snapshot, _) = workspace::load("ws", scan(&dir.0).unwrap());
-        let workspace = Workspace::new(dir.0.clone(), snapshot.clone());
+        let workspace = Workspace::new(dir.0.clone(), snapshot.clone(), EnvFiles::default());
         // A file where the new directory must go makes the write fail.
         dir.put("b", "in the way");
         if let CollectionItem::Folder(f) = &mut tree.items[0] {

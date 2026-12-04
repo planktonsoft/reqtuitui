@@ -90,7 +90,7 @@ When the response pane is focused (`Tab` to it):
 - **`Up` / `k`** and **`Down` / `j`**: Move selection ("No Environment" is the first row)
 - **`Enter`**: Make the selected environment active
 - **`n`**: Create a new environment
-- **`v`**: Edit the selected environment's variables
+- **`v`**: Edit the selected environment's variables, one `KEY=VALUE` per line. Lines under the `# private` line are secrets; see [Environments on disk](#environments-on-disk).
 - **`c`**: Turn TLS certificate checks off, or back on, for the selected environment (for dev servers with self-signed certificates). While the active environment has checks off, the status bar says so in red.
 - **`Esc`**: Close the popup
 
@@ -105,6 +105,27 @@ reqtuitui reads every `.http` file in the `http/` folder of the directory it sta
 - A request reqtuitui can't read (a `TRACE` request, say) is named in the status line and left in its file untouched.
 
 Workspaces saved by earlier versions in the local database are moved to `.http` files in `http/` on first start, when it has none yet.
+
+### Environments on disk
+
+Environments are kept in the two files JetBrains HTTP Client reads, in `http/`:
+
+- `http-client.env.json` holds what your team shares, such as hosts. Commit it.
+- `http-client.private.env.json` holds secrets, such as tokens. Don't commit it. reqtuitui adds it to `http/.gitignore` when it first writes it, and makes it readable by you only.
+
+Both map an environment's name to its variables. A variable in both files takes the private value, so the shared file can list a secret with an empty value to tell teammates what to fill in:
+
+```json
+{ "dev": { "host": "http://localhost:8080", "token": "" } }
+```
+
+```json
+{ "dev": { "token": "your-token" } }
+```
+
+Saving changes only the values you edited; keys reqtuitui doesn't use, such as `$shared`, stay. Turning certificate checks off (`c`) writes JetBrains' `"SSLConfiguration": { "verifyHostCertificate": false }`.
+
+Environments saved by earlier versions in the local database are moved to these files on first start. Every value goes to the private file, as reqtuitui can't tell which ones are secrets; move the others above the `# private` line to share them.
 
 ### Cookie Jar Management
 

@@ -70,6 +70,7 @@ mod tests {
                     key: k.to_string(),
                     value: v.to_string(),
                     enabled: *enabled,
+                    private: false,
                 })
                 .collect(),
         }

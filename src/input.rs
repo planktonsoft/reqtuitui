@@ -508,25 +508,47 @@ fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 fn new_env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     match key.code {
         KeyCode::Esc => app.new_env_popup_open = false,
-        KeyCode::Enter => {
-            app.new_env_popup_open = false;
-            let env = Environment {
-                accept_invalid_certs: false,
-                id: Uuid::new_v4().to_string(),
-                name: app.new_env_input.value().to_string(),
-                variables: vec![],
-            };
-            // Only added to the list once it is saved; see `Then::AddEnvironment`.
-            return vec![Effect::new(
-                Io::SaveEnvironment(env.clone()),
-                Then::AddEnvironment(env),
-            )];
-        }
+        KeyCode::Enter => return add_new_environment(app),
         _ => {
             app.new_env_input.handle_event(&Event::Key(key));
         }
     }
     vec![]
+}
+
+/// Saves the environment named in the popup. The name is its key in the env files, so it
+/// must be new, and can't start with `$`, which JetBrains keeps for `$shared`.
+fn add_new_environment(app: &mut App) -> Vec<Effect> {
+    let name = app.new_env_input.value().trim().to_string();
+    if let Some(problem) = environment_name_problem(app, &name) {
+        set_status(app, format!("❗ {problem}"));
+        return vec![];
+    }
+    app.new_env_popup_open = false;
+    let env = Environment {
+        accept_invalid_certs: false,
+        id: name.clone(),
+        name,
+        variables: vec![],
+    };
+    // Only added to the list once it is saved; see `Then::AddEnvironment`.
+    vec![Effect::new(
+        Io::SaveEnvironment(env.clone()),
+        Then::AddEnvironment(env),
+    )]
+}
+
+fn environment_name_problem(app: &App, name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("An environment needs a name.");
+    }
+    if name.starts_with('$') {
+        return Some("Environment names can't start with '$'.");
+    }
+    app.environments
+        .iter()
+        .any(|env| env.name == name)
+        .then_some("An environment with that name exists already.")
 }
 
 fn env_var_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
@@ -609,11 +631,7 @@ fn open_env_var_popup(app: &mut App) {
         set_status(app, "❗ Cannot edit variables for 'No Environment'.");
         return;
     };
-    let lines = app.environments[env_idx]
-        .variables
-        .iter()
-        .map(|v| format!("{}={}", v.key, v.value))
-        .collect();
+    let lines = variables_text(&app.environments[env_idx]);
     app.env_var_input = tui_textarea::TextArea::new(lines);
     app.env_var_popup_open = true;
 }
@@ -1215,16 +1233,46 @@ pub fn parse_headers_from_ui(lines: &[String]) -> HashMap<String, String> {
         .collect()
 }
 
-/// `KEY=VALUE` lines, split at the first `=`, all enabled; lines without a key are skipped.
+/// The line in the variables editor that starts the secrets: variables above it go to the
+/// shared env file, those below it to the git-ignored private one.
+pub const PRIVATE_MARKER: &str = "# private: http-client.private.env.json, kept out of git";
+
+/// The variables editor's text for `env`: shared variables, the marker, then secrets.
+fn variables_text(env: &Environment) -> Vec<String> {
+    let line = |v: &EnvVariable| format!("{}={}", v.key, v.value);
+    let (secret, shared): (Vec<_>, Vec<_>) = env.variables.iter().partition(|v| v.private);
+    let shared = shared.into_iter().map(line);
+    let secret = secret.into_iter().map(line);
+    shared
+        .chain([PRIVATE_MARKER.to_string()])
+        .chain(secret)
+        .collect()
+}
+
+/// `KEY=VALUE` lines, split at the first `=`, all enabled; lines after the first one
+/// starting with `# private` are secrets. Lines without a key, and other `#` comments, are
+/// skipped.
 pub fn parse_env_vars_from_ui(lines: &[String]) -> Vec<EnvVariable> {
+    let marker = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("# private"))
+        .unwrap_or(lines.len());
+    let (shared, secret) = lines.split_at(marker);
+    let secret = secret.get(1..).unwrap_or_default();
+    env_vars(shared, false)
+        .chain(env_vars(secret, true))
+        .collect()
+}
+
+fn env_vars(lines: &[String], private: bool) -> impl Iterator<Item = EnvVariable> + '_ {
     split_lines(lines, '=')
-        .filter(|(k, _)| !k.is_empty())
-        .map(|(key, value)| EnvVariable {
+        .filter(|(k, _)| !k.is_empty() && !k.starts_with('#'))
+        .map(move |(key, value)| EnvVariable {
             key,
             value,
             enabled: true,
+            private,
         })
-        .collect()
 }
 
 /// Each line containing `sep`, split at its first `sep` into trimmed halves.
@@ -1267,6 +1315,7 @@ mod tests {
                 key: "base".to_string(),
                 value: "http://h".to_string(),
                 enabled: true,
+                private: false,
             }],
         }
     }
@@ -1640,12 +1689,36 @@ mod tests {
         else {
             panic!("expected SaveEnvironment + AddEnvironment");
         };
-        assert_eq!((saved.name.as_str(), added.id), ("Stage", saved.id));
+        assert_eq!((saved.name.as_str(), added.id.as_str()), ("Stage", "Stage"));
         assert_eq!(
             app.environments.len(),
             2,
             "not added before the save succeeds"
         );
+    }
+
+    #[test]
+    fn a_new_environment_needs_a_new_name_not_starting_with_a_dollar() {
+        let taken = app().environments[0].name.clone();
+        for (name, problem) in [
+            ("  ", "❗ An environment needs a name."),
+            ("$shared", "❗ Environment names can't start with '$'."),
+            (
+                taken.as_str(),
+                "❗ An environment with that name exists already.",
+            ),
+        ] {
+            let mut app = app();
+            step(&mut app, ctrl('e'));
+            step(&mut app, ch('n'));
+            type_text(&mut app, name);
+            assert!(step(&mut app, key(KeyCode::Enter)).is_empty(), "{name:?}");
+            assert_eq!(status(&app), problem);
+            assert!(
+                app.new_env_popup_open,
+                "the popup stays open to fix the name"
+            );
+        }
     }
 
     #[test]
@@ -1675,7 +1748,7 @@ mod tests {
         step(&mut app, ch('j'));
         step(&mut app, ch('v'));
         assert!(app.env_var_popup_open);
-        assert_eq!(app.env_var_input.lines(), ["base=http://h"]);
+        assert_eq!(app.env_var_input.lines(), ["base=http://h", PRIVATE_MARKER]);
         app.env_var_input = tui_textarea::TextArea::default();
         type_text(&mut app, "token = abc");
 
@@ -2827,5 +2900,25 @@ mod tests {
             .map(|e| (e.key.as_str(), e.value.as_str(), e.enabled))
             .collect();
         assert_eq!(got, [("a", "1", true), ("b", "x=y", true)]);
+    }
+
+    #[test]
+    fn variables_under_the_private_marker_are_secrets_and_read_back_the_same() {
+        let v = parse_env_vars_from_ui(&lines(&[
+            "a=1",
+            "# note",
+            "# private",
+            "t=s",
+            "# private",
+            "u=v",
+        ]));
+        let got: Vec<_> = v.iter().map(|e| (e.key.as_str(), e.private)).collect();
+        assert_eq!(got, [("a", false), ("t", true), ("u", true)]);
+
+        let mut env = env("dev");
+        env.variables = v;
+        let text = variables_text(&env);
+        assert_eq!(text, ["a=1", PRIVATE_MARKER, "t=s", "u=v"]);
+        assert_eq!(parse_env_vars_from_ui(&text), env.variables);
     }
 }

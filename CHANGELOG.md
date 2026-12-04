@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Requests are saved as `.http` files in the `http/` folder of the directory reqtuitui starts in, instead of the local database (#28, ADR 0001). Directories and `.http` files are folders; saving rewrites only the requests you changed, so comments, variables and response handlers in the files stay. A workspace saved by an earlier version moves to files on first start.
+- Environments are saved in `http/http-client.env.json`, and their secrets in `http/http-client.private.env.json`, the files JetBrains HTTP Client reads, instead of the local database (#28). In the variables editor (`v`), lines under `# private` are secrets. The private file is added to `http/.gitignore` and made readable by its owner only. Environments saved by an earlier version move to the files on first start, with every value in the private file.
+- An environment's name must be new, and can't start with `$`.
+- The response viewer shows JSON keys in the order the server sent them, instead of sorted.
 - The Cookie Jar editor (`Ctrl+G`) uses `host name=value; attributes` lines, and reports a bad line instead of dropping it.
 - Cookies saved by earlier versions have no host, so they are removed on first start; the status line lists their names so you can re-add them.
 
