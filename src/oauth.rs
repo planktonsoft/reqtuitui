@@ -15,7 +15,7 @@ use base64::Engine;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::models::{ApiRequest, AuthConfigs};
+use crate::models::{ApiRequest, AuthConfigs, BodyType};
 use crate::variables;
 
 /// A token this close to expiring is fetched again, so it can't expire on the way.
@@ -234,8 +234,13 @@ pub fn with_tokens(mut request: ApiRequest, tokens: &HashMap<String, String>) ->
     request
 }
 
-/// Every text of `request` a placeholder can stand in.
+/// Every text of `request` that is sent and a placeholder can stand in: a None body is not
+/// sent, whatever content switching type left in it.
 fn texts(request: &ApiRequest) -> impl Iterator<Item = &str> {
+    let body = match request.body.body_type {
+        BodyType::None => None,
+        _ => request.body.content.as_deref(),
+    };
     std::iter::once(request.url.as_str())
         .chain(
             request
@@ -243,7 +248,7 @@ fn texts(request: &ApiRequest) -> impl Iterator<Item = &str> {
                 .iter()
                 .flat_map(|(name, value)| [name.as_str(), value.as_str()]),
         )
-        .chain(request.body.content.as_deref())
+        .chain(body)
 }
 
 /// `{{ ... }}`, as the environment's substitution reads it.
@@ -521,6 +526,15 @@ mod tests {
             Some(r#"{"t": "TA", "u": "{{$uuid}}", "v": "{{$auth.token("c")}}"}"#)
         );
         assert!(token_ids(&request("http://h", &[], None)).is_empty());
+    }
+
+    // Switching body type keeps the old content; a None body is never sent, so it must
+    // not make the request fetch (or fail on) a token.
+    #[test]
+    fn a_body_that_is_not_sent_asks_for_no_token() {
+        let mut req = request("http://h", &[], Some(r#"{{$auth.token("gone")}}"#));
+        req.body.body_type = BodyType::None;
+        assert!(token_ids(&req).is_empty());
     }
 
     proptest! {

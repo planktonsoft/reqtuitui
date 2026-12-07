@@ -531,7 +531,7 @@ fn set_auth_in(items: &mut [CollectionItem], value: Option<&str>) -> usize {
         .sum()
 }
 
-/// The id of the folder that holds the node `id` directly, if a folder does.
+/// The folder that holds the node `id` directly, if a folder does.
 fn parent_folder<'a>(items: &'a [CollectionItem], id: &str) -> Option<&'a Folder> {
     items.iter().find_map(|item| match item {
         CollectionItem::Folder(f) if f.items.iter().any(|i| item_id(i) == id) => Some(f),
