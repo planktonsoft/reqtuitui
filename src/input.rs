@@ -1298,8 +1298,9 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
     }
 }
 
-/// Makes the handlers' changes to the globals, keeps their outcome for the response pane,
-/// and puts their summary in the status line, naming the request unless it is selected.
+/// Applies `outcome`, what request `id`'s response handlers did, to the app: their changes
+/// go to the globals, the outcome is kept for the response pane, and its summary goes to
+/// the status line, naming the request unless it is selected.
 fn handlers_ran(app: &mut App, id: String, outcome: HandlerOutcome) {
     handler::apply(&mut app.globals, &outcome.changes);
     if let Some(summary) = handler::summary(&outcome) {

@@ -82,7 +82,7 @@ pub fn value(variable: &RequestVariable, response: &ApiResponse) -> Result<Strin
 fn json_value(path: &str, body: &str) -> Result<String, String> {
     let query = JsonPath::parse(path).map_err(|e| format!("JSONPath {path:?}: {e}"))?;
     let json: Value =
-        serde_json::from_str(body).map_err(|_| "the response body is not JSON".to_string())?;
+        serde_json::from_str(body).map_err(|e| format!("the response body is not JSON: {e}"))?;
     match query.query(&json).first() {
         Some(Value::String(text)) => Ok(text.clone()),
         Some(other) => Ok(other.to_string()),
@@ -310,7 +310,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             value(&variable, &text),
-            Err("the response body is not JSON".into())
+            Err("the response body is not JSON: expected value at line 1 column 1".into())
         );
     }
 

@@ -212,8 +212,12 @@ pub fn run_all(
     response: &ApiResponse,
     globals: &BTreeMap<String, String>,
 ) -> HandlerOutcome {
-    let mut all = stopped(String::new());
-    all.error = None;
+    let mut all = HandlerOutcome {
+        changes: vec![],
+        tests: vec![],
+        logs: vec![],
+        error: None,
+    };
     let mut now = globals.clone();
     for handler in handlers {
         let next = match handler {
