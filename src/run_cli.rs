@@ -548,6 +548,15 @@ GET http://h/fail
     }
 
     #[test]
+    fn a_missing_default_env_file_is_none_but_an_unreadable_one_is_an_error() {
+        let dir = TempDir::new();
+        assert_eq!(env_text(None, &dir.0.join("none.json")).unwrap(), None);
+        // A folder where the file should be: it exists, but can't be read as text.
+        let err = env_text(None, &dir.0).unwrap_err().to_string();
+        assert!(err.starts_with("read "), "{err}");
+    }
+
+    #[test]
     fn a_report_is_written_with_its_folder_made() {
         let dir = TempDir::new();
         let file = dir.0.join("reports/deep/r.xml");

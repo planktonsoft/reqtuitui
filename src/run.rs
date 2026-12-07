@@ -808,6 +808,12 @@ mod tests {
             "1 request: 1 passed, 0 failed; 1 test: 1 passed, 0 failed"
         );
         assert_eq!(file_heading("api.http"), "api.http");
+        let kept = answered("x", vec![test("left", true, Some("stale"))], None);
+        assert_eq!(
+            request_lines(&kept)[1],
+            "    ok   left",
+            "a passed test's message is not a failure"
+        );
     }
 
     #[test]
