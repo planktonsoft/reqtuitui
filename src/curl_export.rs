@@ -125,6 +125,8 @@ pub fn filled(
     with_jar_cookies(request, jar, now)
 }
 
+/// `request` with the cookies `jar` holds for its URL at time `now` merged into its
+/// `Cookie` header; a URL that doesn't parse gets none.
 fn with_jar_cookies(mut request: ApiRequest, jar: &CookieJar, now: i64) -> ApiRequest {
     let Ok(url) = Url::parse(&request.url) else {
         return request;

@@ -247,6 +247,20 @@ api/login.http
 
 Not supported yet in a run, as in the TUI: dynamic variables (`{{$uuid}}`, which stop the request), handlers in a separate file, and pre-request scripts. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
 
+### Importing from Postman
+
+```bash
+reqtuitui import postman Shop.postman_collection.json dev.postman_environment.json
+```
+
+Run it in the directory you start reqtuitui in. It writes into `./http`:
+
+- The collection becomes one folder named after it, with its folders and requests: method, URL (enabled query parameters; path variables like `:id` filled with their values, or written as `{{id}}`), enabled headers, the body (raw, `x-www-form-urlencoded` and GraphQL), and the auth each request has or inherits from its folder (Bearer, Basic, API key) as a header or query parameter.
+- Each Postman environment export becomes an environment in the env files. Variables Postman marks *secret*, and those whose name says they are one (`password`, `token`, `apiKey`, `secret`...), go into the git-ignored `http-client.private.env.json`. The collection's own variables are added to every imported environment that doesn't set them; with no environment given, they make one named after the collection.
+- Nothing is overwritten: if the folder or an environment name is already taken, or two environment exports share a name, nothing is written. Collection v2.1 only (in Postman: *Export* → *Collection v2.1*).
+
+It then prints what it imported and every item it left out or changed, so nothing goes missing without a word: scripts (`pm.*` can't run here), form-data and file bodies, other auth types (OAuth 2, AWS, Digest...), methods a `.http` file can't send, disabled headers, parameters and variables, saved example responses, dynamic variables like `{{$guid}}`, and a literal password or token now written in a `.http` file (move it to a private env variable).
+
 ### Cookie Jar Management
 
 `reqtuitui` keeps a cookie jar that follows the browser rules (RFC 6265), so a cookie only goes back to the server it came from:

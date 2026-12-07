@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::cookies::{CookieJar, unix_now};
 use crate::engine::HttpManager;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
-use crate::errors;
+use crate::errors::{self, file_error};
 use crate::handler;
 use crate::models::{ApiRequest, ApiResponse, Environment};
 use crate::run::{self, Answer, Command, Options, Outcome, RequestRun};
@@ -88,48 +88,7 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Box<dyn Error>
 }
 
 fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
-    Box::new(FileError {
-        operation: "read",
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-/// A file operation that failed, on which path, keeping the `io::Error` as its cause.
-#[derive(Debug)]
-struct FileError {
-    /// What was being done, e.g. "read".
-    operation: &'static str,
-    path: PathBuf,
-    source: io::Error,
-}
-
-impl std::fmt::Display for FileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} {}: {}",
-            self.operation,
-            self.path.display(),
-            self.source
-        )
-    }
-}
-
-impl Error for FileError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
-/// Wraps an `io::Error` from `operation` on `path`.
-fn file_error(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FileError {
-    let path = path.to_path_buf();
-    move |source| FileError {
-        operation,
-        path,
-        source,
-    }
+    Box::new(file_error("read", path)(source))
 }
 
 /// The environment `--env` names, from the env files: those given, else the ones next to
