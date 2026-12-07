@@ -566,7 +566,7 @@ Content-Type: application/json
 
     #[test]
     fn handlers_after_a_request_are_read_in_order() {
-        let src = "### Login\nPOST /login\n\n{\"u\": 1}\n\n> {% client.global.set(\"t\", response.body.t); %}\n>> saved.json\n\n> {%\n  client.test(\"ok\", () => {\n    client.assert(response.status === 200);\n  });\n%}\n> ./check.js\n### Next\nGET /next\n";
+        let src = "### Login\nPOST /login\n\n{\"u\": 1}\n\n> {% client.global.set(\"t\", response.body.t); %}\n>> saved.json\n\n> {%\n  client.test(\"ok\", () => {\n    client.assert(response.status === 200);\n  });\n%}\n>\n> ./check.js\n### Next\nGET /next\n";
         let got = requests(src);
         assert_eq!(got[0].body.as_deref(), Some("{\"u\": 1}"));
         assert_eq!(

@@ -272,6 +272,14 @@ mod tests {
                 "expected response.body.*, response.body.$..., or response.headers.Name",
             ),
             (
+                "{{login.response.body.token}}",
+                "expected response.body.*, response.body.$..., or response.headers.Name",
+            ),
+            (
+                "{{login.response.headers.}}",
+                "expected response.body.*, response.body.$..., or response.headers.Name",
+            ),
+            (
                 "{{login.response}}",
                 "expected response.body.*, response.body.$..., or response.headers.Name",
             ),
