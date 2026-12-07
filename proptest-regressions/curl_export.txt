@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6ac0f48a027ae661f444ec5a21021b9a8ee7e8694c92664ae3148daf5274311c # shrinks to request = ApiRequest { id: "r", name: "R", url: "https://h/", method: GET, headers: {"A": ""}, query_params: {}, body: RequestBody { body_type: None, content: None }, response_handlers: [] }, insecure = false

@@ -1,0 +1,511 @@
+//! A request as the `curl` command that sends it, for pasting into a chat or a bug report.
+//!
+//! The rule: the command sends what the app's engine would send for the request: its
+//! method, URL, headers sorted by name (one per name, as the app holds them), the
+//! `Content-Type` its body type implies when it sets none, and its body; `-L` because the
+//! engine follows redirects, and `-k` when the environment turns certificate checks off.
+//! Every word is quoted for a POSIX shell, so pasting it runs exactly this request, and the
+//! app's own curl import reads it back as the same request.
+
+use reqwest::Url;
+
+use crate::cookies::{CookieJar, cookie_header};
+use crate::engine::default_content_type;
+use crate::models::{ApiRequest, BodyType, Environment, HttpMethod};
+use crate::parser::TemplateParser;
+
+/// `request` as a curl command, one option per line; `insecure` adds `-k`.
+pub fn command(request: &ApiRequest, insecure: bool) -> String {
+    let mut words: Vec<String> = vec!["curl".into()];
+    words.extend(method(request));
+    words.push(quote(request.url.trim()));
+    let flags = [("-L", true), ("-k", insecure)];
+    words.extend(
+        flags
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(f, _)| f.to_string()),
+    );
+    words.extend(
+        headers(request)
+            .into_iter()
+            .map(|h| format!("-H {}", quote(&h))),
+    );
+    words.extend(body(request).map(|b| format!("--data-raw {}", quote(b))));
+    words.join(" \\\n  ")
+}
+
+/// The method option: none for a plain GET, `-I` for HEAD (curl's `-X HEAD` waits for a
+/// body that never comes), and `-X` otherwise, also for a GET with a body, which curl
+/// would else send as POST.
+fn method(request: &ApiRequest) -> Option<String> {
+    let has_body = body(request).is_some();
+    match request.method {
+        HttpMethod::GET if !has_body => None,
+        HttpMethod::POST if has_body => None,
+        HttpMethod::HEAD => Some("-I".into()),
+        ref other => Some(format!("-X {other:?}")),
+    }
+}
+
+/// The header lines sent, sorted by name: the request's own, without `Content-Length`
+/// (curl sets it from the body, as the engine does), plus the `Content-Type` of its body
+/// type when it sets none.
+fn headers(request: &ApiRequest) -> Vec<String> {
+    let mut lines: Vec<(String, String)> = request
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("content-length"))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let has_type = lines
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("content-type"));
+    let implied = body(request).and(default_content_type(&request.body.body_type));
+    if let (false, Some(content_type)) = (has_type, implied) {
+        lines.push(("Content-Type".into(), content_type.into()));
+    }
+    lines.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+    lines
+        .into_iter()
+        .map(|(n, v)| header_line(&n, &v))
+        .collect()
+}
+
+/// `-H`'s form for a header: `Name: value`, or `Name;` for an empty value, since curl
+/// reads `Name:` with nothing after it as "don't send Name". curl trims the value, as
+/// HTTP ignores the whitespace around it.
+fn header_line(name: &str, value: &str) -> String {
+    match value.trim() {
+        "" => format!("{name};"),
+        value => format!("{name}: {value}"),
+    }
+}
+
+/// The body sent: the text, for a body type that has one; none for HEAD, which curl can't
+/// send with a body.
+fn body(request: &ApiRequest) -> Option<&str> {
+    match (&request.method, &request.body.body_type) {
+        (HttpMethod::HEAD, _) | (_, BodyType::None) => None,
+        _ => request.body.content.as_deref(),
+    }
+}
+
+/// `word` as one POSIX shell word: as is when it holds only characters no shell treats
+/// specially, else in single quotes, each `'` written as `'\''`.
+pub fn quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@%+,".contains(&b));
+    match plain {
+        true => word.to_string(),
+        false => format!("'{}'", word.replace('\'', r"'\''")),
+    }
+}
+
+/// `request` with the environment's values filled in and the jar's cookies for its URL
+/// added to its `Cookie` header (its own cookies win a clash), as the engine sends it at
+/// time `now`.
+pub fn filled(
+    mut request: ApiRequest,
+    env: Option<&Environment>,
+    jar: &CookieJar,
+    now: i64,
+) -> ApiRequest {
+    let parser = TemplateParser::new();
+    let fill = |text: &str| parser.parse_string(text, env);
+    request.url = fill(&request.url);
+    request.headers = request
+        .headers
+        .iter()
+        .map(|(name, value)| (fill(name), fill(value)))
+        .collect();
+    request.body.content = request.body.content.as_deref().map(fill);
+    with_jar_cookies(request, jar, now)
+}
+
+/// `request` with the cookies `jar` holds for its URL at time `now` merged into its
+/// `Cookie` header; a URL that doesn't parse gets none.
+fn with_jar_cookies(mut request: ApiRequest, jar: &CookieJar, now: i64) -> ApiRequest {
+    let Ok(url) = Url::parse(&request.url) else {
+        return request;
+    };
+    let own = request
+        .headers
+        .keys()
+        .find(|name| name.eq_ignore_ascii_case("cookie"))
+        .cloned();
+    let explicit = own
+        .as_ref()
+        .and_then(|name| request.headers.get(name))
+        .cloned();
+    if let Some(merged) = cookie_header(explicit.as_deref(), &jar.cookies_for(&url, now)) {
+        request
+            .headers
+            .insert(own.unwrap_or_else(|| "Cookie".into()), merged);
+    }
+    request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::importer::parse_curl;
+    use crate::models::RequestBody;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, HashMap};
+
+    fn request(method: HttpMethod, body_type: BodyType, body: Option<&str>) -> ApiRequest {
+        ApiRequest {
+            id: "r".into(),
+            name: "R".into(),
+            url: "https://example.com/a?b=1".into(),
+            method,
+            headers: HashMap::new(),
+            response_handlers: vec![],
+            query_params: HashMap::new(),
+            body: RequestBody {
+                body_type,
+                content: body.map(str::to_string),
+            },
+        }
+    }
+
+    fn get() -> ApiRequest {
+        request(HttpMethod::GET, BodyType::None, None)
+    }
+
+    fn with_headers(mut request: ApiRequest, headers: &[(&str, &str)]) -> ApiRequest {
+        request.headers = headers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect();
+        request
+    }
+
+    #[test]
+    fn quote_leaves_plain_words_and_single_quotes_the_rest() {
+        for (word, want) in [
+            ("https://h/a?b", "'https://h/a?b'"),
+            (
+                "https://h/a-b_c.d:8,e=f@g%h+i",
+                "https://h/a-b_c.d:8,e=f@g%h+i",
+            ),
+            ("", "''"),
+            ("a b", "'a b'"),
+            ("it's", r"'it'\''s'"),
+            ("$HOME `x` \\ \"q\"", "'$HOME `x` \\ \"q\"'"),
+            ("line\nnext", "'line\nnext'"),
+            ("{{token}}", "'{{token}}'"),
+        ] {
+            assert_eq!(quote(word), want, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_get_has_no_method_option() {
+        assert_eq!(
+            command(&get(), false),
+            "curl \\\n  'https://example.com/a?b=1' \\\n  -L"
+        );
+    }
+
+    #[test]
+    fn insecure_adds_k_after_l() {
+        assert!(command(&get(), true).ends_with("-L \\\n  -k"));
+    }
+
+    #[test]
+    fn the_method_option_is_the_one_curl_needs() {
+        let cases = [
+            (
+                HttpMethod::GET,
+                BodyType::RawText,
+                Some("x"),
+                Some("-X GET"),
+            ),
+            (HttpMethod::POST, BodyType::RawText, Some("x"), None),
+            (HttpMethod::POST, BodyType::None, Some("x"), Some("-X POST")),
+            (HttpMethod::PUT, BodyType::None, None, Some("-X PUT")),
+            (
+                HttpMethod::DELETE,
+                BodyType::RawJson,
+                Some("{}"),
+                Some("-X DELETE"),
+            ),
+            (
+                HttpMethod::PATCH,
+                BodyType::RawJson,
+                Some("{}"),
+                Some("-X PATCH"),
+            ),
+            (
+                HttpMethod::OPTIONS,
+                BodyType::None,
+                None,
+                Some("-X OPTIONS"),
+            ),
+            (HttpMethod::HEAD, BodyType::RawText, Some("x"), Some("-I")),
+        ];
+        for (method, body_type, body, want) in cases {
+            let label = format!("{method:?} {body_type:?}");
+            let words = command(&request(method, body_type, body), false);
+            let second = words.split(" \\\n  ").nth(1).unwrap();
+            match want {
+                Some(option) => assert_eq!(second, option, "{label}"),
+                None => assert!(second.starts_with('\''), "{label}: {second}"),
+            }
+        }
+    }
+
+    #[test]
+    fn head_and_bodyless_types_send_no_data() {
+        for (method, body_type) in [
+            (HttpMethod::HEAD, BodyType::RawJson),
+            (HttpMethod::POST, BodyType::None),
+        ] {
+            let text = command(&request(method, body_type, Some("{}")), false);
+            assert!(!text.contains("--data-raw"), "{text}");
+            assert!(!text.contains("Content-Type"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_body_type_without_content_sends_nothing() {
+        let text = command(&request(HttpMethod::PUT, BodyType::RawJson, None), false);
+        assert!(!text.contains("--data-raw") && !text.contains("Content-Type"));
+    }
+
+    #[test]
+    fn headers_are_sorted_by_name_without_content_length() {
+        let req = with_headers(
+            get(),
+            &[
+                ("x-b", "2"),
+                ("Accept", "*/*"),
+                ("Content-Length", "9"),
+                ("X-a", "1"),
+            ],
+        );
+        assert_eq!(
+            command(&req, false),
+            "curl \\\n  'https://example.com/a?b=1' \\\n  -L \\\n  \
+             -H 'Accept: */*' \\\n  -H 'X-a: 1' \\\n  -H 'x-b: 2'"
+        );
+    }
+
+    #[test]
+    fn an_empty_header_ends_with_a_semicolon_and_values_are_trimmed() {
+        let req = with_headers(get(), &[("A", "  "), ("B", " x y ")]);
+        assert!(command(&req, false).ends_with("-H 'A;' \\\n  -H 'B: x y'"));
+    }
+
+    #[test]
+    fn the_body_type_implies_a_content_type_unless_one_is_set() {
+        for (body_type, want) in [
+            (BodyType::RawJson, "application/json"),
+            (BodyType::RawText, "text/plain"),
+            (BodyType::FormData, "application/x-www-form-urlencoded"),
+        ] {
+            let text = command(&request(HttpMethod::POST, body_type, Some("a=1")), false);
+            assert!(
+                text.contains(&format!("-H 'Content-Type: {want}'")),
+                "{text}"
+            );
+            assert!(text.ends_with("--data-raw a=1"), "{text}");
+        }
+        let own = with_headers(
+            request(HttpMethod::POST, BodyType::RawJson, Some("{}")),
+            &[("content-type", "application/vnd.api+json")],
+        );
+        let text = command(&own, false);
+        assert!(text.contains("-H 'content-type: application/vnd.api+json'"));
+        assert_eq!(text.matches("ontent-").count(), 1, "{text}");
+    }
+
+    fn env(vars: &[(&str, &str)]) -> Environment {
+        Environment {
+            accept_invalid_certs: false,
+            id: "e".into(),
+            name: "Dev".into(),
+            variables: vars
+                .iter()
+                .map(|(k, v)| crate::models::EnvVariable {
+                    key: k.to_string(),
+                    value: v.to_string(),
+                    enabled: true,
+                    private: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn filled_fills_url_headers_and_body_from_the_environment() {
+        let mut req = with_headers(
+            request(
+                HttpMethod::POST,
+                BodyType::RawJson,
+                Some("{\"t\":\"{{tok}}\"}"),
+            ),
+            &[("X-{{name}}", "Bearer {{tok}}")],
+        );
+        req.url = "{{base}}/a".into();
+        let env = env(&[("base", "https://h"), ("tok", "s3"), ("name", "Auth")]);
+        let sent = filled(req, Some(&env), &CookieJar::default(), 0);
+        assert_eq!(sent.url, "https://h/a");
+        assert_eq!(
+            sent.headers,
+            HashMap::from([("X-Auth".to_string(), "Bearer s3".to_string())])
+        );
+        assert_eq!(sent.body.content.as_deref(), Some("{\"t\":\"s3\"}"));
+    }
+
+    #[test]
+    fn filled_adds_the_jars_cookies_and_the_requests_own_win() {
+        let jar = CookieJar::from_lines(["example.com a=jar", "example.com b=jar"], 0).unwrap();
+        let own = with_headers(get(), &[("cookie", "a=own")]);
+        let sent = filled(own, None, &jar, 0);
+        assert_eq!(
+            sent.headers,
+            HashMap::from([("cookie".to_string(), "a=own; b=jar".to_string())])
+        );
+        let sent = filled(get(), None, &jar, 0);
+        assert_eq!(
+            sent.headers,
+            HashMap::from([("Cookie".to_string(), "a=jar; b=jar".to_string())])
+        );
+    }
+
+    #[test]
+    fn filled_adds_no_cookies_for_another_host_or_an_unparsable_url() {
+        let jar = CookieJar::from_lines(["other.org a=1"], 0).unwrap();
+        assert!(filled(get(), None, &jar, 0).headers.is_empty());
+        let mut bad = get();
+        bad.url = "not a url".into();
+        let jar = CookieJar::from_lines(["example.com a=1"], 0).unwrap();
+        assert!(filled(bad, None, &jar, 0).headers.is_empty());
+    }
+
+    // --- The law: the app's curl import reads the command back as the same request ---
+
+    /// What goes on the wire for `request`: method, URL, header names (case-insensitive)
+    /// and values with the implied Content-Type, and the body.
+    type Sent = (String, String, BTreeMap<String, String>, Option<String>);
+
+    fn sent(request: &ApiRequest) -> Sent {
+        let headers = headers(request)
+            .into_iter()
+            .map(|line| {
+                let (name, value) = line
+                    .split_once(": ")
+                    .unwrap_or_else(|| (line.strip_suffix(';').unwrap(), ""));
+                (name.to_ascii_lowercase(), value.to_string())
+            })
+            .collect();
+        (
+            format!("{:?}", request.method),
+            request.url.trim().to_string(),
+            headers,
+            body(request).map(str::to_string),
+        )
+    }
+
+    fn imported(request: &ApiRequest) -> Sent {
+        let content_type = request
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"));
+        let body = match (&request.body.body_type, content_type) {
+            (BodyType::None, None) => None,
+            _ => request.body.content.clone(),
+        };
+        (
+            format!("{:?}", request.method),
+            request.url.clone(),
+            request
+                .headers
+                .iter()
+                .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
+                .collect(),
+            body,
+        )
+    }
+
+    fn method_strategy() -> impl Strategy<Value = HttpMethod> {
+        prop::sample::select(vec![
+            HttpMethod::GET,
+            HttpMethod::POST,
+            HttpMethod::PUT,
+            HttpMethod::DELETE,
+            HttpMethod::PATCH,
+            HttpMethod::OPTIONS,
+            HttpMethod::HEAD,
+        ])
+    }
+
+    fn body_type_strategy() -> impl Strategy<Value = BodyType> {
+        prop::sample::select(vec![
+            BodyType::None,
+            BodyType::RawJson,
+            BodyType::RawText,
+            BodyType::FormData,
+        ])
+    }
+
+    /// Text a shell would mangle if quoted wrongly: quotes, `$`, backslashes, spaces.
+    const NASTY: &str = "[a-zA-Z0-9 '\"$`\\\\!*?&;|<>(){}#~é-]";
+
+    fn regex(pattern: &str) -> prop::string::RegexGeneratorStrategy<String> {
+        prop::string::string_regex(pattern).unwrap()
+    }
+
+    fn header_strategy() -> impl Strategy<Value = (String, String)> {
+        (
+            "[A-Za-z][A-Za-z0-9-]{0,8}",
+            regex(&format!("({NASTY}{{0,12}}[a-z0-9'\"$])?")),
+        )
+            .prop_filter("not a header curl sets itself", |(name, _)| {
+                !name.eq_ignore_ascii_case("content-length")
+            })
+    }
+
+    fn request_strategy() -> impl Strategy<Value = ApiRequest> {
+        (
+            method_strategy(),
+            regex("https://h/[a-z0-9{}'$ ]{0,10}"),
+            prop::collection::vec(header_strategy(), 0..5),
+            body_type_strategy(),
+            prop::option::of(regex(&format!("({NASTY}|\n){{0,30}}"))),
+        )
+            .prop_map(|(method, url, headers, body_type, content)| {
+                let mut unique: BTreeMap<String, (String, String)> = BTreeMap::new();
+                for (name, value) in headers {
+                    unique.insert(name.to_ascii_lowercase(), (name, value));
+                }
+                ApiRequest {
+                    id: "r".into(),
+                    name: "R".into(),
+                    url,
+                    method,
+                    headers: unique.into_values().collect(),
+                    response_handlers: vec![],
+                    query_params: HashMap::new(),
+                    body: RequestBody { body_type, content },
+                }
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn importing_the_command_gives_back_the_same_request(
+            request in request_strategy(),
+            insecure in any::<bool>(),
+        ) {
+            let text = command(&request, insecure);
+            let back = parse_curl(&text).map_err(|e| TestCaseError::fail(format!("{e}\n{text}")))?;
+            prop_assert_eq!(imported(&back), sent(&request), "{}", text);
+        }
+    }
+}
