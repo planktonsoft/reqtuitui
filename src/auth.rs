@@ -110,6 +110,8 @@ impl Auth {
         match self {
             Auth::None => None,
             Auth::Bearer { token } => Some(format!("Bearer {token}")),
+            // `Basic user ` would trim to one word, which reads as already encoded.
+            Auth::Basic { user, password } if password.is_empty() => Some(format!("Basic {user}:")),
             Auth::Basic { user, password } => Some(format!("Basic {user} {password}")),
             Auth::OAuth2 { config } => Some(format!("Bearer {{{{$auth.token(\"{config}\")}}}}")),
         }
@@ -409,10 +411,22 @@ mod tests {
         prop_oneof![
             Just(Auth::None),
             "[!-z|~]([ -z|~]{0,10}[!-z|~])?".prop_map(|token| Auth::Bearer { token }),
-            ("[A-Za-z0-9._@-]{1,10}", "[!-~]([ -~]{0,10}[!-~])?")
+            // An empty password is allowed (RFC 7617), as some APIs take a key as the user.
+            ("[A-Za-z0-9._@-]{1,10}", "([!-~]([ -~]{0,10}[!-~])?)?")
                 .prop_map(|(user, password)| Auth::Basic { user, password }),
             "[A-Za-z0-9 _.-]{0,10}".prop_map(|config| Auth::OAuth2 { config }),
         ]
+    }
+
+    #[test]
+    fn a_basic_auth_with_no_password_is_written_with_a_colon_and_sent_encoded() {
+        let auth = Auth::Basic {
+            user: "sk_live".into(),
+            password: String::new(),
+        };
+        let header = auth.header().unwrap();
+        assert_eq!(header, "Basic sk_live:");
+        assert_eq!(decoded(&sent(&header)), "sk_live:");
     }
 
     proptest! {
