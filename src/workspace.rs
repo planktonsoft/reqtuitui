@@ -440,6 +440,7 @@ fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         url: request.url.clone(),
         method: request.method.clone(),
         headers: crate::headers::merge(request.headers.iter().cloned()),
+        response_handlers: request.response_handlers.clone(),
         query_params: HashMap::new(),
         body: RequestBody {
             body_type,
@@ -468,6 +469,7 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
         headers.sort();
     }
     Ok(HttpRequest {
+        response_handlers: vec![],
         name: request.name.clone(),
         method: request.method.clone(),
         url: request.url.trim().to_string(),
@@ -565,6 +567,7 @@ mod tests {
             url: url.to_string(),
             method: HttpMethod::GET,
             headers: HashMap::new(),
+            response_handlers: vec![],
             query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::None,

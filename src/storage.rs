@@ -383,6 +383,7 @@ mod tests {
             url: "http://x".to_string(),
             method: HttpMethod::GET,
             headers: HashMap::new(),
+            response_handlers: vec![],
             query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::None,

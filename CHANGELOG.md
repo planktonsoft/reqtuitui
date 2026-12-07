@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Request history (#32): every response is kept, and **`h`** in the sidebar lists the selected request's past responses, newest first; **`Enter`** shows one. History is kept per request (by name and folder), the last 50 each, with bodies over 1 MiB cut. It lives in your data directory, one folder per project, so it is never committed.
+- Chaining requests (#34): REST Client request variables (`{{login.response.body.$.token}}`, `{{login.response.headers.X}}`) fill in values from the latest response of another request in the same file, and JetBrains response handlers (`> {% ... %}`) run after a response to capture values with `client.global.set` and check it with `client.test` / `client.assert`. Each test shows pass or fail in the response pane, and a failing handler is reported without holding up the request.
 - When a request fails, the status line says what is likely wrong for the common failures (#33): host not found, nothing listening, untrusted certificate, no connection, redirect loop, or a `Host` header over HTTPS.
 
 ### Changed

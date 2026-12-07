@@ -211,6 +211,7 @@ mod tests {
             url: String::new(),
             method: HttpMethod::PUT,
             headers: Default::default(),
+            response_handlers: vec![],
             query_params: Default::default(),
             body: RequestBody {
                 body_type: BodyType::None,

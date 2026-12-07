@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::models::HttpMethod;
+use crate::models::{Handler, HttpMethod};
 
 /// A `.http` file as blocks of its original text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,8 @@ pub struct HttpRequest {
     /// The text between the blank line after the headers and the block's end or its first
     /// response handler, without the trailing line break.
     pub body: Option<String>,
+    /// The response handlers after the request, in order.
+    pub response_handlers: Vec<Handler>,
 }
 
 /// A block that does not hold a request the app can read.
@@ -54,6 +56,8 @@ pub enum RequestError {
     UnsupportedMethod(String),
     /// A header line has no `:`.
     MalformedHeader(String),
+    /// A `> {%` handler has no closing `%}`.
+    UnclosedHandler,
 }
 
 impl fmt::Display for RequestError {
@@ -61,6 +65,7 @@ impl fmt::Display for RequestError {
         match self {
             Self::UnsupportedMethod(m) => write!(f, "method {m:?} is not supported"),
             Self::MalformedHeader(line) => write!(f, "header line {line:?} has no ':'"),
+            Self::UnclosedHandler => write!(f, "a response handler '> {{%' has no closing '%}}'"),
         }
     }
 }
@@ -297,11 +302,13 @@ fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, 
             }
             let headers = read_headers(&mut lines)?;
             let body = read_body(lines);
+            let response_handlers = read_handlers(handlers(text))?;
             let name = match separator_name {
                 "" => directive_name.unwrap_or_default(),
                 name => name.to_string(),
             };
             Ok(HttpRequest {
+                response_handlers,
                 name,
                 method,
                 url,
@@ -371,6 +378,45 @@ fn read_headers<'a>(
     Ok(headers)
 }
 
+/// The handlers in `text`, the part of a request from its first `>` line on: each
+/// `> {% script %}` (on one line or many) and `> file.js`. `>>` lines redirect the
+/// response to a file; they are not handlers, and the file keeps them as written.
+fn read_handlers(text: &str) -> Result<Vec<Handler>, RequestError> {
+    let mut handlers = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix('>').filter(|_| !line.starts_with(">>")) else {
+            continue;
+        };
+        let rest = rest.trim();
+        match rest.strip_prefix("{%") {
+            Some(first) => handlers.push(Handler::Script(read_script(first, &mut lines)?)),
+            None if !rest.is_empty() => handlers.push(Handler::File(rest.to_string())),
+            None => {}
+        }
+    }
+    Ok(handlers)
+}
+
+/// The script from `first`, the text after `{%`, to the closing `%}`, reading more of
+/// `lines` until one holds it.
+fn read_script<'a>(
+    first: &'a str,
+    lines: &mut impl Iterator<Item = &'a str>,
+) -> Result<String, RequestError> {
+    let mut script = String::new();
+    let mut line = first;
+    loop {
+        if let Some(end) = line.find("%}") {
+            script.push_str(&line[..end]);
+            return Ok(script.trim().to_string());
+        }
+        script.push_str(line);
+        script.push('\n');
+        line = lines.next().ok_or(RequestError::UnclosedHandler)?;
+    }
+}
+
 /// The body lines up to a response handler or redirect, without trailing blank lines.
 fn read_body<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
     let body: Vec<&str> = lines.take_while(|l| !l.starts_with('>')).collect();
@@ -385,6 +431,7 @@ mod tests {
 
     fn get(url: &str) -> HttpRequest {
         HttpRequest {
+            response_handlers: vec![],
             name: String::new(),
             method: HttpMethod::GET,
             url: url.to_string(),
@@ -428,11 +475,15 @@ Content-Type: application/json
             got,
             [
                 HttpRequest {
+                    response_handlers: vec![],
                     name: "Get user".into(),
                     headers: vec![("Accept".into(), "application/json".into())],
                     ..get("{{host}}/users/1")
                 },
                 HttpRequest {
+                    response_handlers: vec![Handler::Script(
+                        "client.global.set(\"id\", response.body.id);".into()
+                    )],
                     name: "Create user".into(),
                     method: HttpMethod::POST,
                     url: "{{host}}/users".into(),
@@ -514,10 +565,40 @@ Content-Type: application/json
     }
 
     #[test]
+    fn handlers_after_a_request_are_read_in_order() {
+        let src = "### Login\nPOST /login\n\n{\"u\": 1}\n\n> {% client.global.set(\"t\", response.body.t); %}\n>> saved.json\n\n> {%\n  client.test(\"ok\", () => {\n    client.assert(response.status === 200);\n  });\n%}\n> ./check.js\n### Next\nGET /next\n";
+        let got = requests(src);
+        assert_eq!(got[0].body.as_deref(), Some("{\"u\": 1}"));
+        assert_eq!(
+            got[0].response_handlers,
+            [
+                Handler::Script("client.global.set(\"t\", response.body.t);".into()),
+                Handler::Script(
+                    "client.test(\"ok\", () => {\n    client.assert(response.status === 200);\n  });"
+                        .into()
+                ),
+                Handler::File("./check.js".into()),
+            ]
+        );
+        assert!(got[1].response_handlers.is_empty());
+    }
+
+    #[test]
+    fn a_handler_without_its_closing_marker_is_an_error() {
+        let file = parse("GET /a\n\n> {% client.log(1)\n");
+        assert_eq!(file.requests(), [Err(RequestError::UnclosedHandler)]);
+        assert_eq!(
+            RequestError::UnclosedHandler.to_string(),
+            "a response handler '> {%' has no closing '%}'"
+        );
+    }
+
+    #[test]
     fn editing_a_request_keeps_its_comments_and_handlers_and_every_other_block() {
         let src = "@host = x\n# top request\nGET /zero\n\n### One\n// keep me\nGET /one\n\n> {% handler %}\n### Two\nGET /two\n";
         let file = parse(src);
         let edited = HttpRequest {
+            response_handlers: vec![],
             name: "One".into(),
             ..get("/uno")
         };
@@ -561,6 +642,7 @@ Content-Type: application/json
                 .with_request(
                     0,
                     &HttpRequest {
+                        response_handlers: vec![],
                         name: "Zero".into(),
                         ..get("/0")
                     },
@@ -577,6 +659,7 @@ Content-Type: application/json
     fn a_new_request_goes_last_on_a_line_of_its_own() {
         let file = parse("### A\nGET /a");
         let out = print(&file.with_new_request(&HttpRequest {
+            response_handlers: vec![],
             name: "B".into(),
             ..get("/b")
         }));
@@ -639,6 +722,7 @@ Content-Type: application/json
             body,
         )
             .prop_map(|(name, method, url, headers, body)| HttpRequest {
+                response_handlers: vec![],
                 name: name.trim().to_string(),
                 method,
                 url,
@@ -698,7 +782,15 @@ Content-Type: application/json
             prop_assert_eq!(after.len(), before.len());
             for (j, (a, b)) in after.iter().zip(&before).enumerate() {
                 if j == i {
-                    prop_assert_eq!(a, &Ok(r.clone()));
+                    // The edit keeps the old handler text, so its handlers, or an unclosed
+                    // one's error, stay; everything else reads back as written.
+                    match a {
+                        Ok(a) => prop_assert_eq!(
+                            HttpRequest { response_handlers: vec![], ..a.clone() },
+                            r.clone()
+                        ),
+                        Err(e) => prop_assert_eq!(e, &RequestError::UnclosedHandler),
+                    }
                 } else {
                     prop_assert_eq!(a, b);
                 }

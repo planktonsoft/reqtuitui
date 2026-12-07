@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
@@ -23,6 +24,7 @@ use crate::cookies::{CookieJar, unix_now};
 use crate::engine::HttpManager;
 use crate::env_file::{self, EnvFiles};
 use crate::errors;
+use crate::handler::{self, HandlerOutcome};
 use crate::history_store::{self, HistoryStore};
 use crate::input::{self, Effect, Io, Output, UserInput};
 use crate::models::{
@@ -290,6 +292,7 @@ fn sample_workspace() -> Collection {
                 url: "{{base_url}}/posts/1".into(),
                 method: HttpMethod::GET,
                 headers: Default::default(),
+                response_handlers: vec![],
                 query_params: Default::default(),
                 body: RequestBody {
                     body_type: BodyType::None,
@@ -339,6 +342,26 @@ pub struct Shell<'a> {
     pub copy: fn(String) -> Result<(), String>,
 }
 
+/// The message that hands `io`, an effect for the network worker, to it; a request goes
+/// with a snapshot of the cookie jar.
+fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
+    match io {
+        Io::SendRequest(req, env) => WorkMessage::RunRequest(req, env, app.cookie_jar.clone()),
+        Io::RunHandlers {
+            id,
+            handlers,
+            response,
+            globals,
+        } => WorkMessage::RunHandlers {
+            id,
+            handlers,
+            response,
+            globals,
+        },
+        other => unreachable!("not a worker effect: {other:?}"),
+    }
+}
+
 impl Shell<'_> {
     /// Performs one effect's I/O. The inner result is the I/O's own success or failure, for
     /// [`input::after`]; the outer error means the network worker has stopped, which is fatal.
@@ -356,9 +379,8 @@ impl Shell<'_> {
             }
             Io::SaveCookies => done(chained(self.storage.save_cookie_jar(&app.cookie_jar))),
             Io::CopyToClipboard(text) => done((self.copy)(text)),
-            Io::SendRequest(req, env) => {
-                let sent = self.send(*req, env, app.cookie_jar.clone()).await?;
-                done(sent)
+            Io::SendRequest(..) | Io::RunHandlers { .. } => {
+                done(self.send(worker_message(app, io)).await?)
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
         }
@@ -375,13 +397,7 @@ impl Shell<'_> {
         }
     }
 
-    async fn send(
-        &self,
-        req: ApiRequest,
-        env: Option<Environment>,
-        jar: CookieJar,
-    ) -> Result<Result<(), String>, Box<dyn Error>> {
-        let message = WorkMessage::RunRequest(req, env, jar);
+    async fn send(&self, message: WorkMessage) -> Result<Result<(), String>, Box<dyn Error>> {
         self.worker
             .send(message)
             .await
@@ -492,8 +508,9 @@ pub fn http_executor(
 }
 
 /// The network worker: for each request it receives, reports it started, runs it with
-/// `execute` concurrently with the others, and reports the result. Stops when the UI side of
-/// `requests` closes.
+/// `execute` concurrently with the others, and reports the result; for each set of response
+/// handlers, runs them off the async threads and reports what they did. Stops when the UI
+/// side of `requests` closes.
 ///
 /// A send to the UI fails only once the UI has dropped its receiver, i.e. the app is shutting
 /// down. Nobody is left to show results then, so the worker stops instead of running more.
@@ -504,7 +521,23 @@ pub async fn run_worker<F>(
 ) where
     F: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static,
 {
-    while let Some(WorkMessage::RunRequest(req, env, jar)) = requests.recv().await {
+    while let Some(message) = requests.recv().await {
+        let (req, env, jar) = match message {
+            WorkMessage::RunRequest(req, env, jar) => (req, env, jar),
+            WorkMessage::RunHandlers {
+                id,
+                handlers,
+                response,
+                globals,
+            } => {
+                let results = results.clone();
+                tokio::spawn(async move {
+                    let outcome = run_handlers(handlers, *response, globals).await;
+                    results.send(UiMessage::HandlersRan(id, outcome)).await.ok();
+                });
+                continue;
+            }
+        };
         let id = req.id.clone();
         if results
             .send(UiMessage::RequestStarted(id.clone()))
@@ -515,7 +548,7 @@ pub async fn run_worker<F>(
         }
         let (results, execute) = (results.clone(), execute.clone());
         tokio::spawn(async move {
-            let result = execute(req, env, jar).await;
+            let result = execute(*req, env, jar).await;
             // Err means the UI is gone (see above); this task ends either way.
             results
                 .send(UiMessage::RequestCompleted(id, result))
@@ -525,12 +558,33 @@ pub async fn run_worker<F>(
     }
 }
 
+/// How long response handlers may run before their outcome is given up on.
+const HANDLER_SECONDS: u64 = 10;
+
+/// What `handlers` did for `response`, run on a blocking thread as the engine is
+/// synchronous. Past [`HANDLER_SECONDS`] they are reported as timed out and what they did
+/// is not used; the engine's loop limits stop a runaway script well before that in
+/// practice, so the thread is not left spinning.
+async fn run_handlers(
+    handlers: Vec<crate::models::Handler>,
+    response: ApiResponse,
+    globals: std::collections::BTreeMap<String, String>,
+) -> HandlerOutcome {
+    let work =
+        tokio::task::spawn_blocking(move || handler::run_all(&handlers, &response, &globals));
+    match tokio::time::timeout(Duration::from_secs(HANDLER_SECONDS), work).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => handler::stopped(format!("crashed: {e}")),
+        Err(_) => handler::timed_out(HANDLER_SECONDS),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     /// A database and a workspace directory, deleted when dropped.
     struct TempDir(std::path::PathBuf);
@@ -1084,9 +1138,23 @@ mod tests {
         );
         // `try_recv`, not `recv`: `perform` has returned, so the request is already queued,
         // and a send that never happened fails here instead of waiting forever.
-        let WorkMessage::RunRequest(sent, _, jar) = requests.try_recv().expect("request sent");
+        let Ok(WorkMessage::RunRequest(sent, _, jar)) = requests.try_recv() else {
+            panic!("request not sent");
+        };
         assert_eq!(sent.id, "s1");
         assert_eq!(jar, app.cookie_jar, "the worker gets a snapshot of the jar");
+
+        let run = Io::RunHandlers {
+            id: "s1".into(),
+            handlers: vec![crate::models::Handler::Script("1".into())],
+            response: Box::new(response("s1")),
+            globals: BTreeMap::from([("a".into(), "1".into())]),
+        };
+        assert_eq!(shell.perform(&app, run).await.unwrap(), Ok(Output::Nothing));
+        let Ok(WorkMessage::RunHandlers { id, globals, .. }) = requests.try_recv() else {
+            panic!("handlers not sent");
+        };
+        assert_eq!((id.as_str(), globals.len()), ("s1", 1));
     }
 
     #[tokio::test]
@@ -1289,7 +1357,11 @@ mod tests {
         failing.url = "http://fail".into();
         for req in [sample_request("a"), failing] {
             to_worker
-                .send(WorkMessage::RunRequest(req, None, CookieJar::default()))
+                .send(WorkMessage::RunRequest(
+                    Box::new(req),
+                    None,
+                    CookieJar::default(),
+                ))
                 .await
                 .unwrap();
         }
@@ -1304,11 +1376,43 @@ mod tests {
                 UiMessage::RequestCompleted(id, result) => {
                     completed.insert(id, result.map(|r| r.body));
                 }
+                UiMessage::HandlersRan(..) => panic!("no handlers were sent"),
             }
         }
         assert_eq!(started, ["a", "b"]);
         assert_eq!(completed["a"], Ok("a".to_string()));
         assert_eq!(completed["b"], Err("refused".to_string()));
+    }
+
+    #[tokio::test]
+    async fn worker_runs_handlers_and_reports_what_they_did() {
+        let (to_worker, requests) = mpsc::channel(4);
+        let (results, mut from_worker) = mpsc::channel(8);
+        let worker = tokio::spawn(run_worker(requests, results, echo));
+        to_worker
+            .send(WorkMessage::RunHandlers {
+                id: "a".into(),
+                handlers: vec![crate::models::Handler::Script(
+                    "client.global.set('body', response.body)".into(),
+                )],
+                response: Box::new(response("a")),
+                globals: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        drop(to_worker);
+        worker.await.unwrap();
+        let Some(UiMessage::HandlersRan(id, outcome)) = from_worker.recv().await else {
+            panic!("no outcome");
+        };
+        assert_eq!(id, "a");
+        assert_eq!(
+            outcome.changes,
+            [handler::GlobalChange::Set {
+                name: "body".into(),
+                value: "a".into()
+            }]
+        );
     }
 
     #[tokio::test]
@@ -1320,7 +1424,7 @@ mod tests {
 
         to_worker
             .send(WorkMessage::RunRequest(
-                sample_request("a"),
+                Box::new(sample_request("a")),
                 None,
                 CookieJar::default(),
             ))

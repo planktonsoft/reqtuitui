@@ -697,6 +697,7 @@ mod tests {
             url: format!("http://{}", addr),
             method: HttpMethod::POST,
             headers: HashMap::new(),
+            response_handlers: vec![],
             query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::RawText,
@@ -735,6 +736,7 @@ mod tests {
             url,
             method: HttpMethod::GET,
             headers: HashMap::new(),
+            response_handlers: vec![],
             query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::None,

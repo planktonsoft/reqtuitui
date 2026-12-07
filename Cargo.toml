@@ -27,6 +27,7 @@ arboard = "3"
 cookie = "0.18"
 # The user's data directory (XDG on Linux, Application Support on macOS), for request history.
 dirs = "6"
+boa_engine = "0.22.0"
 
 # The profile that 'dist' will build with
 [profile.dist]
