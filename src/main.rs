@@ -1,6 +1,7 @@
 mod app;
 mod auth;
 mod cookies;
+mod curl_export;
 mod engine;
 mod env_file;
 mod errors;

@@ -5,7 +5,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 ## Features
 
 - **Interactive TUI:** Fast, keyboard-driven interface for crafting and sending HTTP requests.
-- **cURL Support:** Import and parse cURL commands directly into the UI.
+- **cURL Support:** Import and parse cURL commands directly into the UI, and copy any request back out as a cURL command.
 - **JSON Support:** Built-in JSON formatting and request bodies.
 - **Zen Mode:** Full-screen zoom for Headers and Body editors to focus on editing.
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
@@ -80,6 +80,7 @@ When the sidebar is focused:
 - **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
 - **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, and **`Esc`** closes it. See [Request history](#request-history).
 - **`a`**: Set the auth of the selected request, or of every request in the selected folder: none, a Bearer token, Basic (user and password) or OAuth2 client credentials. **`Up`/`Down`** move between the type and its fields, **`Left`/`Right`** change the type, **`Enter`** sets it, **`Esc`** cancels. See [Auth](#auth).
+- **`y`**: Copy the selected request to the clipboard as a `curl` command, with its `{{variables}}` as written and no cookies from the jar, so it holds nothing secret to paste into a chat or a bug report. **`Y`** copies it with globals, request variables and the active environment filled in and the jar's cookies added, so it sends what the app would, secrets included. See [Copying a request as curl](#copying-a-request-as-curl).
 - **`q`**: Quit application
 
 #### Response Pane
@@ -190,6 +191,25 @@ Every response a request gets is kept, so you can look back at it after a restar
 - History is kept per request, by the request's name and the folders above it (which name its `.http` file). Renaming a request, or moving it to another folder, starts a fresh history.
 - The last 50 responses per request are kept. A body over 1 MiB is cut, and the list marks it.
 - History lives outside your project, so it is never committed: in `reqtuitui/history/` under your data directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows), one folder per project directory, readable by you only. A `project` file in each names the directory it belongs to.
+
+### Copying a request as curl
+
+Select a request in the sidebar and press **`y`** to copy it as a `curl` command, ready to paste into a terminal, a chat or a bug report:
+
+```sh
+curl \
+  -X PUT \
+  '{{base}}/users/7' \
+  -L \
+  -H 'Authorization: Bearer {{token}}' \
+  -H 'Content-Type: application/json' \
+  --data-raw '{"name": "Ada"}'
+```
+
+- **`y`** keeps `{{variables}}` as written and adds no cookies from the jar, so nothing secret is copied. **`Y`** fills in globals, request variables and the active environment, and adds the jar's cookies for the URL (a `Cookie` header on the request wins a clash), so the command sends what the app would. The status line warns that it may hold secrets.
+- The command copies what is in the editors, saved or not. Headers come sorted by name, one per name, as the app holds them. The `Content-Type` the body type implies is added when the request sets none.
+- `-L` follows redirects, as the app does; `-k` is added when the active environment turns certificate checks off.
+- Every word is quoted for a POSIX shell (bash, zsh), and the app's own curl import (`Ctrl + O`) reads the command back as the same request.
 
 ### Chaining requests
 
