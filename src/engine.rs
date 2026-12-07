@@ -12,7 +12,7 @@ use reqwest::{
 use crate::auth;
 use crate::cookies::{CookieJar, cookie_header, unix_now};
 use crate::errors;
-use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
+use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, RequestBody};
 use crate::oauth::{self, ClientCredentials, Token};
 use crate::parser::TemplateParser;
 
@@ -368,6 +368,20 @@ impl HttpManager {
         oauth::token(status, &body, unix_now()).map_err(failed)
     }
 
+    /// `builder` with `body`'s content, `{{variables}}` filled from `active_env`, unless its
+    /// type is None: switching type keeps the old content, which None must not send.
+    fn with_body(
+        &self,
+        builder: reqwest::RequestBuilder,
+        body: RequestBody,
+        active_env: Option<&Environment>,
+    ) -> reqwest::RequestBuilder {
+        match (body.body_type, body.content) {
+            (BodyType::None, _) | (_, None) => builder,
+            (_, Some(raw)) => builder.body(self.parser.parse_string(&raw, active_env)),
+        }
+    }
+
     /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
     /// `cookie_jar` that belong to the resolved URL.
     pub async fn execute(
@@ -399,17 +413,11 @@ impl HttpManager {
         }
         let host_over_https = host_over_https(&parsed_url, &headers);
 
-        let mut request_builder = self
+        let request_builder = self
             .client(active_env)
             .request(method.clone(), &parsed_url)
             .headers(headers);
-
-        if req_data.body.body_type != BodyType::None
-            && let Some(raw_body) = req_data.body.content
-        {
-            let parsed_body = self.parser.parse_string(&raw_body, active_env);
-            request_builder = request_builder.body(parsed_body);
-        }
+        let request_builder = self.with_body(request_builder, req_data.body, active_env);
 
         let response = request_builder.send().await.map_err(|e| {
             let failure = SendFailure {
@@ -843,6 +851,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let head_end = loop {
                 let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading the request head");
                 received.extend_from_slice(&buf[..n]);
                 if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
                     break at + 4;
@@ -855,6 +864,7 @@ mod tests {
                 .map_or(0, |v| v.trim().parse().unwrap());
             while received.len() < head_end + length {
                 let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading the request body");
                 received.extend_from_slice(&buf[..n]);
             }
             let body = &received[head_end..head_end + length];
@@ -882,7 +892,7 @@ mod tests {
                 .execute(req, None, &CookieJar::default())
                 .await
                 .unwrap();
-            assert_eq!(resp.body, sent, "{:?}", req_type);
+            assert_eq!(resp.body, sent, "{req_type}");
         }
     }
 
