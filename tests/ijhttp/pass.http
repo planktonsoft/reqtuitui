@@ -1,0 +1,23 @@
+### login
+POST http://{{host}}/login
+Content-Type: application/json
+
+{"user": "{{user}}"}
+
+> {%
+    client.global.set("token", response.body.token);
+    client.test("login answered", function () {
+        client.assert(response.status === 200, "status " + response.status);
+    });
+%}
+
+### me
+GET http://{{host}}/me?user={{user}}
+Authorization: Bearer {{token}}
+X-Trace: {{login.response.headers.X-Trace}}
+
+> {%
+    client.test("me sees the token", function () {
+        client.assert(response.body.auth === "Bearer t-42", "auth " + response.body.auth);
+    });
+%}

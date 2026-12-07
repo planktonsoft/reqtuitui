@@ -565,7 +565,7 @@ const HANDLER_SECONDS: u64 = 10;
 /// synchronous. Past [`HANDLER_SECONDS`] they are reported as timed out and what they did
 /// is not used; the engine's loop limits stop a runaway script well before that in
 /// practice, so the thread is not left spinning.
-async fn run_handlers(
+pub async fn run_handlers(
     handlers: Vec<crate::models::Handler>,
     response: ApiResponse,
     globals: std::collections::BTreeMap<String, String>,
