@@ -582,6 +582,7 @@ async fn run_handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::unlocked;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use std::collections::{BTreeMap, HashMap};
@@ -664,7 +665,7 @@ mod tests {
     #[test]
     fn first_open_creates_default_environment_and_sample_workspace() {
         let dir = TempDir::new();
-        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         assert_eq!(app.environments[0].name, "Local Dev");
         assert!(storage.get_all_environments().unwrap().is_empty());
         assert!(
@@ -687,7 +688,7 @@ mod tests {
     fn reopen_restores_saved_state() {
         let dir = TempDir::new();
         {
-            let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             let CollectionItem::Folder(folder) = &mut app.root_collection.items[0] else {
                 panic!("the sample's folder")
             };
@@ -701,7 +702,7 @@ mod tests {
             let jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
             storage.save_cookie_jar(&jar).unwrap();
         }
-        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (_storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         assert!(
             matches!(&app.root_collection.items[0], CollectionItem::Folder(f) if f.name == "Mine")
         );
@@ -722,7 +723,7 @@ mod tests {
             db.flush().unwrap();
         }
 
-        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         assert_eq!(
             app.status_message.as_deref(),
             Some(legacy_cookies_message(&["sid".into()]).as_str())
@@ -730,7 +731,7 @@ mod tests {
         assert!(app.cookie_jar.cookies().is_empty());
         drop(storage);
 
-        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (_storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         assert_ne!(
             app.status_message.as_deref(),
             Some(legacy_cookies_message(&[]).as_str()),
@@ -794,7 +795,7 @@ mod tests {
             db.flush().unwrap();
         }
 
-        let err = open(&dir.path(), &dir.ws())
+        let err = unlocked(|| open(&dir.path(), &dir.ws()))
             .err()
             .expect("a corrupt workspace must not load");
 
@@ -809,12 +810,12 @@ mod tests {
     fn the_databases_old_workspace_moves_to_files_once() {
         let dir = TempDir::new();
         let old = {
-            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             storage.save_collection(&app.root_collection).unwrap();
             app.root_collection
         };
 
-        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
 
         assert_eq!(
             app.status_message.as_deref(),
@@ -873,12 +874,12 @@ mod tests {
     fn the_databases_environments_move_to_the_private_env_file_once() {
         let dir = TempDir::new();
         {
-            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, _app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             storage
                 .save_environment(&old_environment("dev", true))
                 .unwrap();
         }
-        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         assert_eq!(app.status_message.as_deref(), Some(ENVIRONMENTS_MOVED));
         assert!(storage.get_all_environments().unwrap().is_empty());
         let dev = &app.environments[0];
@@ -891,7 +892,7 @@ mod tests {
         assert_eq!(read(".gitignore"), "http-client.private.env.json\n");
         drop(storage);
 
-        let (_storage, again, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (_storage, again, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         assert_eq!(again.environments, app.environments);
         assert_ne!(again.status_message.as_deref(), Some(ENVIRONMENTS_MOVED));
     }
@@ -905,7 +906,7 @@ mod tests {
         std::fs::create_dir_all(dir.ws()).unwrap();
         std::fs::write(&file, "{}").unwrap(); // made by hand, readable by all
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (_storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (_storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         let mut env = app.environments[0].clone();
         env.variables[0].private = true;
         workspace.save_environments(&[env]).unwrap();
@@ -917,7 +918,7 @@ mod tests {
     fn env_files_win_over_the_database_and_a_broken_one_stops_startup() {
         let dir = TempDir::new();
         {
-            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, _app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             storage
                 .save_environment(&old_environment("old", false))
                 .unwrap();
@@ -926,7 +927,7 @@ mod tests {
         let shared = dir.ws().join(env_file::SHARED_FILE);
         std::fs::write(&shared, r#"{"mine": {"a": "1"}}"#).unwrap();
         {
-            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             let names: Vec<_> = app.environments.iter().map(|e| e.name.as_str()).collect();
             assert_eq!(names, ["mine"]);
             assert_eq!(
@@ -936,7 +937,7 @@ mod tests {
             );
         }
         std::fs::write(&shared, "{").unwrap();
-        let err = open(&dir.path(), &dir.ws())
+        let err = unlocked(|| open(&dir.path(), &dir.ws()))
             .err()
             .expect("a broken file stops startup");
         assert!(errors::chain(err.as_ref()).starts_with("read http-client.env.json: "));
@@ -956,12 +957,12 @@ mod tests {
     fn http_files_win_over_the_databases_old_workspace() {
         let dir = TempDir::new();
         {
-            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             storage.save_collection(&app.root_collection).unwrap();
         }
         std::fs::write(dir.ws().join("requests.http"), "### Mine\nGET /mine\n").unwrap();
 
-        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
 
         assert!(
             matches!(&app.root_collection.items[..], [CollectionItem::Request(r)] if r.name == "Mine")
@@ -980,13 +981,13 @@ mod tests {
     fn an_old_workspace_files_cannot_hold_opens_from_the_database() {
         let dir = TempDir::new();
         {
-            let (storage, mut app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, mut app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             let twin = app.root_collection.items[0].clone();
             app.root_collection.items.push(twin);
             storage.save_collection(&app.root_collection).unwrap();
         }
 
-        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
 
         assert_eq!(
             app.status_message.as_deref(),
@@ -1008,13 +1009,15 @@ mod tests {
     fn a_failed_move_to_files_stops_startup() {
         let dir = TempDir::new();
         {
-            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
             storage.save_collection(&app.root_collection).unwrap();
         }
         // A file where the folder's directory must go.
         std::fs::write(dir.ws().join("User API"), "in the way").unwrap();
 
-        let err = open(&dir.path(), &dir.ws()).err().expect("the write fails");
+        let err = unlocked(|| open(&dir.path(), &dir.ws()))
+            .err()
+            .expect("the write fails");
 
         assert!(err.to_string().starts_with("create directory "), "{err}");
     }
@@ -1028,7 +1031,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (_storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
 
         assert_eq!(
             app.status_message.as_deref(),
@@ -1045,7 +1048,7 @@ mod tests {
     #[test]
     fn open_fails_when_database_is_locked() {
         let dir = TempDir::new();
-        let _first = open(&dir.path(), &dir.ws()).unwrap();
+        let _first = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         assert!(
             open(&dir.path(), &dir.ws()).is_err(),
             "sled allows one process per database"
@@ -1055,7 +1058,7 @@ mod tests {
     #[tokio::test]
     async fn perform_records_and_reads_request_history() {
         let dir = TempDir::new();
-        let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         let history = dir.history();
         let (worker, _requests) = mpsc::channel(1);
         let shell = Shell {
@@ -1082,7 +1085,7 @@ mod tests {
     #[tokio::test]
     async fn perform_saves_copies_and_sends() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         let (worker, mut requests) = mpsc::channel(4);
         let history = dir.history();
         let shell = Shell {
@@ -1160,7 +1163,7 @@ mod tests {
     #[tokio::test]
     async fn perform_reports_copy_failure_and_stopped_worker() {
         let dir = TempDir::new();
-        let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         let (worker, requests) = mpsc::channel(1);
         drop(requests);
         let history = dir.history();
@@ -1186,7 +1189,7 @@ mod tests {
     #[tokio::test]
     async fn run_effects_records_results_and_stops_on_fatal_error() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         let (worker, requests) = mpsc::channel(1);
         let history = dir.history();
         let shell = Shell {
@@ -1216,7 +1219,7 @@ mod tests {
     #[tokio::test]
     async fn run_loop_applies_keys_and_worker_messages_until_quit() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (results, mut messages) = mpsc::channel(4);
         let history = dir.history();
@@ -1269,7 +1272,7 @@ mod tests {
     #[tokio::test]
     async fn run_loop_stops_on_key_source_error() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (_results, mut messages) = mpsc::channel(1);
         let history = dir.history();

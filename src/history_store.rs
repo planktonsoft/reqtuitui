@@ -181,7 +181,8 @@ mod tests {
         assert_eq!(store.load(&key("on")).unwrap(), []);
         drop(store);
 
-        let reopened = HistoryStore::open(&dir.0, Path::new("/p")).unwrap();
+        let reopened =
+            crate::test_support::unlocked(|| HistoryStore::open(&dir.0, Path::new("/p"))).unwrap();
         assert_eq!(reopened.load(&key("two")).unwrap(), [entry("other")]);
         assert_eq!(fs::read_to_string(dir.0.join("project")).unwrap(), "/p\n");
     }
