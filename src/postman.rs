@@ -1040,12 +1040,13 @@ fn one_line(name: &str) -> String {
 
 /// `name`, or `name 2`, `name 3`... if a sibling folder already has it.
 fn unique(name: String, taken: &mut HashSet<String>) -> String {
-    let mut candidate = name.clone();
-    let mut n = 2;
-    while !taken.insert(candidate.clone()) {
-        candidate = format!("{name} {n}");
-        n += 1;
-    }
+    // One of `taken.len() + 1` names must be free, so the search is bounded.
+    let candidate = std::iter::once(name.clone())
+        .chain((2..).map(|n| format!("{name} {n}")))
+        .take(taken.len() + 1)
+        .find(|candidate| !taken.contains(candidate))
+        .expect("one of taken.len() + 1 names is free");
+    taken.insert(candidate.clone());
     candidate
 }
 
