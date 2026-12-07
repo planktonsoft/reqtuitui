@@ -14,6 +14,7 @@ use crate::app::{
     App, CurrentScreen, Focus, HistoryList, NodeType, PendingDelete, UiMessage, VisibleNode,
 };
 use crate::cookies::{CookieError, CookieJar};
+use crate::curl_export;
 use crate::errors;
 use crate::handler::{self, HandlerOutcome};
 use crate::headers;
@@ -47,6 +48,13 @@ pub enum Io {
     /// Persist `app.cookie_jar`.
     SaveCookies,
     CopyToClipboard(String),
+    /// Copy `request` as a curl command with `env`'s values filled in and the jar's cookies
+    /// that apply to it now (the clock is the shell's); `insecure` adds `-k`.
+    CopyFilledCurl {
+        request: Box<ApiRequest>,
+        env: Option<Environment>,
+        insecure: bool,
+    },
     /// Hand a request to the network worker. Failing to do so is fatal: the worker is gone.
     SendRequest(Box<ApiRequest>, Option<Environment>),
     /// Add a response to a request's history.
@@ -1016,10 +1024,67 @@ fn sidebar_letter(app: &mut App, c: char) -> Vec<Effect> {
         'j' => select_next(app),
         'k' => select_previous(app),
         'e' => app.focus = Focus::UrlBar,
-        'h' => return open_history(app),
+        'h' | 'y' | 'Y' => return selected_request_letter(app, c),
         _ => {}
     }
     vec![]
+}
+
+/// The sidebar letters that act on the selected request: its history, or a copy as curl.
+fn selected_request_letter(app: &mut App, c: char) -> Vec<Effect> {
+    match c {
+        'y' => copy_as_curl(app, Values::Kept),
+        'Y' => copy_as_curl(app, Values::Filled),
+        _ => open_history(app),
+    }
+}
+
+/// Which values a copied curl command carries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Values {
+    /// `{{variables}}` as written, and no cookies from the jar: nothing secret is copied.
+    Kept,
+    /// Globals, request variables and the environment filled in, and the jar's cookies
+    /// added: the command sends what the app would.
+    Filled,
+}
+
+/// Copies the selected request, as the editors show it, as a curl command.
+fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
+    let Some(req) = selected_request(app) else {
+        set_status(app, "📋 Select a request to copy it as curl.");
+        return vec![];
+    };
+    let Some(req) = editor_request(app, req, "❌ Not copied: ") else {
+        return vec![];
+    };
+    let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
+    let insecure = env.as_ref().is_some_and(|env| env.accept_invalid_certs);
+    let (io, copied) = match values {
+        Values::Kept => (
+            Io::CopyToClipboard(curl_export::command(&req, insecure)),
+            "📋 Copied as curl, {{variables}} kept (Y fills them in).",
+        ),
+        Values::Filled => match with_variables(app, req) {
+            Ok(mut req) => {
+                req.headers = with_one_cookie_header(req.headers);
+                let request = Box::new(req);
+                (
+                    Io::CopyFilledCurl {
+                        request,
+                        env,
+                        insecure,
+                    },
+                    "📋 Copied as curl with values filled in: it may hold secrets.",
+                )
+            }
+            Err(e) => {
+                set_status(app, format!("❌ Not copied: {e}"));
+                return vec![];
+            }
+        },
+    };
+    vec![Effect::report(io, copied, "Copy failed: ")]
 }
 
 /// Reads the selected request's history, to open it in the history popup.
@@ -3396,6 +3461,80 @@ mod tests {
         assert_eq!(req.url, "{{base}}/5?t=x", "the environment fills the rest");
         assert_eq!(req.headers["X-Tag"], "t");
         assert_eq!(req.body.content.as_deref(), Some("{\"t\": \"x\"}"));
+    }
+
+    #[test]
+    fn y_copies_the_selected_request_as_curl_with_variables_kept() {
+        let mut app = app();
+        app.url_input = tui_input::Input::default().with_value("{{base}}/x".into());
+        app.cookie_jar = jar(&["h sid=1"]);
+        let effect = only(step(&mut app, ch('y')));
+        assert_report(
+            &effect,
+            "📋 Copied as curl, {{variables}} kept (Y fills them in).",
+            "Copy failed: ",
+        );
+        let Io::CopyToClipboard(text) = effect.io else {
+            panic!("expected CopyToClipboard");
+        };
+        assert_eq!(
+            text, "curl \\\n  '{{base}}/x' \\\n  -L \\\n  -H 'Accept: */*'",
+            "the editors' text, no jar cookies"
+        );
+
+        app.active_env_idx = Some(1);
+        app.environments[1].accept_invalid_certs = true;
+        let Io::CopyToClipboard(text) = only(step(&mut app, ch('y'))).io else {
+            panic!("expected CopyToClipboard");
+        };
+        assert!(text.contains("-k"), "{text}");
+    }
+
+    #[test]
+    fn shift_y_hands_the_shell_the_request_with_variables_filled_and_the_environment() {
+        let mut app = app();
+        app.globals.insert("g".into(), "G".into());
+        app.headers_input = TextArea::from(["X: {{g}}", "cookie: b=2", "COOKIE: a=1"]);
+        app.active_env_idx = Some(1);
+        let effect = only(step(&mut app, ch('Y')));
+        assert_report(
+            &effect,
+            "📋 Copied as curl with values filled in: it may hold secrets.",
+            "Copy failed: ",
+        );
+        let Io::CopyFilledCurl {
+            request,
+            env,
+            insecure,
+        } = effect.io
+        else {
+            panic!("expected CopyFilledCurl");
+        };
+        assert_eq!(request.headers["X"], "G");
+        assert_eq!(request.headers["Cookie"], "a=1; b=2");
+        assert_eq!(env.unwrap().name, "Prod");
+        assert!(!insecure);
+    }
+
+    #[test]
+    fn copying_as_curl_needs_a_readable_selected_request() {
+        let mut empty = empty_app();
+        assert!(step(&mut empty, ch('y')).is_empty());
+        assert_eq!(status(&empty), "📋 Select a request to copy it as curl.");
+
+        let mut bad_header = app();
+        bad_header.headers_input = TextArea::from(["no colon"]);
+        assert!(step(&mut bad_header, ch('Y')).is_empty());
+        let why = status(&bad_header);
+        assert!(why.starts_with("❌ Not copied: header line"), "{why}");
+
+        let mut unfilled = app();
+        unfilled.body_input = TextArea::from(["{{Two.response.body.*}}"]);
+        assert!(step(&mut unfilled, ch('Y')).is_empty());
+        assert_eq!(
+            status(&unfilled),
+            "❌ Not copied: {{Two.response.body.*}}: no request named 'Two' in this file"
+        );
     }
 
     #[test]

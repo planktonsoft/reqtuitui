@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
 use crate::cookies::{CookieJar, unix_now};
+use crate::curl_export;
 use crate::engine::HttpManager;
 use crate::env_file::{self, EnvFiles};
 use crate::errors;
@@ -378,12 +379,30 @@ impl Shell<'_> {
                 done(chained(self.workspace.save_environments(&envs)))
             }
             Io::SaveCookies => done(chained(self.storage.save_cookie_jar(&app.cookie_jar))),
-            Io::CopyToClipboard(text) => done((self.copy)(text)),
+            Io::CopyToClipboard(_) | Io::CopyFilledCurl { .. } => done(self.copy_io(app, io)),
             Io::SendRequest(..) | Io::RunHandlers { .. } => {
                 done(self.send(worker_message(app, io)).await?)
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
         }
+    }
+
+    /// Copies an effect's text to the clipboard. A filled curl command is built here, as
+    /// the jar's cookies depend on the clock.
+    fn copy_io(&self, app: &App<'_>, io: Io) -> Result<(), String> {
+        let text = match io {
+            Io::CopyToClipboard(text) => text,
+            Io::CopyFilledCurl {
+                request,
+                env,
+                insecure,
+            } => {
+                let sent = curl_export::filled(*request, env.as_ref(), &app.cookie_jar, unix_now());
+                curl_export::command(&sent, insecure)
+            }
+            other => unreachable!("not a copy effect: {other:?}"),
+        };
+        (self.copy)(text)
     }
 
     /// Performs an effect on the request history.
@@ -1158,6 +1177,60 @@ mod tests {
             panic!("handlers not sent");
         };
         assert_eq!((id.as_str(), globals.len()), ("s1", 1));
+    }
+
+    thread_local! {
+        static COPIED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn copy_records(text: String) -> Result<(), String> {
+        COPIED.with(|copied| copied.borrow_mut().push(text));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn perform_copies_curl_filled_from_the_environment_and_the_jar() {
+        let dir = TempDir::new();
+        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (worker, _requests) = mpsc::channel(1);
+        let history = dir.history();
+        let shell = Shell {
+            storage: &storage,
+            workspace: &workspace,
+            history: &history,
+            worker,
+            copy: copy_records,
+        };
+        app.cookie_jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
+        let mut request = sample_request("c1");
+        request.url = "{{base}}/a".into();
+        let env = crate::models::Environment {
+            accept_invalid_certs: true,
+            id: "e".into(),
+            name: "Dev".into(),
+            variables: vec![crate::models::EnvVariable {
+                key: "base".into(),
+                value: "https://example.com".into(),
+                enabled: true,
+                private: false,
+            }],
+        };
+        let copy = Io::CopyFilledCurl {
+            request: Box::new(request),
+            env: Some(env),
+            insecure: true,
+        };
+        assert_eq!(
+            shell.perform(&app, copy).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        let copied = COPIED.with(|copied| copied.borrow().clone());
+        let [text] = copied.as_slice() else {
+            panic!("expected one copy, got {copied:?}");
+        };
+        for want in ["https://example.com/a", "-H 'Cookie: sid=1'", "-k"] {
+            assert!(text.contains(want), "{want} missing from {text}");
+        }
     }
 
     #[tokio::test]
