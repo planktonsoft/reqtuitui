@@ -4,6 +4,7 @@ mod engine;
 mod env_file;
 mod errors;
 mod formatter;
+mod headers;
 mod history;
 mod history_store;
 mod http_file;

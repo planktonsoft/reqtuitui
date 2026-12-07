@@ -15,6 +15,7 @@ use crate::app::{
 };
 use crate::cookies::{CookieError, CookieJar};
 use crate::errors;
+use crate::headers;
 use crate::history::{self, HistoryEntry, HistoryKey};
 use crate::importer;
 use crate::json_filter::FilterError;
@@ -477,12 +478,20 @@ fn selected_request(app: &App) -> Option<ApiRequest> {
     }
 }
 
-/// `req` with its URL, headers and body text taken from the editors.
-fn with_editor_text(app: &App, mut req: ApiRequest) -> ApiRequest {
+/// `req` with its URL, headers and body text taken from the editors, or why the headers
+/// editor can't be read.
+fn with_editor_text(app: &App, mut req: ApiRequest) -> Result<ApiRequest, String> {
     req.url = app.url_input.value().to_string();
-    req.headers = parse_headers_from_ui(app.headers_input.lines());
+    req.headers = parse_headers_from_ui(app.headers_input.lines())?;
     req.body.content = Some(app.body_input.lines().join("\n"));
-    req
+    Ok(req)
+}
+
+/// [`with_editor_text`], or `None` with the reason in the status line after `failed`.
+fn editor_request(app: &mut App, req: ApiRequest, failed: &str) -> Option<ApiRequest> {
+    with_editor_text(app, req)
+        .map_err(|e| set_status(app, format!("{failed}{e}")))
+        .ok()
 }
 
 fn leave_editor(app: &mut App) {
@@ -604,7 +613,15 @@ fn env_var_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     }
     // Row 0 of the environment list is "No Environment", so row n is environment n - 1.
     let env_idx = app.env_popup_selected_idx.saturating_sub(1);
-    app.environments[env_idx].variables = parse_env_vars_from_ui(app.env_var_input.lines());
+    let variables = match parse_env_vars_from_ui(app.env_var_input.lines()) {
+        Ok(variables) => variables,
+        // The editor stays open, so the line can be fixed.
+        Err(e) => {
+            set_status(app, format!("❌ Not saved: {e}"));
+            return vec![];
+        }
+    };
+    app.environments[env_idx].variables = variables;
     app.env_var_popup_open = false;
     let env = app.environments[env_idx].clone();
     let ok = format!("✅ Variables saved for {}", env.name);
@@ -768,7 +785,9 @@ fn save_selected(app: &mut App) -> Vec<Effect> {
     let Some(req) = selected_request(app) else {
         return vec![]; // Folders have nothing to save
     };
-    let req = with_editor_text(app, req);
+    let Some(req) = editor_request(app, req, "❌ Not saved: ") else {
+        return vec![];
+    };
     app.update_request_in_tree(&req);
     vec![Effect::report(
         Io::SaveCollection,
@@ -897,7 +916,9 @@ fn edit_selected(
     };
     let mut req = *req;
     let message = edit(&mut req);
-    let req = with_editor_text(app, req);
+    let Some(req) = editor_request(app, req, "❌ Not saved: ") else {
+        return vec![];
+    };
     app.update_request_in_tree(&req);
     vec![Effect::report(
         Io::SaveCollection,
@@ -1063,7 +1084,7 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
             app.expanded_folders.insert(node.id);
             vec![]
         }
-        NodeType::Request(req) => vec![send_request(app, *req)],
+        NodeType::Request(req) => send_request(app, *req).into_iter().collect(),
     }
 }
 
@@ -1072,11 +1093,14 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
 ///
 /// The jar is not added here: which of its cookies go depends on the URL after
 /// `{{variables}}` are resolved, so the engine adds them from the snapshot the shell sends.
-fn send_request(app: &App, req: ApiRequest) -> Effect {
-    let mut req = with_editor_text(app, req);
+fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
+    let mut req = editor_request(app, req, "❌ Not sent: ")?;
     req.headers = with_one_cookie_header(req.headers);
     let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
-    Effect::new(Io::SendRequest(Box::new(req), env), Then::Nothing)
+    Some(Effect::new(
+        Io::SendRequest(Box::new(req), env),
+        Then::Nothing,
+    ))
 }
 
 /// `headers` with every spelling of the `Cookie` header (`cookie`, `COOKIE`, ...) folded
@@ -1187,8 +1211,9 @@ fn url_bar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 
 /// Copies the editors into the selected request in memory, without saving.
 fn commit_url(app: &mut App) {
-    if let Some(req) = selected_request(app) {
-        let req = with_editor_text(app, req);
+    if let Some(req) = selected_request(app)
+        && let Some(req) = editor_request(app, req, "❌ Not updated: ")
+    {
         app.update_request_in_tree(&req);
         set_status(app, "📝 URL updated in memory. (Ctrl+S to save)");
     }
@@ -1257,17 +1282,45 @@ fn request_completed(
     };
     let stored = match &result {
         Ok(response) => store_response(app, &id, response),
-        Err(_) => Ok(vec![]),
+        Err(_) => Ok((vec![], vec![])),
     };
     if app.active_request_id.as_ref() == Some(&id) {
         show_result(app, result);
     }
     // After `show_result`, so "Request completed." cannot hide the error.
-    let stored = stored.unwrap_or_else(|e| {
-        set_status(app, format!("❌ Response cookies not stored: {e}"));
-        vec![]
-    });
+    let stored = report_cookies(app, stored);
     recorded.into_iter().chain(stored).collect()
+}
+
+/// The effects of storing a response's cookies, putting any failure, or any cookie the
+/// jar would not take, in the status line.
+fn report_cookies(
+    app: &mut App,
+    stored: Result<(Vec<Effect>, Vec<String>), CookieError>,
+) -> Vec<Effect> {
+    match stored {
+        Ok((effects, rejected)) => {
+            if let Some(message) = rejected_message(&rejected) {
+                set_status(app, message);
+            }
+            effects
+        }
+        Err(e) => {
+            set_status(app, format!("❌ Response cookies not stored: {e}"));
+            vec![]
+        }
+    }
+}
+
+/// The status line for cookies a response set that were not stored: the first reason,
+/// and how many more.
+fn rejected_message(rejected: &[String]) -> Option<String> {
+    let first = rejected.first()?;
+    let more = match rejected.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Some(format!("🍪 Cookie not stored: {first}{more}"))
 }
 
 /// Adds the response to its request's history, if the request is still in the tree.
@@ -1283,7 +1336,8 @@ fn record_history(app: &App, id: &str, response: &ApiResponse) -> Option<Effect>
 }
 
 /// Keeps the response and stores its `Set-Cookie` cookies in the jar, under the rules of
-/// the URL that set them (the final URL after redirects).
+/// the URL that set them (the final URL after redirects); returns the effects and why each
+/// cookie that was not stored was left out.
 ///
 /// Runs on the UI thread, never the worker, so two requests in flight cannot lose each
 /// other's cookies.
@@ -1291,39 +1345,46 @@ fn store_response(
     app: &mut App,
     id: &str,
     response: &ApiResponse,
-) -> Result<Vec<Effect>, CookieError> {
+) -> Result<(Vec<Effect>, Vec<String>), CookieError> {
     app.responses.insert(id.to_string(), response.clone());
-    let set_cookies = set_cookie_values(&response.headers);
+    let (set_cookies, unreadable) = set_cookie_values(&response.headers);
+    let unreadable = (0..unreadable).map(|_| UNREADABLE_SET_COOKIE.to_string());
     if set_cookies.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], unreadable.collect()));
     }
-    app.cookie_jar =
+    let (jar, rejected) =
         app.cookie_jar
             .clone()
             .store_response_cookies(&set_cookies, &response.url, app.clock)?;
+    app.cookie_jar = jar;
+    let rejected = rejected.iter().map(ToString::to_string).chain(unreadable);
     // Only failure is reported: on success "Request completed." stays in the status line.
-    Ok(vec![Effect::new(
+    let save = Effect::new(
         Io::SaveCookies,
         Then::ReportFailure {
             failed: "❌ Failed to save cookies: ",
         },
-    )])
+    );
+    Ok((vec![save], rejected.collect()))
 }
+
+const UNREADABLE_SET_COOKIE: &str = "a Set-Cookie header has bytes that are not visible ASCII";
 
 /// The `Set-Cookie` values among `headers`, any spelling. A value that is not visible ASCII
 /// is skipped: the engine shows such bytes as replacement characters, so the cookie as sent
 /// is lost, and storing the altered text would send back a cookie the server never set.
-fn set_cookie_values(headers: &[(String, String)]) -> Vec<String> {
-    headers
+/// Returns the readable values and how many were skipped.
+fn set_cookie_values(headers: &[(String, String)]) -> (Vec<String>, usize) {
+    let (readable, unreadable): (Vec<_>, Vec<_>) = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-        .filter(|(_, value)| {
+        .map(|(_, value)| value.clone())
+        .partition(|value| {
             value
                 .bytes()
                 .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
-        })
-        .map(|(_, value)| value.clone())
-        .collect()
+        });
+    (readable, unreadable.len())
 }
 
 fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
@@ -1341,10 +1402,26 @@ fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
 // Editor text parsers
 // -----------------------------------------
 
-/// `Key: Value` lines, split at the first colon; lines without a key are skipped.
-pub fn parse_headers_from_ui(lines: &[String]) -> HashMap<String, String> {
-    split_lines(lines, ':')
-        .filter(|(k, _)| !k.is_empty())
+/// `Key: Value` lines, split at the first colon, a repeated name merged by
+/// [`headers::merge`]; see [`named_lines`] for the lines skipped and refused.
+pub fn parse_headers_from_ui(lines: &[String]) -> Result<HashMap<String, String>, String> {
+    Ok(headers::merge(named_lines(lines, ':', "header")?))
+}
+
+/// Each line split at its first `sep` into a trimmed name and value. Blank lines and `#`
+/// comments are skipped; any other line without a name before `sep` is an error naming
+/// it, as skipping it would lose what the user typed without a word.
+fn named_lines(lines: &[String], sep: char, what: &str) -> Result<Vec<(String, String)>, String> {
+    lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| match line.split_once(sep) {
+            Some((name, value)) if !name.trim().is_empty() => {
+                Ok((name.trim().to_string(), value.trim().to_string()))
+            }
+            _ => Err(format!("{what} line {line:?} needs a name, then '{sep}'")),
+        })
         .collect()
 }
 
@@ -1365,37 +1442,28 @@ fn variables_text(env: &Environment) -> Vec<String> {
 }
 
 /// `KEY=VALUE` lines, split at the first `=`, all enabled; lines after the first one
-/// starting with `# private` are secrets. Lines without a key, and other `#` comments, are
-/// skipped.
-pub fn parse_env_vars_from_ui(lines: &[String]) -> Vec<EnvVariable> {
+/// starting with `# private` are secrets. See [`named_lines`] for the lines skipped and
+/// refused.
+pub fn parse_env_vars_from_ui(lines: &[String]) -> Result<Vec<EnvVariable>, String> {
     let marker = lines
         .iter()
         .position(|line| line.trim_start().starts_with("# private"))
         .unwrap_or(lines.len());
     let (shared, secret) = lines.split_at(marker);
     let secret = secret.get(1..).unwrap_or_default();
-    env_vars(shared, false)
-        .chain(env_vars(secret, true))
-        .collect()
+    Ok(env_vars(shared, false)?
+        .chain(env_vars(secret, true)?)
+        .collect())
 }
 
-fn env_vars(lines: &[String], private: bool) -> impl Iterator<Item = EnvVariable> + '_ {
-    split_lines(lines, '=')
-        .filter(|(k, _)| !k.is_empty() && !k.starts_with('#'))
-        .map(move |(key, value)| EnvVariable {
-            key,
-            value,
-            enabled: true,
-            private,
-        })
-}
-
-/// Each line containing `sep`, split at its first `sep` into trimmed halves.
-fn split_lines(lines: &[String], sep: char) -> impl Iterator<Item = (String, String)> + '_ {
-    lines.iter().filter_map(move |line| {
-        let (k, v) = line.split_once(sep)?;
-        Some((k.trim().to_string(), v.trim().to_string()))
-    })
+fn env_vars(lines: &[String], private: bool) -> Result<impl Iterator<Item = EnvVariable>, String> {
+    let vars = named_lines(lines, '=', "variable")?;
+    Ok(vars.into_iter().map(move |(key, value)| EnvVariable {
+        key,
+        value,
+        enabled: true,
+        private,
+    }))
 }
 
 #[cfg(test)]
@@ -2748,6 +2816,31 @@ mod tests {
     }
 
     #[test]
+    fn a_header_line_that_cannot_be_read_stops_sending_and_saving() {
+        let mut app = app();
+        let before = tree_request(&app, "r1");
+        app.headers_input = tui_textarea::TextArea::new(vec!["Authorization Bearer x".into()]);
+        let why = "header line \"Authorization Bearer x\" needs a name, then ':'";
+
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(status(&app), format!("❌ Not sent: {why}"));
+        assert!(step(&mut app, ctrl('s')).is_empty());
+        assert_eq!(status(&app), format!("❌ Not saved: {why}"));
+        set_status(&mut app, "");
+        assert!(step(&mut app, ctrl('b')).is_empty());
+        assert_eq!(status(&app), format!("❌ Not saved: {why}"));
+        app.focus = Focus::UrlBar;
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(status(&app), format!("❌ Not updated: {why}"));
+        let after = tree_request(&app, "r1");
+        assert_eq!(
+            (after.url, after.headers, after.body.body_type),
+            (before.url, before.headers, before.body.body_type),
+            "nothing changed in memory"
+        );
+    }
+
+    #[test]
     fn sidebar_e_edits_url_and_q_quits() {
         let mut app = app();
         step(&mut app, ch('e'));
@@ -2976,7 +3069,33 @@ mod tests {
             ("set-cookie".to_string(), "b=\u{FFFD}".to_string()),
             ("x-other".to_string(), "c=3".to_string()),
         ];
-        assert_eq!(set_cookie_values(&headers), ["a=1"]);
+        assert_eq!(set_cookie_values(&headers), (vec!["a=1".to_string()], 1));
+    }
+
+    #[test]
+    fn cookies_the_jar_would_not_take_are_named_in_the_status_line() {
+        let mut app = app();
+        app.active_request_id = Some("r1".into());
+        let mut sent = response("{}", &["ok=1", "x=1; Domain=other.com", "y=1; Secure"]);
+        sent.headers
+            .push(("Set-Cookie".into(), "z=\u{FFFD}".into()));
+        on_ui_message(&mut app, UiMessage::RequestCompleted("r1".into(), Ok(sent)));
+        assert_eq!(
+            status(&app),
+            "🍪 Cookie not stored: Domain=other.com is not allowed for host localhost \
+             (it must be the host or a parent domain with a dot in it) (and 2 more)"
+        );
+        assert_eq!(app.cookie_jar.cookies().len(), 1);
+
+        let only_unreadable = response("{}", &["\u{FFFD}"]);
+        on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(only_unreadable)),
+        );
+        assert_eq!(
+            status(&app),
+            format!("🍪 Cookie not stored: {UNREADABLE_SET_COOKIE}")
+        );
     }
 
     #[test]
@@ -3133,26 +3252,67 @@ mod tests {
     }
 
     #[test]
-    fn headers_split_on_first_colon_and_skip_blank_keys() {
+    fn headers_split_on_first_colon_and_merge_repeats() {
         let h = parse_headers_from_ui(&lines(&[
             "Content-Type: application/json",
+            "",
             "X-Url: http://a:1",
-            ": no key",
-            "no colon",
-        ]));
-        assert_eq!(h.len(), 2);
+            "accept: a",
+            "Accept: b",
+        ]))
+        .unwrap();
+        assert_eq!(h.len(), 3);
         assert_eq!(h["Content-Type"], "application/json");
         assert_eq!(h["X-Url"], "http://a:1");
+        assert_eq!(h["accept"], "a, b");
+    }
+
+    #[test]
+    fn a_header_line_without_a_name_and_colon_is_an_error_naming_it() {
+        for line in ["Authorization Bearer x", " : no name"] {
+            let err = parse_headers_from_ui(&lines(&["A: 1", line])).unwrap_err();
+            assert_eq!(
+                err,
+                format!("header line {:?} needs a name, then ':'", line.trim())
+            );
+        }
+        assert_eq!(
+            parse_headers_from_ui(&lines(&["# X-Off: 1", "A: 1"])).unwrap(),
+            HashMap::from([("A".to_string(), "1".to_string())]),
+            "a # line is a comment"
+        );
     }
 
     #[test]
     fn env_vars_split_on_first_equals_enabled_by_default() {
-        let v = parse_env_vars_from_ui(&lines(&["a = 1", "b=x=y", "=skip", "junk"]));
+        let v = parse_env_vars_from_ui(&lines(&["a = 1", "", "# note", "b=x=y"])).unwrap();
         let got: Vec<_> = v
             .iter()
             .map(|e| (e.key.as_str(), e.value.as_str(), e.enabled))
             .collect();
         assert_eq!(got, [("a", "1", true), ("b", "x=y", true)]);
+        for junk in ["junk", "=no name"] {
+            assert_eq!(
+                parse_env_vars_from_ui(&lines(&["a=1", junk])).unwrap_err(),
+                format!("variable line {junk:?} needs a name, then '='")
+            );
+        }
+    }
+
+    #[test]
+    fn variables_with_an_unreadable_line_are_not_saved_and_the_editor_stays_open() {
+        let mut app = app();
+        app.env_popup_selected_idx = 1;
+        app.env_var_popup_open = true;
+        let before = app.environments[0].variables.clone();
+        app.env_var_input = tui_textarea::TextArea::new(vec!["a=1".into(), "junk".into()]);
+        assert!(step(&mut app, ctrl('s')).is_empty());
+        assert!(app.env_var_popup_open);
+        assert_eq!(app.environments[0].variables, before);
+        assert_eq!(
+            status(&app),
+            "❌ Not saved: variable line \"junk\" needs a name, then '='"
+        );
     }
 
     #[test]
@@ -3164,7 +3324,8 @@ mod tests {
             "t=s",
             "# private",
             "u=v",
-        ]));
+        ]))
+        .unwrap();
         let got: Vec<_> = v.iter().map(|e| (e.key.as_str(), e.private)).collect();
         assert_eq!(got, [("a", false), ("t", true), ("u", true)]);
 
@@ -3172,6 +3333,6 @@ mod tests {
         env.variables = v;
         let text = variables_text(&env);
         assert_eq!(text, ["a=1", PRIVATE_MARKER, "t=s", "u=v"]);
-        assert_eq!(parse_env_vars_from_ui(&text), env.variables);
+        assert_eq!(parse_env_vars_from_ui(&text).unwrap(), env.variables);
     }
 }

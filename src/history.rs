@@ -36,10 +36,6 @@ pub struct HistoryEntry {
 }
 
 impl HistoryKey {
-    /// The key as stored: the folders and name as JSON, then NUL. JSON escapes any NUL in
-    /// a name, so one request's key is never the start of another's, which a scan by
-    /// prefix needs: joining names by a separator would let request `b` in folder `a`
-    /// read the history of folder `a/b`.
     /// The folders and name joined by `/`, for messages; unlike [`Self::prefix`] it can
     /// be the same for two requests.
     pub fn label(&self) -> String {
@@ -51,6 +47,10 @@ impl HistoryKey {
             .join("/")
     }
 
+    /// The key as stored: the folders and name as JSON, then NUL. JSON escapes any NUL in
+    /// a name, so one request's key is never the start of another's, which a scan by
+    /// prefix needs: joining names by a separator would let request `b` in folder `a`
+    /// read the history of folder `a/b`.
     pub fn prefix(&self) -> Vec<u8> {
         let json =
             serde_json::to_string(&(&self.folders, &self.name)).expect("strings always serialize");

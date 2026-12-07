@@ -416,7 +416,8 @@ fn base_name(path: &str) -> &str {
 }
 
 /// A request read from a file, as the app edits it. Without a name it is called by its URL;
-/// the body type follows the `Content-Type` header.
+/// the body type follows the `Content-Type` header; a repeated header is merged, not
+/// dropped.
 fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
     let content_type = request
         .headers
@@ -438,7 +439,7 @@ fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         },
         url: request.url.clone(),
         method: request.method.clone(),
-        headers: request.headers.iter().cloned().collect(),
+        headers: crate::headers::merge(request.headers.iter().cloned()),
         query_params: HashMap::new(),
         body: RequestBody {
             body_type,

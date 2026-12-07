@@ -130,6 +130,27 @@ Saving changes only the values you edited; keys reqtuitui doesn't use, such as `
 
 Environments saved by earlier versions in the local database are moved to these files on first start. Every value goes to the private file, as reqtuitui can't tell which ones are secrets; move the others above the `# private` line to share them.
 
+### Headers
+
+Write one `Name: value` per line in the headers editor. Blank lines and lines starting with `#` are skipped; any other line needs a name and a `:`, or the request is not sent or saved and the status line names the line. The same goes for `KEY=value` lines in the variables editor.
+
+A header given twice, in the editor, a `.http` file or an imported command, is sent once with both values: joined by `, `, or by `; ` for `Cookie`, which HTTP treats as the same request.
+
+Header names are sent in lower case and in no fixed order. This is a limit of the HTTP library (hyper), shared with other tools built on it (xh #484); HTTP itself ignores case and order, but a server that depends on them will not work with reqtuitui.
+
+### When a request fails
+
+The status line names the step that failed, the method and the URL as sent, and every cause. For the common failures it also says, first, what is likely wrong:
+
+| Failure | Status line says |
+|---|---|
+| Host name not found | the host name could not be found (DNS) |
+| Nothing at the host and port | nothing is listening at that host and port |
+| Untrusted or self-signed certificate | the server's TLS certificate is not trusted; turn checks off for its environment (`c`) |
+| No connection within 30 seconds | no connection within 30 s |
+| Redirect loop | the server redirected too many times |
+| `Host` header on an HTTPS request answered over HTTP/2 | remove the `Host` header: the host comes from the URL (xh #493) |
+
 ### Request history
 
 Every response a request gets is kept, so you can look back at it after a restart: select the request and press **`h`**.
@@ -142,7 +163,7 @@ Every response a request gets is kept, so you can look back at it after a restar
 
 `reqtuitui` keeps a cookie jar that follows the browser rules (RFC 6265), so a cookie only goes back to the server it came from:
 
-1. **Automatic storing:** When a response has `Set-Cookie` headers, the cookies are stored with the host that set them, their `Domain`, `Path`, `Secure` flag and expiry. Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed.
+1. **Automatic storing:** When a response has `Set-Cookie` headers, the cookies are stored with the host that set them, their `Domain`, `Path`, `Secure` flag and expiry. Cookies a server deletes (`Max-Age=0` or a past `Expires`) are removed. A cookie the rules refuse (a `Domain` the host may not set, `Secure` over plain HTTP, or a malformed header) is not stored, and the status line says why.
 2. **Automatic sending:** A request gets only the cookies whose host or domain, and path, match its URL. `Secure` cookies are sent only over HTTPS, and expired cookies are never sent. A `Cookie` header you set on the request yourself wins over a jar cookie with the same name.
 3. **Viewing/Editing:** Press **`Ctrl + G`** to open the Cookie Jar. Each line is the host, then the cookie in `Set-Cookie` form:
    ```

@@ -258,25 +258,31 @@ impl CookieJar {
         self
     }
 
-    /// Store the `Set-Cookie` headers of a response from `url`.
+    /// Store the `Set-Cookie` headers of a response from `url`, returning the jar and why
+    /// each header that was not stored was rejected.
     ///
-    /// A header that can't be stored (malformed, wrong domain, Secure over
-    /// HTTP) is skipped: RFC 6265 §5.3 says to ignore such a cookie entirely.
-    /// Only a `url` that can't be parsed is an error.
+    /// A header that can't be stored (malformed, wrong domain, Secure over HTTP) is left
+    /// out of the jar, as RFC 6265 §5.3 says, but returned, so the user hears of it rather
+    /// than wondering where the cookie went. Only a `url` that can't be parsed is an error.
     pub fn store_response_cookies(
         self,
         set_cookies: &[String],
         url: &str,
         now: i64,
-    ) -> Result<Self, CookieError> {
+    ) -> Result<(Self, Vec<CookieError>), CookieError> {
         let url = Url::parse(url).map_err(|e| CookieError::InvalidUrl {
             url: url.to_string(),
             reason: e.to_string(),
         })?;
-        Ok(set_cookies
+        let (stored, rejected): (Vec<_>, Vec<_>) = set_cookies
             .iter()
-            .filter_map(|h| parse_set_cookie(h, &url, now).ok())
-            .fold(self, |jar, c| jar.store(c, now)))
+            .map(|h| parse_set_cookie(h, &url, now))
+            .partition(Result::is_ok);
+        let jar = stored
+            .into_iter()
+            .flatten()
+            .fold(self, |jar, c| jar.store(c, now));
+        Ok((jar, rejected.into_iter().filter_map(Result::err).collect()))
     }
 
     /// The `(name, value)` pairs a request to `url` should send, longest path first.
@@ -541,16 +547,19 @@ mod tests {
     }
 
     #[test]
-    fn response_cookies_skip_bad_headers_but_not_bad_urls() {
+    fn response_cookies_skip_bad_headers_but_say_why_and_fail_on_bad_urls() {
         let headers = vec![
             "good=1; Path=/".to_string(),
-            "bad; Domain=other.com".to_string(),
+            "bad=1; Domain=other.com".to_string(),
             "=novalue".to_string(),
         ];
-        let jar = CookieJar::default()
+        let (jar, rejected) = CookieJar::default()
             .store_response_cookies(&headers, "https://e.com/", NOW)
             .unwrap();
         assert_eq!(sent(&jar, "https://e.com/"), ["good=1"]);
+        let reasons: Vec<String> = rejected.iter().map(ToString::to_string).collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert!(reasons[0].starts_with("Domain=other.com is not allowed for host e.com"));
         let err = CookieJar::default()
             .store_response_cookies(&headers, "not a url", NOW)
             .unwrap_err();
