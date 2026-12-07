@@ -1,7 +1,9 @@
 //! Formats an error together with every cause behind it.
 
 use std::error::Error;
-use std::io::Write;
+use std::fmt;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// The error's message followed by each cause in its `source()` chain,
@@ -36,6 +38,43 @@ pub fn exit_code(result: Result<(), Box<dyn Error>>, stderr: &mut impl Write) ->
     // If even stderr fails, the failure exit status is all that is left to report with.
     writeln!(stderr, "reqtuitui: {}", chain(error.as_ref())).ok();
     ExitCode::FAILURE
+}
+
+/// A file operation that failed, on which path, keeping the `io::Error` as its cause.
+#[derive(Debug)]
+pub struct FileError {
+    /// What was being done, e.g. "read".
+    operation: &'static str,
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.operation,
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl Error for FileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Wraps an `io::Error` from `operation` on `path`.
+pub fn file_error(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FileError {
+    let path = path.to_path_buf();
+    move |source| FileError {
+        operation,
+        path,
+        source,
+    }
 }
 
 #[cfg(test)]
