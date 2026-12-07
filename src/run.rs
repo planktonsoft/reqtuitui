@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use crate::handler::HandlerOutcome;
 use crate::http_file;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment};
+use crate::oauth;
 use crate::parser::TemplateParser;
 use crate::variables;
 use crate::workspace;
@@ -235,7 +236,10 @@ fn undefined(request: &ApiRequest, env: Option<&Environment>) -> Option<String> 
         .chain(body)
         .find_map(|text| {
             let filled = parser.parse_string(text, env);
-            variables::placeholders(&filled).next().map(String::from)
+            // The engine fills auth tokens, and says itself when it can't.
+            variables::placeholders(&filled)
+                .find(|name| oauth::token_id(name).is_none())
+                .map(String::from)
         })
 }
 
@@ -619,6 +623,7 @@ mod tests {
 
     fn env(vars: &[(&str, &str)]) -> Environment {
         Environment {
+            auth: Default::default(),
             id: "dev".into(),
             name: "dev".into(),
             accept_invalid_certs: false,
@@ -704,6 +709,14 @@ mod tests {
                 Some(why.to_string())
             );
         }
+    }
+
+    #[test]
+    fn an_auth_token_placeholder_is_left_for_the_engine() {
+        let dev = env(&[]);
+        let req = request("http://h", "Bearer {{ $auth.token(\"api\") }}", None);
+        let ready = prepare(req, &BTreeMap::new(), &no_response, Some(&dev)).unwrap();
+        assert_eq!(ready.headers["X-A"], "Bearer {{ $auth.token(\"api\") }}");
     }
 
     #[test]

@@ -490,6 +490,7 @@ mod tests {
                         private: false,
                     }],
                     accept_invalid_certs: false,
+                    auth: Default::default(),
                 })
                 .unwrap();
         }

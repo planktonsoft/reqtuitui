@@ -2,10 +2,12 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Flex, Layout, Position, Rect},
     style::{Color, Modifier, Style},
+    text::Line,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
 
-use crate::app::{App, Focus, NodeType};
+use crate::app::{App, AuthTarget, Focus, NodeType};
+use crate::auth;
 use crate::history;
 use crate::models::{ApiRequest, Environment};
 
@@ -63,6 +65,10 @@ const POPUPS: &[Popup] = &[
     (
         |app| app.pending_delete.is_some(),
         |f, app| render_delete_popup(f, app),
+    ),
+    (
+        |app| app.auth_form.is_some(),
+        |f, app| render_auth_popup(f, app),
     ),
 ];
 
@@ -309,6 +315,80 @@ fn render_delete_popup(f: &mut Frame, app: &App) {
         .wrap(Wrap { trim: true })
         .block(block);
     f.render_widget(paragraph, area);
+}
+
+/// The auth popup's rows: the kind, each field (a password as dots), the environment's
+/// config ids for OAuth2, and the keys. The row with the cursor is yellow.
+fn auth_lines(form: &crate::app::AuthForm, label_width: usize) -> Vec<Line<'static>> {
+    let mark = |row: usize| match form.row == row {
+        true => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+        false => Style::default(),
+    };
+    let hint = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![Line::styled(
+        format!("{:<label_width$}◀ {} ▶", "Type", form.kind.name()),
+        mark(0),
+    )];
+    for (i, (label, field)) in form.kind.fields().iter().zip(&form.fields).enumerate() {
+        let value = match *label {
+            "Password" => "•".repeat(field.value().chars().count()),
+            _ => field.value().to_string(),
+        };
+        lines.push(Line::styled(
+            format!("{label:<label_width$}{value}"),
+            mark(i + 1),
+        ));
+    }
+    if form.kind == auth::Kind::OAuth2 {
+        let configs = match form.configs.is_empty() {
+            true => "none in the active environment (Security.Auth)".to_string(),
+            false => form.configs.join(", "),
+        };
+        lines.push(Line::styled(format!("Configs: {configs}"), hint));
+    }
+    lines.push(Line::styled(
+        "↑↓ move · ←→ type · Enter set · Esc cancel",
+        hint,
+    ));
+    lines
+}
+
+/// The auth popup: the kind on the first row, then its fields, the row with the cursor in
+/// yellow. A password shows as dots. For OAuth2 the environment's config ids are listed.
+fn render_auth_popup(f: &mut Frame, app: &App) {
+    let Some(form) = &app.auth_form else {
+        return;
+    };
+    let title = match &form.target {
+        AuthTarget::Request => " Auth for this request ".to_string(),
+        AuthTarget::Folder { name, .. } => format!(" Auth for every request in \"{name}\" "),
+    };
+    let label_width = 16;
+    let lines = auth_lines(form, label_width);
+    let width = f.area().width.min(64);
+    let height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let [area] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(f.area());
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(area);
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    if let Some(field) = form.row.checked_sub(1).and_then(|i| form.fields.get(i)) {
+        f.set_cursor_position(Position {
+            x: area.x + 1 + label_width as u16 + field.visual_cursor() as u16,
+            y: area.y + 1 + form.row as u16,
+        });
+    }
 }
 
 fn render_rename_popup(f: &mut Frame, app: &App) {
@@ -889,6 +969,7 @@ mod tests {
 
     fn environment(name: &str, accept_invalid_certs: bool) -> Environment {
         Environment {
+            auth: Default::default(),
             id: format!("e-{name}"),
             name: name.to_string(),
             variables: vec![],
@@ -912,6 +993,87 @@ mod tests {
             env_list_label(&environment("Dev", true)),
             "Dev 🔓 certificate checks off"
         );
+    }
+
+    #[test]
+    fn the_auth_popup_shows_the_kind_its_fields_and_hides_a_password() {
+        use crate::app::{AuthForm, fields};
+        let form = |target, kind: auth::Kind, values: &[&str], configs: &[&str]| {
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            Some(AuthForm {
+                target,
+                kind,
+                fields: fields(kind, &values),
+                row: 2,
+                configs: configs.iter().map(|c| c.to_string()).collect(),
+            })
+        };
+        let mut app = sample_app();
+        app.auth_form = form(
+            AuthTarget::Request,
+            auth::Kind::Basic,
+            &["ada", "s3cret"],
+            &[],
+        );
+        let screen = draw(&mut app);
+        assert!(screen.contains(" Auth for this request "), "{screen}");
+        assert!(screen.contains("◀ Basic ▶"), "{screen}");
+        assert!(screen.contains("User            ada"), "{screen}");
+        assert!(screen.contains("Password        ••••••"), "{screen}");
+        assert!(!screen.contains("s3cret"), "{screen}");
+
+        let folder = AuthTarget::Folder {
+            id: "f1".into(),
+            name: "Admin".into(),
+        };
+        app.auth_form = form(
+            folder.clone(),
+            auth::Kind::OAuth2,
+            &["api"],
+            &["api", "other"],
+        );
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains(" Auth for every request in \"Admin\" "),
+            "{screen}"
+        );
+        assert!(screen.contains("Configs: api, other"), "{screen}");
+        app.auth_form = form(folder, auth::Kind::OAuth2, &[""], &[]);
+        assert!(draw(&mut app).contains("Configs: none in the active environment (Security.Auth)"));
+    }
+
+    #[test]
+    fn the_auth_popup_marks_the_row_with_the_cursor_and_puts_the_cursor_in_its_field() {
+        use crate::app::{AuthForm, fields};
+        let mut app = sample_app();
+        let values = vec!["ada".to_string(), "pw".to_string()];
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for row in 0..3 {
+            app.auth_form = Some(AuthForm {
+                target: AuthTarget::Request,
+                kind: auth::Kind::Basic,
+                fields: fields(auth::Kind::Basic, &values),
+                row,
+                configs: vec![],
+            });
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            // The popup is 64 wide and 6 high, centred: its first text row is 18, column 29.
+            let (left, top) = ((120 - 64) / 2 + 1, (40 - 6) / 2 + 1);
+            let yellow: Vec<u16> = (0..3)
+                .filter(|r| buf[(left, top + r)].fg == Color::Yellow)
+                .collect();
+            assert_eq!(yellow, [row as u16], "row {row}");
+            let cursor = terminal.get_cursor_position().unwrap();
+            match row {
+                0 => {}
+                _ => assert_eq!(
+                    (cursor.x, cursor.y),
+                    (left + 16 + values[row - 1].len() as u16, top + row as u16),
+                    "row {row}"
+                ),
+            }
+        }
     }
 
     /// The status bar's text and background, as drawn. It runs along the bottom of the main

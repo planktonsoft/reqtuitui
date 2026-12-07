@@ -254,6 +254,7 @@ fn all_private(envs: Vec<Environment>) -> Vec<Environment> {
 
 fn local_dev() -> Environment {
     Environment {
+        auth: Default::default(),
         accept_invalid_certs: false,
         id: "Local Dev".into(),
         name: "Local Dev".into(),
@@ -877,6 +878,7 @@ mod tests {
 
     fn old_environment(name: &str, accept_invalid_certs: bool) -> Environment {
         Environment {
+            auth: Default::default(),
             id: format!("uuid-{name}"),
             name: name.into(),
             variables: vec![EnvVariable {
@@ -1206,6 +1208,7 @@ mod tests {
         request.url = "{{base}}/a".into();
         let env = crate::models::Environment {
             accept_invalid_certs: true,
+            auth: Default::default(),
             id: "e".into(),
             name: "Dev".into(),
             variables: vec![crate::models::EnvVariable {
