@@ -398,10 +398,14 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
-    // 1. Split off the bottom line for the Status Bar first
+    // 1. Split off the bottom rows for the Status Bar first, as many as its message needs.
+    let status = status_bar(app);
     let main_and_status = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(status_rows(&status, area.width)),
+        ])
         .split(area);
 
     let main_area = main_and_status[0];
@@ -416,7 +420,19 @@ fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
             NodeType::Folder { .. } => render_folder_panel(f, &active_node.name, main_area),
         }
     }
-    f.render_widget(status_bar(app), status_area);
+    f.render_widget(status, status_area);
+}
+
+/// The most rows the status bar grows to: enough for an error with its reason and causes,
+/// while the panels above stay usable.
+const MAX_STATUS_ROWS: u16 = 4;
+
+/// The rows `bar` needs at `width`, from one to [`MAX_STATUS_ROWS`]: one row cut long
+/// messages off, hiding the advice and causes at their end.
+fn status_rows(bar: &Paragraph, width: u16) -> u16 {
+    u16::try_from(bar.line_count(width))
+        .unwrap_or(MAX_STATUS_ROWS)
+        .clamp(1, MAX_STATUS_ROWS)
 }
 
 /// One row of the environment list: its name, marked when certificate checks are off.
@@ -453,7 +469,9 @@ fn status_bar(app: &App) -> Paragraph<'static> {
         Some(env) => (cert_warning(&env.name, message), Color::Red),
         None => (message.to_string(), Color::Blue),
     };
-    Paragraph::new(text).style(Style::default().bg(background).fg(Color::White))
+    Paragraph::new(text)
+        .style(Style::default().bg(background).fg(Color::White))
+        .wrap(Wrap { trim: false })
 }
 
 /// Yellow border for the focused pane, default otherwise.
@@ -921,6 +939,32 @@ mod tests {
             );
             assert_eq!(bg, Color::Blue);
         }
+    }
+
+    #[test]
+    fn a_long_status_message_wraps_onto_more_rows_up_to_a_limit() {
+        let mut app = sample_app();
+        app.status_message = Some("short".to_string());
+        assert!(
+            draw(&mut app)
+                .lines()
+                .last()
+                .unwrap()
+                .trim_end()
+                .ends_with("short")
+        );
+
+        let long = format!("❌ Request failed: {} the end", "cause ".repeat(30));
+        app.status_message = Some(long);
+        let screen = draw(&mut app);
+        assert!(screen.contains("the end"), "the whole message is shown");
+        let width = 90; // the main panel: 75% of the test screen's 120 columns
+        let bar = status_bar(&app);
+        assert_eq!(status_rows(&bar, width), 3);
+        assert_eq!(status_rows(&status_bar(&sample_app()), width), 1);
+
+        app.status_message = Some("word ".repeat(200));
+        assert_eq!(status_rows(&status_bar(&app), width), MAX_STATUS_ROWS);
     }
 
     #[test]
