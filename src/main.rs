@@ -10,6 +10,7 @@ mod headers;
 mod history;
 mod history_store;
 mod http_file;
+mod import_cli;
 mod importer;
 mod input;
 mod json_filter;
@@ -17,6 +18,7 @@ mod json_tree;
 mod models;
 mod oauth;
 mod parser;
+mod postman;
 mod response_viewer;
 mod run;
 mod run_cli;
@@ -31,6 +33,8 @@ mod workspace;
 mod workspace_dir;
 
 use std::io;
+use std::path::Path;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use crossterm::event;
@@ -49,13 +53,26 @@ const WORKSPACE_ROOT: &str = "http";
 const TICK: Duration = Duration::from_millis(50);
 
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
+async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `reqtuitui run ...` runs requests for CI, with no terminal UI.
-    if args.first().map(String::as_str) == Some("run") {
-        return run_cli::main(&args[1..]).await;
+    if let Some(code) = subcommand(&args).await {
+        return code;
     }
     errors::exit_code(run().await, &mut io::stderr())
+}
+
+/// The exit status of the command `args` name, if it is one that runs without the terminal
+/// UI: `run` sends requests for CI, `import` imports a Postman collection into ./http.
+async fn subcommand(args: &[String]) -> Option<ExitCode> {
+    let places = import_cli::Places {
+        root: Path::new(WORKSPACE_ROOT),
+        db: Path::new(DB_PATH),
+    };
+    match args.split_first() {
+        Some((first, rest)) if first == "run" => Some(run_cli::main(rest).await),
+        Some((first, rest)) if first == "import" => Some(import_cli::main(rest, &places)),
+        _ => None,
+    }
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -129,4 +146,27 @@ fn copy_to_clipboard(text: String) -> Result<(), String> {
     arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.set_text(text))
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn run_and_import_are_commands_and_anything_else_starts_the_app() {
+        assert_eq!(
+            subcommand(&words(&["run", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["import", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(subcommand(&words(&[])).await, None);
+        assert_eq!(subcommand(&words(&["runner"])).await, None);
+    }
 }
