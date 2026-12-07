@@ -9,9 +9,11 @@ use reqwest::{
     header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue},
 };
 
+use crate::auth;
 use crate::cookies::{CookieJar, cookie_header, unix_now};
 use crate::errors;
-use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod};
+use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, RequestBody};
+use crate::oauth::{self, ClientCredentials, Token};
 use crate::parser::TemplateParser;
 
 pub struct HttpManager {
@@ -20,6 +22,8 @@ pub struct HttpManager {
     /// Accepts any certificate; used only for environments with `accept_invalid_certs`.
     unverified: Client,
     parser: TemplateParser,
+    /// OAuth2 access tokens by the config they were fetched for, kept until the app quits.
+    tokens: tokio::sync::Mutex<HashMap<ClientCredentials, Token>>,
 }
 
 fn map_method(method: HttpMethod) -> Method {
@@ -71,6 +75,7 @@ fn build_headers(
             continue;
         }
         let value = parser.parse_string(&v, active_env);
+        let value = auth::sent_header(&name, value);
         let invalid = |source: BoxError| InvalidHeader {
             name: name.clone(),
             source,
@@ -214,6 +219,10 @@ pub enum RequestStage {
     Header {
         name: String,
     },
+    /// Getting the access token of the auth config `id`.
+    Token {
+        id: String,
+    },
     /// Sending, with a plain-words reason for a well-known failure.
     Send {
         hint: Option<&'static str>,
@@ -239,6 +248,9 @@ impl std::fmt::Display for RequestError {
         match &self.stage {
             RequestStage::Header { name } => {
                 write!(f, "header {name:?} of {method} {url}: {source}")
+            }
+            RequestStage::Token { id } => {
+                write!(f, "auth token {id:?} for {method} {url}: {source}")
             }
             RequestStage::Send { hint: None } => write!(f, "send {method} {url}: {source}"),
             RequestStage::Send { hint: Some(hint) } => {
@@ -282,6 +294,7 @@ impl HttpManager {
             verified: build_client(false)?,
             unverified: build_client(true)?,
             parser: TemplateParser::new(),
+            tokens: Default::default(),
         })
     }
 
@@ -294,6 +307,81 @@ impl HttpManager {
         }
     }
 
+    /// `req` with each `{{$auth.token("id")}}` filled with an access token for the config
+    /// `id` of `env`, fetched or reused.
+    async fn with_tokens(
+        &self,
+        req: ApiRequest,
+        env: Option<&Environment>,
+    ) -> Result<ApiRequest, RequestError> {
+        let mut tokens = HashMap::new();
+        for id in oauth::token_ids(&req) {
+            let token = self.token_for(&id, env).await.map_err(|why| RequestError {
+                stage: RequestStage::Token { id: id.clone() },
+                method: map_method(req.method.clone()),
+                url: self.parser.parse_string(&req.url, env),
+                source: why.into(),
+            })?;
+            tokens.insert(id, token);
+        }
+        Ok(oauth::with_tokens(req, &tokens))
+    }
+
+    /// The access token for the auth config `id` of `env`.
+    async fn token_for(&self, id: &str, env: Option<&Environment>) -> Result<String, String> {
+        let env = env.ok_or("no environment is active, and auth configs live in one")?;
+        let fill = |text: &str| self.parser.parse_string(text, Some(env));
+        let config = oauth::config(&env.auth, id, &fill)?;
+        let mut tokens = self.tokens.lock().await;
+        let now = unix_now();
+        if let Some(token) = tokens.get(&config).filter(|t| oauth::usable(t, now)) {
+            return Ok(token.access_token.clone());
+        }
+        let token = self.fetch_token(&config, env).await?;
+        let access_token = token.access_token.clone();
+        tokens.insert(config, token);
+        Ok(access_token)
+    }
+
+    /// Asks `config`'s token URL for a new token.
+    async fn fetch_token(
+        &self,
+        config: &ClientCredentials,
+        env: &Environment,
+    ) -> Result<Token, String> {
+        let request = oauth::token_request(config);
+        let failed = |why: String| format!("POST {}: {why}", request.url);
+        let headers = request.headers.iter().fold(
+            self.client(Some(env)).post(&request.url),
+            |builder, (name, value)| builder.header(name, value),
+        );
+        let response = headers
+            .body(request.body.clone())
+            .send()
+            .await
+            .map_err(|e| failed(errors::chain(&e)))?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| failed(errors::chain(&e)))?;
+        oauth::token(status, &body, unix_now()).map_err(failed)
+    }
+
+    /// `builder` with `body`'s content, `{{variables}}` filled from `active_env`, unless its
+    /// type is None: switching type keeps the old content, which None must not send.
+    fn with_body(
+        &self,
+        builder: reqwest::RequestBuilder,
+        body: RequestBody,
+        active_env: Option<&Environment>,
+    ) -> reqwest::RequestBuilder {
+        match (body.body_type, body.content) {
+            (BodyType::None, _) | (_, None) => builder,
+            (_, Some(raw)) => builder.body(self.parser.parse_string(&raw, active_env)),
+        }
+    }
+
     /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
     /// `cookie_jar` that belong to the resolved URL.
     pub async fn execute(
@@ -303,6 +391,7 @@ impl HttpManager {
         cookie_jar: &CookieJar,
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
+        let req_data = self.with_tokens(req_data, active_env).await?;
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
         let method = map_method(req_data.method);
         let error = |stage, source: BoxError| RequestError {
@@ -324,17 +413,11 @@ impl HttpManager {
         }
         let host_over_https = host_over_https(&parsed_url, &headers);
 
-        let mut request_builder = self
+        let request_builder = self
             .client(active_env)
             .request(method.clone(), &parsed_url)
             .headers(headers);
-
-        if req_data.body.body_type != BodyType::None
-            && let Some(raw_body) = req_data.body.content
-        {
-            let parsed_body = self.parser.parse_string(&raw_body, active_env);
-            request_builder = request_builder.body(parsed_body);
-        }
+        let request_builder = self.with_body(request_builder, req_data.body, active_env);
 
         let response = request_builder.send().await.map_err(|e| {
             let failure = SendFailure {
@@ -407,6 +490,33 @@ mod tests {
             Some("application/x-www-form-urlencoded")
         );
         assert_eq!(default_content_type(&BodyType::None), None);
+    }
+
+    #[test]
+    fn basic_auth_in_plain_words_is_sent_encoded() {
+        let raw = HashMap::from([
+            ("authorization".to_string(), "Basic {{user}} pw".to_string()),
+            ("X-Note".to_string(), "Basic a b".to_string()),
+        ]);
+        let env = Environment {
+            id: "e".into(),
+            name: "e".into(),
+            variables: vec![crate::models::EnvVariable {
+                key: "user".into(),
+                value: "ada".into(),
+                enabled: true,
+                private: false,
+            }],
+            accept_invalid_certs: false,
+            auth: Default::default(),
+        };
+        let headers =
+            build_headers(raw, &BodyType::None, &TemplateParser::new(), Some(&env)).unwrap();
+        assert_eq!(headers["authorization"], "Basic YWRhOnB3");
+        assert_eq!(
+            headers["x-note"], "Basic a b",
+            "only Authorization is encoded"
+        );
     }
 
     #[test]
@@ -519,6 +629,7 @@ mod tests {
 
     fn environment(accept_invalid_certs: bool) -> Environment {
         Environment {
+            auth: Default::default(),
             id: "e".into(),
             name: "Dev".into(),
             variables: vec![],
@@ -740,6 +851,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let head_end = loop {
                 let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading the request head");
                 received.extend_from_slice(&buf[..n]);
                 if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
                     break at + 4;
@@ -752,6 +864,7 @@ mod tests {
                 .map_or(0, |v| v.trim().parse().unwrap());
             while received.len() < head_end + length {
                 let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading the request body");
                 received.extend_from_slice(&buf[..n]);
             }
             let body = &received[head_end..head_end + length];
@@ -779,7 +892,7 @@ mod tests {
                 .execute(req, None, &CookieJar::default())
                 .await
                 .unwrap();
-            assert_eq!(resp.body, sent, "{:?}", req_type);
+            assert_eq!(resp.body, sent, "{req_type}");
         }
     }
 
@@ -936,6 +1049,197 @@ mod tests {
         assert!(
             err.to_string()
                 .starts_with(&format!("read body of GET {url} (status 200): "))
+        );
+    }
+
+    /// A server for OAuth2 tests: `POST /token` answers `token_status` with
+    /// `{"access_token":"tok-N","expires_in":expires_in}` (N counts fetches) and records
+    /// each token request; any other path answers with the `Authorization` it was sent.
+    async fn token_server(
+        token_status: u16,
+        expires_in: i64,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fetches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = fetches.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let request = read_request(&mut socket).await;
+                let header = |name: &str| {
+                    request
+                        .lines()
+                        .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let (status, body) = if request.starts_with("POST /token ") {
+                    let mut fetches = seen.lock().unwrap();
+                    let form = request.split("\r\n\r\n").nth(1).unwrap_or("");
+                    fetches.push(format!("{} | {form}", header("authorization")));
+                    let body = match token_status {
+                        200 => format!(
+                            r#"{{"access_token":"tok-{}","expires_in":{expires_in}}}"#,
+                            fetches.len()
+                        ),
+                        _ => r#"{"error":"invalid_client"}"#.to_string(),
+                    };
+                    (token_status, body)
+                } else {
+                    (200, header("authorization"))
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (addr, fetches)
+    }
+
+    /// One whole HTTP request: headers, then as much body as `Content-Length` says, which
+    /// may come in a later packet.
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = vec![];
+        let mut chunk = [0; 4096];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            bytes.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let length = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0);
+            if n == 0 || body.len() >= length {
+                return text;
+            }
+        }
+    }
+
+    fn oauth_env(addr: std::net::SocketAddr) -> Environment {
+        let config = serde_json::json!({
+            "Type": "OAuth2",
+            "Grant Type": "Client Credentials",
+            "Token URL": "{{idp}}/token",
+            "Client ID": "app",
+            "Client Secret": "{{secret}}",
+        });
+        let var = |key: &str, value: String| crate::models::EnvVariable {
+            key: key.into(),
+            value,
+            enabled: true,
+            private: false,
+        };
+        Environment {
+            id: "dev".into(),
+            name: "dev".into(),
+            variables: vec![
+                var("idp", format!("http://{addr}")),
+                var("secret", "s".into()),
+            ],
+            accept_invalid_certs: false,
+            auth: crate::models::AuthConfigs::from([(
+                "api".to_string(),
+                config.as_object().unwrap().clone(),
+            )]),
+        }
+    }
+
+    fn with_token(url: String) -> ApiRequest {
+        let mut req = get_request(url);
+        req.headers.insert(
+            "Authorization".into(),
+            r#"Bearer {{$auth.token("api")}}"#.into(),
+        );
+        req
+    }
+
+    #[tokio::test]
+    async fn an_oauth_token_is_fetched_once_and_reused_until_it_expires() {
+        let (addr, fetches) = token_server(200, 3600).await;
+        let manager = HttpManager::new().unwrap();
+        let env = oauth_env(addr);
+        let jar = CookieJar::default();
+        for _ in 0..2 {
+            let response = manager
+                .execute(with_token(format!("http://{addr}/api")), Some(&env), &jar)
+                .await
+                .unwrap();
+            assert_eq!(response.body, "Bearer tok-1");
+        }
+        assert_eq!(
+            *fetches.lock().unwrap(),
+            ["Basic YXBwOnM= | grant_type=client_credentials"]
+        );
+
+        // A token that expires within the margin is fetched again for each request.
+        let (addr, fetches) = token_server(200, oauth::EXPIRY_MARGIN).await;
+        let env = oauth_env(addr);
+        for want in ["Bearer tok-1", "Bearer tok-2"] {
+            let response = manager
+                .execute(with_token(format!("http://{addr}/api")), Some(&env), &jar)
+                .await
+                .unwrap();
+            assert_eq!(response.body, want);
+        }
+        assert_eq!(fetches.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_had_stops_the_request() {
+        let (addr, _) = token_server(401, 0).await;
+        let manager = HttpManager::new().unwrap();
+        let url = format!("http://{addr}/api");
+        let jar = CookieJar::default();
+        let err = manager
+            .execute(with_token(url.clone()), Some(&oauth_env(addr)), &jar)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::errors::chain(&err),
+            format!(
+                r#"auth token "api" for GET {url}: POST http://{addr}/token: the token endpoint answered 401: invalid_client"#
+            )
+        );
+        let err = manager
+            .execute(with_token(url.clone()), None, &jar)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                r#"auth token "api" for GET {url}: no environment is active, and auth configs live in one"#
+            )
+        );
+        let unreachable = manager
+            .execute(
+                with_token(url.clone()),
+                Some(&oauth_env("127.0.0.1:1".parse().unwrap())),
+                &jar,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            unreachable
+                .to_string()
+                .starts_with(r#"auth token "api" for GET "#),
+            "{unreachable}"
+        );
+        assert!(
+            crate::errors::chain(&unreachable).contains("POST http://127.0.0.1:1/token: "),
+            "{unreachable}"
         );
     }
 }

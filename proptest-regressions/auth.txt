@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 93a2b8fd490b1de198206caeb99e43adf51b5fad7f3662dafaa598f02554c275 # shrinks to user = "a", password = "0 A"
+cc acc79ed15f47069f5f6129f0ef0a31ee5353d4914182766685311e0b3b409570 # shrinks to auth = Basic { user: "a", password: "" }

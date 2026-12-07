@@ -11,8 +11,10 @@ use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
 use crate::app::{
-    App, CurrentScreen, Focus, HistoryList, NodeType, PendingDelete, UiMessage, VisibleNode,
+    App, AuthForm, AuthTarget, CurrentScreen, Focus, HistoryList, NodeType, PendingDelete,
+    UiMessage, VisibleNode,
 };
+use crate::auth;
 use crate::cookies::{CookieError, CookieJar};
 use crate::curl_export;
 use crate::errors;
@@ -247,6 +249,11 @@ const POPUPS: &[Popup] = &[
         Some(PasteInto::Line(TextLine::Filter)),
     ),
     (|app| app.history_list.is_some(), history_key, None),
+    (
+        |app| app.auth_form.is_some(),
+        auth_form_key,
+        Some(PasteInto::Line(TextLine::AuthField)),
+    ),
     (|app| app.pending_delete.is_some(), confirm_delete_key, None),
 ];
 
@@ -380,6 +387,8 @@ enum TextBox {
 /// The one-line fields.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TextLine {
+    /// The auth popup's field with the cursor.
+    AuthField,
     NewEnvironment,
     Rename,
     Filter,
@@ -437,6 +446,7 @@ fn text_area<'t, 'a>(
 /// The one-line field; `None` for the filter line once it has closed.
 fn text_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_input::Input> {
     match line {
+        TextLine::AuthField => app.auth_form.as_mut()?.field_mut(),
         TextLine::NewEnvironment => Some(&mut app.new_env_input),
         TextLine::Rename => Some(&mut app.rename_input),
         TextLine::Url => Some(&mut app.url_input),
@@ -595,6 +605,7 @@ fn add_new_environment(app: &mut App) -> Vec<Effect> {
     }
     app.new_env_popup_open = false;
     let env = Environment {
+        auth: Default::default(),
         accept_invalid_certs: false,
         id: name.clone(),
         name,
@@ -1025,9 +1036,110 @@ fn sidebar_letter(app: &mut App, c: char) -> Vec<Effect> {
         'k' => select_previous(app),
         'e' => app.focus = Focus::UrlBar,
         'h' | 'y' | 'Y' => return selected_request_letter(app, c),
+        'a' => open_auth_form(app),
         _ => {}
     }
     vec![]
+}
+
+/// Opens the auth popup on the selected node: a request's auth as its headers editor has
+/// it, or the auth all of a folder's requests share.
+fn open_auth_form(app: &mut App) {
+    let Some(node) = selected_node(app) else {
+        return set_status(app, "🔑 Select a request or folder to set its auth.");
+    };
+    let (target, current) = match node.node_type {
+        NodeType::Request(_) => match parse_headers_from_ui(app.headers_input.lines()) {
+            Ok(headers) => (
+                AuthTarget::Request,
+                auth::header_of(&headers).map(str::to_string),
+            ),
+            Err(e) => return set_status(app, format!("❌ Can't set auth: {e}")),
+        },
+        NodeType::Folder { .. } => (
+            AuthTarget::Folder {
+                id: node.id.clone(),
+                name: node.name.clone(),
+            },
+            app.folder_auth(&node.id),
+        ),
+    };
+    let auth = auth::Auth::read(current.as_deref()).unwrap_or_else(|| {
+        set_status(
+            app,
+            "❗ Its Authorization isn't Bearer, Basic or OAuth2; Enter replaces it.",
+        );
+        auth::Auth::None
+    });
+    let configs = app
+        .active_env_idx
+        .map(|i| app.environments[i].auth.keys().cloned().collect())
+        .unwrap_or_default();
+    app.auth_form = Some(AuthForm {
+        target,
+        kind: auth.kind(),
+        fields: crate::app::fields(auth.kind(), &auth.values()),
+        row: 0,
+        configs,
+    });
+}
+
+/// Keys in the auth popup: `Up`/`Down` move between the kind and the fields, `Left`/`Right`
+/// on the kind change it, typing edits a field, `Enter` sets the auth, `Esc` closes.
+fn auth_form_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    let Some(form) = app.auth_form.as_mut() else {
+        return vec![];
+    };
+    match key.code {
+        KeyCode::Esc => app.auth_form = None,
+        KeyCode::Enter => return set_auth(app),
+        _ => edit_auth_form(form, key),
+    }
+    vec![]
+}
+
+/// A key that moves in or edits the auth popup: rows, the kind, or the field's text.
+fn edit_auth_form(form: &mut AuthForm, key: KeyEvent) {
+    match (key.code, form.row) {
+        (KeyCode::Up, _) => form.row = form.row.saturating_sub(1),
+        (KeyCode::Down, _) => form.row = (form.row + 1).min(form.fields.len()),
+        (KeyCode::Left, 0) => form.set_kind(form.kind.stepped(-1)),
+        (KeyCode::Right, 0) => form.set_kind(form.kind.stepped(1)),
+        _ => type_in_field(form, key),
+    }
+}
+
+/// A key typed into the auth popup's field with the cursor; on the kind row, nothing.
+fn type_in_field(form: &mut AuthForm, key: KeyEvent) {
+    if let Some(field) = form.field_mut() {
+        field.handle_event(&Event::Key(key));
+    }
+}
+
+/// Sets the popup's auth on its target: in the headers editor for a request, or in every
+/// request of a folder, saved at once.
+fn set_auth(app: &mut App) -> Vec<Effect> {
+    let Some(form) = app.auth_form.take() else {
+        return vec![];
+    };
+    let value = form.auth().header();
+    match form.target {
+        AuthTarget::Request => {
+            let lines = auth::with_header_line(app.headers_input.lines(), value.as_deref());
+            app.headers_input = tui_textarea::TextArea::new(lines);
+            set_status(app, "🔑 Auth set in the headers; Ctrl+S saves the request.");
+            vec![]
+        }
+        AuthTarget::Folder { id, name } => {
+            let count = app.set_folder_auth(&id, value.as_deref());
+            app.sync_ui_to_selected_node();
+            vec![Effect::report(
+                Io::SaveCollection,
+                format!("🔑 Auth set on the {count} request(s) in folder \"{name}\"."),
+                "❌ Failed to save auth: ",
+            )]
+        }
+    }
 }
 
 /// The sidebar letters that act on the selected request: its history, or a copy as curl.
@@ -1035,7 +1147,8 @@ fn selected_request_letter(app: &mut App, c: char) -> Vec<Effect> {
     match c {
         'y' => copy_as_curl(app, Values::Kept),
         'Y' => copy_as_curl(app, Values::Filled),
-        _ => open_history(app),
+        'h' => open_history(app),
+        _ => vec![],
     }
 }
 
@@ -1607,6 +1720,7 @@ mod tests {
 
     fn env(name: &str) -> Environment {
         Environment {
+            auth: Default::default(),
             accept_invalid_certs: false,
             id: format!("e-{name}"),
             name: name.to_string(),
@@ -3461,6 +3575,171 @@ mod tests {
         assert_eq!(req.url, "{{base}}/5?t=x", "the environment fills the rest");
         assert_eq!(req.headers["X-Tag"], "t");
         assert_eq!(req.body.content.as_deref(), Some("{\"t\": \"x\"}"));
+    }
+
+    fn auth_row(app: &App) -> (auth::Kind, Vec<String>, usize) {
+        let form = app.auth_form.as_ref().expect("the auth popup is open");
+        let values = form.fields.iter().map(|f| f.value().to_string()).collect();
+        (form.kind, values, form.row)
+    }
+
+    #[test]
+    fn a_sets_bearer_auth_in_the_requests_headers_editor() {
+        let mut app = app();
+        app.headers_input = TextArea::from(["Accept: */*", "authorization: Bearer old"]);
+        step(&mut app, ch('a'));
+        assert_eq!(auth_row(&app), (auth::Kind::Bearer, vec!["old".into()], 0));
+        step(&mut app, key(KeyCode::Down));
+        for _ in 0..3 {
+            step(&mut app, key(KeyCode::Backspace));
+        }
+        type_text(&mut app, "{{tok");
+        paste_text(&mut app, "en}}");
+        step(&mut app, key(KeyCode::Down));
+        assert_eq!(auth_row(&app).2, 1, "the cursor stops at the last field");
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert!(app.auth_form.is_none());
+        assert_eq!(
+            app.headers_input.lines(),
+            ["Accept: */*", "Authorization: Bearer {{token}}"]
+        );
+        assert_eq!(
+            status(&app),
+            "🔑 Auth set in the headers; Ctrl+S saves the request."
+        );
+        assert_eq!(
+            auth::header_of(&tree_request(&app, "r1").headers),
+            None,
+            "the tree changes only when the request is saved"
+        );
+    }
+
+    #[test]
+    fn left_and_right_change_the_kind_and_oauth2_starts_at_the_first_config() {
+        let mut app = app();
+        app.environments[1]
+            .auth
+            .insert("api".into(), serde_json::Map::new());
+        app.active_env_idx = Some(1);
+        step(&mut app, ch('a'));
+        assert_eq!(auth_row(&app), (auth::Kind::None, vec![], 0));
+        step(&mut app, key(KeyCode::Down));
+        assert_eq!(auth_row(&app).2, 0, "None has no fields");
+        step(&mut app, key(KeyCode::Left));
+        assert_eq!(auth_row(&app), (auth::Kind::OAuth2, vec!["api".into()], 0));
+        step(&mut app, key(KeyCode::Right));
+        step(&mut app, key(KeyCode::Right));
+        step(&mut app, key(KeyCode::Right));
+        assert_eq!(
+            auth_row(&app),
+            (auth::Kind::Basic, vec![String::new(), String::new()], 0)
+        );
+        step(&mut app, key(KeyCode::Down));
+        type_text(&mut app, "ada");
+        step(&mut app, key(KeyCode::Down));
+        type_text(&mut app, "pw");
+        step(&mut app, key(KeyCode::Left));
+        assert_eq!(
+            auth_row(&app).0,
+            auth::Kind::Basic,
+            "Left in a field moves its cursor"
+        );
+        step(&mut app, key(KeyCode::Up));
+        step(&mut app, key(KeyCode::Up));
+        step(&mut app, key(KeyCode::Up));
+        assert_eq!(auth_row(&app).2, 0);
+        step(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            app.headers_input.lines(),
+            ["Accept: */*", "Authorization: Basic ada pw"]
+        );
+    }
+
+    #[test]
+    fn esc_closes_the_auth_popup_and_none_removes_the_header() {
+        let mut app = app();
+        app.headers_input = TextArea::from(["Authorization: Bearer t", "Accept: */*"]);
+        step(&mut app, ch('a'));
+        step(&mut app, key(KeyCode::Esc));
+        assert!(app.auth_form.is_none());
+        assert_eq!(app.headers_input.lines()[0], "Authorization: Bearer t");
+        step(&mut app, ch('a'));
+        step(&mut app, key(KeyCode::Left));
+        step(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.headers_input.lines(), ["Accept: */*"]);
+    }
+
+    #[test]
+    fn a_header_the_popup_cannot_show_or_read_is_said() {
+        let mut digest = app();
+        digest.headers_input = TextArea::from(["Authorization: Digest x"]);
+        step(&mut digest, ch('a'));
+        assert_eq!(auth_row(&digest).0, auth::Kind::None);
+        assert_eq!(
+            status(&digest),
+            "❗ Its Authorization isn't Bearer, Basic or OAuth2; Enter replaces it."
+        );
+        let mut bad = app();
+        bad.headers_input = TextArea::from(["no colon"]);
+        step(&mut bad, ch('a'));
+        assert!(bad.auth_form.is_none());
+        assert!(
+            status(&bad).starts_with("❌ Can't set auth: header line"),
+            "{}",
+            status(&bad)
+        );
+        let mut empty = empty_app();
+        step(&mut empty, ch('a'));
+        assert!(empty.auth_form.is_none());
+        assert_eq!(
+            status(&empty),
+            "🔑 Select a request or folder to set its auth."
+        );
+    }
+
+    #[test]
+    fn auth_on_a_folder_goes_into_each_request_and_new_ones_copy_it() {
+        let mut app = app();
+        step(&mut app, ch('j'));
+        step(&mut app, ch('a'));
+        let form = app.auth_form.as_ref().unwrap();
+        assert_eq!(
+            form.target,
+            AuthTarget::Folder {
+                id: "f1".into(),
+                name: "Folder".into()
+            }
+        );
+        step(&mut app, key(KeyCode::Right));
+        step(&mut app, key(KeyCode::Down));
+        type_text(&mut app, "t");
+        let effect = only(step(&mut app, key(KeyCode::Enter)));
+        assert!(matches!(effect.io, Io::SaveCollection));
+        assert_report(
+            &effect,
+            "🔑 Auth set on the 1 request(s) in folder \"Folder\".",
+            "❌ Failed to save auth: ",
+        );
+        assert_eq!(
+            tree_request(&app, "r2").headers["Authorization"],
+            "Bearer t"
+        );
+        assert_eq!(app.folder_auth("f1").as_deref(), Some("Bearer t"));
+        step(&mut app, ch('a'));
+        assert_eq!(auth_row(&app).1, ["t"], "the popup shows the folder's auth");
+        step(&mut app, key(KeyCode::Esc));
+
+        // A request made inside the folder copies its auth; one at the root does not.
+        step(&mut app, key(KeyCode::Enter));
+        let created = |app: &mut App| {
+            let Then::SelectCreated { id, .. } = only(step(app, ctrl('n'))).then else {
+                panic!("expected SelectCreated");
+            };
+            tree_request(app, &id)
+        };
+        assert_eq!(created(&mut app).headers["Authorization"], "Bearer t");
+        app.selected_node_idx = 0;
+        assert!(auth::header_of(&created(&mut app).headers).is_none());
     }
 
     #[test]

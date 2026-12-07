@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::auth;
 use crate::cookies::CookieJar;
 use crate::handler::HandlerOutcome;
 use crate::history::HistoryEntry;
@@ -26,6 +27,62 @@ pub struct HistoryList {
     /// Newest first; never empty.
     pub entries: Vec<HistoryEntry>,
     pub selected: usize,
+}
+
+/// What the auth popup sets auth on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AuthTarget {
+    /// The request in the editors: its headers editor gets the line, saved with the rest.
+    Request,
+    /// Every request in the folder `id`, nested ones included, saved at once.
+    Folder { id: String, name: String },
+}
+
+/// The auth popup: the kind chosen, the kind's fields, and the row with the cursor (row 0
+/// is the kind, row `n` the field `n - 1`).
+#[derive(Debug, Clone)]
+pub struct AuthForm {
+    pub target: AuthTarget,
+    pub kind: auth::Kind,
+    pub fields: Vec<Input>,
+    pub row: usize,
+    /// The active environment's auth config ids, to show and to fill an OAuth2 id.
+    pub configs: Vec<String>,
+}
+
+impl AuthForm {
+    /// The field with the cursor, if the cursor is on a field.
+    pub fn field_mut(&mut self) -> Option<&mut Input> {
+        let at = self.row.checked_sub(1)?;
+        self.fields.get_mut(at)
+    }
+
+    /// Switches to `kind`, with its fields empty except an OAuth2 config id, which starts
+    /// as the environment's first config.
+    pub fn set_kind(&mut self, kind: auth::Kind) {
+        let defaults = match kind {
+            auth::Kind::OAuth2 => self.configs.iter().take(1).cloned().collect(),
+            _ => vec![],
+        };
+        *self = AuthForm {
+            kind,
+            fields: fields(kind, &defaults),
+            ..self.clone()
+        };
+    }
+
+    /// The auth the form describes.
+    pub fn auth(&self) -> auth::Auth {
+        let values: Vec<String> = self.fields.iter().map(|f| f.value().to_string()).collect();
+        self.kind.auth(&values)
+    }
+}
+
+/// An input per field of `kind`, holding `values` in order (empty past their end).
+pub fn fields(kind: auth::Kind, values: &[String]) -> Vec<Input> {
+    (0..kind.fields().len())
+        .map(|i| Input::default().with_value(values.get(i).cloned().unwrap_or_default()))
+        .collect()
 }
 
 /// A node to delete once the user confirms: its id, and what it is in words for the prompt
@@ -115,6 +172,9 @@ pub struct App<'a> {
     /// The history popup: a request's past responses, newest first.
     pub history_list: Option<HistoryList>,
 
+    /// The auth popup, when open.
+    pub auth_form: Option<AuthForm>,
+
     // --- Tree State ---
     pub root_collection: Collection,
     pub expanded_folders: HashSet<String>, // Stores IDs of open Folders
@@ -178,6 +238,7 @@ impl<'a> App<'a> {
             rename_input: Input::default(),
             pending_delete: None,
             history_list: None,
+            auth_form: None,
             new_env_popup_open: false,
             new_env_input: Input::default(),
             env_var_popup_open: false,
@@ -316,8 +377,46 @@ impl<'a> App<'a> {
     }
 
     /// Intelligently adds a new request to the tree based on cursor position
-    pub fn add_new_request(&mut self, new_req: ApiRequest) {
-        self.add_item_to_tree(CollectionItem::Request(new_req));
+    pub fn add_new_request(&mut self, mut new_req: ApiRequest) {
+        let id = new_req.id.clone();
+        self.add_item_to_tree(CollectionItem::Request(new_req.clone()));
+        // A request made in a folder whose requests share an auth sends it too, so folder
+        // auth (written into each request) holds for requests added later.
+        if let Some(value) = self.parent_auth(&id) {
+            auth::set_header(&mut new_req.headers, Some(value));
+            self.update_request_in_tree(&new_req);
+        }
+    }
+
+    /// The `Authorization` the requests in the folder holding node `id` share, besides it.
+    fn parent_auth(&self, id: &str) -> Option<String> {
+        let folder = parent_folder(&self.root_collection.items, id)?;
+        let others = requests_in(&folder.items)
+            .into_iter()
+            .filter(|r| r.id != id);
+        auth::shared(others.map(|r| auth::header_of(&r.headers)))
+    }
+
+    /// The `Authorization` every request in folder `id` shares, nested ones included.
+    pub fn folder_auth(&self, id: &str) -> Option<String> {
+        match find(&self.root_collection.items, id) {
+            Some(CollectionItem::Folder(f)) => auth::shared(
+                requests_in(&f.items)
+                    .into_iter()
+                    .map(|r| auth::header_of(&r.headers)),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Sets every request in folder `id`, nested ones included, to send `value` as its
+    /// `Authorization`; how many requests that was.
+    pub fn set_folder_auth(&mut self, id: &str, value: Option<&str>) -> usize {
+        let is_folder = |i: &CollectionItem| matches!(i, CollectionItem::Folder(f) if f.id == id);
+        match find_mut(&mut self.root_collection.items, &is_folder) {
+            Some(CollectionItem::Folder(f)) => set_auth_in(&mut f.items, value),
+            _ => 0,
+        }
     }
 
     pub fn add_new_folder(&mut self, new_folder: Folder) {
@@ -404,6 +503,41 @@ impl<'a> App<'a> {
             .map(|(list, pos)| list.insert(pos + 1, new_item))
             .is_some()
     }
+}
+
+/// The requests in `items` and in every folder among them, in display order.
+fn requests_in(items: &[CollectionItem]) -> Vec<&ApiRequest> {
+    items
+        .iter()
+        .flat_map(|item| match item {
+            CollectionItem::Request(r) => vec![r],
+            CollectionItem::Folder(f) => requests_in(&f.items),
+        })
+        .collect()
+}
+
+/// Sets every request in `items`, nested ones included, to send `value` as its
+/// `Authorization`; how many there were.
+fn set_auth_in(items: &mut [CollectionItem], value: Option<&str>) -> usize {
+    items
+        .iter_mut()
+        .map(|item| match item {
+            CollectionItem::Request(r) => {
+                auth::set_header(&mut r.headers, value.map(str::to_string));
+                1
+            }
+            CollectionItem::Folder(f) => set_auth_in(&mut f.items, value),
+        })
+        .sum()
+}
+
+/// The folder that holds the node `id` directly, if a folder does.
+fn parent_folder<'a>(items: &'a [CollectionItem], id: &str) -> Option<&'a Folder> {
+    items.iter().find_map(|item| match item {
+        CollectionItem::Folder(f) if f.items.iter().any(|i| item_id(i) == id) => Some(f),
+        CollectionItem::Folder(f) => parent_folder(&f.items, id),
+        CollectionItem::Request(_) => None,
+    })
 }
 
 fn item_id(item: &CollectionItem) -> &str {

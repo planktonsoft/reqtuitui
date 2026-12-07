@@ -1,4 +1,5 @@
 mod app;
+mod auth;
 mod cookies;
 mod curl_export;
 mod engine;
@@ -16,6 +17,7 @@ mod input;
 mod json_filter;
 mod json_tree;
 mod models;
+mod oauth;
 mod parser;
 mod postman;
 mod response_viewer;

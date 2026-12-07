@@ -26,7 +26,16 @@ pub struct Environment {
     /// environments from before the setting existed load with checks on.
     #[serde(default)]
     pub accept_invalid_certs: bool,
+    /// Auth configs by id, from JetBrains' `Security.Auth` in the env files (a private
+    /// key overrides the shared one), used by `{{$auth.token("id")}}`. Read only: saving
+    /// an environment keeps the files' own `Security` as it was.
+    #[serde(default)]
+    pub auth: AuthConfigs,
 }
+
+/// Each auth config's keys and values as written, by the config's id.
+pub type AuthConfigs =
+    std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
 // -----------------------------------------
 // 2. REQUEST MODELS

@@ -104,9 +104,10 @@ pub fn quote(word: &str) -> String {
     }
 }
 
-/// `request` with the environment's values filled in and the jar's cookies for its URL
-/// added to its `Cookie` header (its own cookies win a clash), as the engine sends it at
-/// time `now`.
+/// `request` with the environment's values filled in, a Basic `Authorization` written in
+/// plain words encoded, and the jar's cookies for its URL added to its `Cookie` header (its
+/// own cookies win a clash), as the engine sends it at time `now`. An OAuth2
+/// `{{$auth.token(..)}}` stays as written: copying never fetches a token.
 pub fn filled(
     mut request: ApiRequest,
     env: Option<&Environment>,
@@ -119,7 +120,11 @@ pub fn filled(
     request.headers = request
         .headers
         .iter()
-        .map(|(name, value)| (fill(name), fill(value)))
+        .map(|(name, value)| {
+            let name = fill(name);
+            let value = crate::auth::sent_header(&name, fill(value));
+            (name, value)
+        })
         .collect();
     request.body.content = request.body.content.as_deref().map(fill);
     with_jar_cookies(request, jar, now)
@@ -327,6 +332,7 @@ mod tests {
     fn env(vars: &[(&str, &str)]) -> Environment {
         Environment {
             accept_invalid_certs: false,
+            auth: Default::default(),
             id: "e".into(),
             name: "Dev".into(),
             variables: vars
@@ -360,6 +366,17 @@ mod tests {
             HashMap::from([("X-Auth".to_string(), "Bearer s3".to_string())])
         );
         assert_eq!(sent.body.content.as_deref(), Some("{\"t\":\"s3\"}"));
+    }
+
+    #[test]
+    fn filled_encodes_a_basic_auth_written_in_plain_words() {
+        let req = with_headers(get(), &[("authorization", "Basic {{user}} pw")]);
+        let env = env(&[("user", "ann")]);
+        let sent = filled(req, Some(&env), &CookieJar::default(), 0);
+        assert_eq!(
+            sent.headers,
+            HashMap::from([("authorization".to_string(), "Basic YW5uOnB3".to_string())])
+        );
     }
 
     #[test]

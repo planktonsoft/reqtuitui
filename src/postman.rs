@@ -872,6 +872,7 @@ fn named_environment(name: &str, variables: Vec<EnvVariable>) -> Environment {
         name: name.to_string(),
         variables,
         accept_invalid_certs: false,
+        auth: Default::default(),
     }
 }
 
