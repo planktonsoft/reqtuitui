@@ -418,7 +418,7 @@ fn base_name(path: &str) -> &str {
 /// A request read from a file, as the app edits it. Without a name it is called by its URL;
 /// the body type follows the `Content-Type` header; a repeated header is merged, not
 /// dropped.
-fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
+pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
     let content_type = request
         .headers
         .iter()

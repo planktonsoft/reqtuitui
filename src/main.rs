@@ -16,6 +16,8 @@ mod json_tree;
 mod models;
 mod parser;
 mod response_viewer;
+mod run;
+mod run_cli;
 mod shell;
 mod storage;
 #[cfg(test)]
@@ -46,6 +48,11 @@ const TICK: Duration = Duration::from_millis(50);
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `reqtuitui run ...` runs requests for CI, with no terminal UI.
+    if args.first().map(String::as_str) == Some("run") {
+        return run_cli::main(&args[1..]).await;
+    }
     errors::exit_code(run().await, &mut io::stderr())
 }
 

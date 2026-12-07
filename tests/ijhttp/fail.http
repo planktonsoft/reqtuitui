@@ -1,0 +1,19 @@
+### login
+POST http://{{host}}/login
+Content-Type: application/json
+
+{"user": "{{user}}"}
+
+> {%
+    client.global.set("token", response.body.token);
+%}
+
+### missing
+GET http://{{host}}/missing
+Authorization: Bearer {{token}}
+
+> {%
+    client.test("missing is found", function () {
+        client.assert(response.status === 200, "status " + response.status);
+    });
+%}

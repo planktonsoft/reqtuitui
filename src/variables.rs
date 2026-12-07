@@ -169,6 +169,34 @@ pub fn fill(
     }
 }
 
+/// `req` with globals and request variables filled into its URL, header values and body, or
+/// why one can't be. `response_of` gives the latest response of a request by name.
+pub fn fill_request(
+    mut req: ApiRequest,
+    globals: &BTreeMap<String, String>,
+    response_of: &dyn Fn(&str) -> Result<ApiResponse, String>,
+) -> Result<ApiRequest, String> {
+    let fill = |text: &str| fill(text, globals, response_of);
+    req.url = fill(&req.url)?;
+    // Names too: the engine fills the environment into header names, so globals go there
+    // as well.
+    req.headers = std::mem::take(&mut req.headers)
+        .into_iter()
+        .map(|(name, value)| Ok((fill(&name)?, fill(&value)?)))
+        .collect::<Result<_, String>>()?;
+    if let Some(body) = &req.body.content {
+        req.body.content = Some(fill(body)?);
+    }
+    Ok(req)
+}
+
+/// The names inside every `{{ ... }}` left in `text`, trimmed, in order.
+pub fn placeholders(text: &str) -> impl Iterator<Item = &str> {
+    placeholder()
+        .captures_iter(text)
+        .map(|caps| caps.get(1).map_or("", |m| m.as_str()).trim())
+}
+
 /// `{{ ... }}`, as the environment's substitution reads it.
 fn placeholder() -> &'static Regex {
     static PLACEHOLDER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();

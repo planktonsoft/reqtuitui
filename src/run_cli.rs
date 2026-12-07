@@ -1,0 +1,657 @@
+//! The shell of `reqtuitui run`: the file, network and terminal side of a headless run.
+//! What to send and whether it passed are decided in [`crate::run`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use crate::cookies::{CookieJar, unix_now};
+use crate::engine::HttpManager;
+use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
+use crate::errors;
+use crate::handler;
+use crate::models::{ApiRequest, ApiResponse, Environment};
+use crate::run::{self, Answer, Command, Options, Outcome, RequestRun};
+use crate::shell::{self, Execution};
+use crate::variables;
+use crate::workspace_dir;
+
+/// Exit status when the run could not start or finish: bad arguments, an unreadable file,
+/// an unknown environment. 1 means it ran and something failed.
+const CANNOT_RUN: u8 = 2;
+
+/// Runs `reqtuitui run` with `args`, the words after `run`.
+pub async fn main(args: &[String]) -> ExitCode {
+    let options = match run::parse_args(args) {
+        Ok(Command::Help) => {
+            println!("{}", run::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Ok(Command::Run(options)) => options,
+        Err(e) => {
+            eprintln!("reqtuitui run: {e}\n\n{}", run::USAGE);
+            return ExitCode::from(CANNOT_RUN);
+        }
+    };
+    match start(options).await {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("reqtuitui run: {}", errors::chain(e.as_ref()));
+            ExitCode::from(CANNOT_RUN)
+        }
+    }
+}
+
+/// The exit status of running every request `options` names: 0 if all passed, else 1.
+async fn start(options: Options) -> Result<u8, Box<dyn Error>> {
+    let files = read_files(&options.paths)?;
+    let env = environment(&options)?;
+    let execute = shell::http_executor(Arc::new(HttpManager::new()?));
+    let runs = run_files(&files, env.as_ref(), &execute, &mut io::stdout().lock()).await?;
+    finish(&runs, options.report.as_ref())
+}
+
+/// Ends a run with its summary line and `report`, returning the exit status of `runs`.
+fn finish(runs: &[RequestRun], report: Option<&run::Report>) -> Result<u8, Box<dyn Error>> {
+    println!("{}", run::summary(runs));
+    if let Some(report) = report {
+        write_report(&report.file, &run::report(report.format, runs))?;
+    }
+    Ok(run::exit_code(runs))
+}
+
+/// The `.http` files `paths` name, in order, as (name, text): a file as given, a folder's
+/// files by path. A folder with none is an error, as a run of nothing would pass.
+fn read_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+    let mut files = vec![];
+    for path in paths {
+        if path.is_dir() {
+            let found = workspace_dir::scan(path)?;
+            if found.is_empty() {
+                return Err(format!("no .http files in {}", path.display()).into());
+            }
+            files.extend(
+                found
+                    .into_iter()
+                    .map(|(file, text)| (path.join(file).display().to_string(), text)),
+            );
+        } else {
+            let text = fs::read_to_string(path).map_err(|e| read_error(path, e))?;
+            files.push((path.display().to_string(), text));
+        }
+    }
+    Ok(files)
+}
+
+fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
+    Box::new(FileError {
+        operation: "read",
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// A file operation that failed, on which path, keeping the `io::Error` as its cause.
+#[derive(Debug)]
+struct FileError {
+    /// What was being done, e.g. "read".
+    operation: &'static str,
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.operation,
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl Error for FileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Wraps an `io::Error` from `operation` on `path`.
+fn file_error(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FileError {
+    let path = path.to_path_buf();
+    move |source| FileError {
+        operation,
+        path,
+        source,
+    }
+}
+
+/// The environment `--env` names, from the env files: those given, else the ones next to
+/// the first file (or in the first folder), as JetBrains' `ijhttp` finds them. No `--env`
+/// is no environment.
+fn environment(options: &Options) -> Result<Option<Environment>, Box<dyn Error>> {
+    let Some(name) = &options.env else {
+        return Ok(None);
+    };
+    let dir = env_dir(&options.paths[0]);
+    let shared = env_text(options.env_file.as_deref(), &dir.join(SHARED_FILE))?;
+    let private = env_text(options.private_env_file.as_deref(), &dir.join(PRIVATE_FILE))?;
+    let envs = env_file::parse(shared.as_deref(), private.as_deref())?.environments();
+    match envs.iter().find(|env| env.name == *name) {
+        Some(env) => Ok(Some(env.clone())),
+        None => Err(unknown_env(name, &dir, &envs).into()),
+    }
+}
+
+/// The folder the env files are looked for in: `path` if it is one, else its parent.
+fn env_dir(path: &Path) -> PathBuf {
+    match path.is_dir() {
+        true => path.to_path_buf(),
+        false => path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+    }
+}
+
+/// The text of `given`, which must exist, or else of `default`, if it exists.
+fn env_text(given: Option<&Path>, default: &Path) -> Result<Option<String>, Box<dyn Error>> {
+    match given {
+        Some(path) => Ok(Some(
+            fs::read_to_string(path).map_err(|e| read_error(path, e))?,
+        )),
+        None => match fs::read_to_string(default) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(read_error(default, e)),
+        },
+    }
+}
+
+fn unknown_env(name: &str, dir: &Path, envs: &[Environment]) -> String {
+    let names: Vec<&str> = envs.iter().map(|env| env.name.as_str()).collect();
+    let found = match names.is_empty() {
+        true => "none".to_string(),
+        false => names.join(", "),
+    };
+    format!(
+        "no environment '{name}' in the env files of {} (found: {found})",
+        dir.display()
+    )
+}
+
+/// Runs every request of `files` in order with `execute`, printing each file's name and
+/// each request's lines to `out` as it finishes. Globals and cookies last the whole run;
+/// request variables read the request's own file.
+async fn run_files(
+    files: &[(String, String)],
+    env: Option<&Environment>,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    out: &mut impl Write,
+) -> io::Result<Vec<RequestRun>> {
+    let mut state = State::default();
+    let mut runs = vec![];
+    for (file, text) in files {
+        writeln!(out, "{}", run::file_heading(file))?;
+        let planned = run::requests(file, text);
+        let readable: Vec<ApiRequest> = planned
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().ok().cloned())
+            .collect();
+        let mut responses = HashMap::new();
+        for (name, request) in planned {
+            let outcome = match request {
+                Err(why) => Outcome::Unreadable(why),
+                Ok(request) => {
+                    let sent = Sent {
+                        file_requests: &readable,
+                        responses: &mut responses,
+                        env,
+                    };
+                    state.outcome(request, sent, execute).await
+                }
+            };
+            let done = RequestRun {
+                file: file.clone(),
+                name,
+                outcome,
+            };
+            print(out, &done)?;
+            runs.push(done);
+        }
+    }
+    Ok(runs)
+}
+
+/// Prints `done`'s lines and flushes, so a slow run shows each request as it finishes.
+fn print(out: &mut impl Write, done: &RequestRun) -> io::Result<()> {
+    for line in run::request_lines(done) {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()
+}
+
+/// What a request is sent with: its file's requests and their responses so far, and the
+/// environment.
+struct Sent<'a> {
+    file_requests: &'a [ApiRequest],
+    responses: &'a mut HashMap<String, ApiResponse>,
+    env: Option<&'a Environment>,
+}
+
+/// What one request leaves for the next.
+#[derive(Default)]
+struct State {
+    globals: BTreeMap<String, String>,
+    /// A fresh jar per run, so a run does not depend on cookies left from the TUI.
+    jar: CookieJar,
+}
+
+impl State {
+    /// Fills in `request`, sends it, and runs its handlers: what came of it.
+    async fn outcome(
+        &mut self,
+        request: ApiRequest,
+        sent: Sent<'_>,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    ) -> Outcome {
+        // The URL as written in the file: filled in, it can hold a token from the
+        // environment or a capture, and CI logs are often public.
+        let target = format!("{:?} {}", request.method, request.url);
+        let file_requests: Vec<&ApiRequest> = sent.file_requests.iter().collect();
+        let responses = &*sent.responses;
+        let response_of =
+            |name: &str| variables::latest_response(name, &file_requests, responses).cloned();
+        let ready = match run::prepare(request, &self.globals, &response_of, sent.env) {
+            Ok(ready) => ready,
+            Err(why) => return Outcome::NotSent(why),
+        };
+        match self.send(ready, sent.env, execute, sent.responses).await {
+            Ok(answer) => Outcome::Answered(Answer { target, ..answer }),
+            Err(why) => Outcome::Failed(why),
+        }
+    }
+
+    /// Sends `request` and runs its handlers, keeping the response (by request id) in
+    /// `responses`, its cookies in the jar, and the handlers' changes in the globals; or
+    /// why it failed. The answer's `target` is left for the caller.
+    async fn send(
+        &mut self,
+        request: ApiRequest,
+        env: Option<&Environment>,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        responses: &mut HashMap<String, ApiResponse>,
+    ) -> Result<Answer, String> {
+        let (id, handlers) = (request.id.clone(), request.response_handlers.clone());
+        let response = match execute(request, env.cloned(), self.jar.clone()).await {
+            Ok(response) => response,
+            Err(why) => return Err(why),
+        };
+        let cookie_notes = self.store_cookies(&response);
+        let handlers = match handlers.is_empty() {
+            true => None,
+            false => Some(self.run_handlers(handlers, &response).await),
+        };
+        let answer = Answer {
+            target: String::new(),
+            status: response.status_code,
+            duration_ms: response.duration_ms,
+            cookie_notes,
+            handlers,
+        };
+        responses.insert(id, response);
+        Ok(answer)
+    }
+
+    /// Stores `response`'s cookies; returns why any were left out.
+    fn store_cookies(&mut self, response: &ApiResponse) -> Vec<String> {
+        let jar = std::mem::take(&mut self.jar);
+        match jar
+            .clone()
+            .store_from_headers(&response.headers, &response.url, unix_now())
+        {
+            Ok((stored, notes)) => {
+                self.jar = stored;
+                notes
+            }
+            Err(e) => {
+                self.jar = jar;
+                vec![e.to_string()]
+            }
+        }
+    }
+
+    async fn run_handlers(
+        &mut self,
+        handlers: Vec<crate::models::Handler>,
+        response: &ApiResponse,
+    ) -> handler::HandlerOutcome {
+        let outcome = shell::run_handlers(handlers, response.clone(), self.globals.clone()).await;
+        handler::apply(&mut self.globals, &outcome.changes);
+        outcome
+    }
+}
+
+/// Writes `text` to `file`, making its folder first.
+fn write_report(file: &Path, text: &str) -> Result<(), Box<dyn Error>> {
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).map_err(file_error("create", dir))?;
+    }
+    fs::write(file, text).map_err(|e| file_error("write report", file)(e).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::chain as errors_chain;
+    use std::sync::Mutex;
+
+    /// A directory under the system temp dir, deleted when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("reqtuitui-run-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn put(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What the fake sender was asked to send: URL and how many cookies the jar held.
+    type Sent = Arc<Mutex<Vec<(String, usize)>>>;
+
+    /// Answers every request with a JSON token and a cookie, except URLs holding "fail".
+    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution {
+        move |req, _env, jar| {
+            sent.lock()
+                .unwrap()
+                .push((req.url.clone(), jar.cookies().len()));
+            Box::pin(async move {
+                if req.url.contains("fail") {
+                    return Err("send GET: refused".to_string());
+                }
+                Ok(ApiResponse {
+                    status_code: 200,
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("set-cookie".into(), "sid=1; Path=/".into()),
+                        ("set-cookie".into(), "x=1; Secure".into()),
+                    ],
+                    body: r#"{"token":"t-1"}"#.into(),
+                    duration_ms: 1,
+                    url: "http://h/".into(),
+                })
+            })
+        }
+    }
+
+    const API: &str = "### login
+POST http://h/login
+
+> {%
+  client.global.set('t', response.body.token);
+  client.test('has a token', () => client.assert(response.body.token, 'no token'));
+%}
+
+### me
+GET http://h/me/{{t}}/{{login.response.body.$.token}}
+
+### down
+GET http://h/fail
+";
+
+    #[tokio::test]
+    async fn requests_run_in_order_with_globals_cookies_and_their_files_variables() {
+        let sent = Sent::default();
+        let files = [
+            ("a.http".to_string(), API.to_string()),
+            (
+                "b.http".to_string(),
+                "### other\nGET http://h/{{t}}/{{login.response.body.*}}\n".to_string(),
+            ),
+        ];
+        let mut out = vec![];
+        let runs = run_files(&files, None, &fake(sent.clone()), &mut out)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                ("http://h/login".to_string(), 0),
+                ("http://h/me/t-1/t-1".to_string(), 1),
+                ("http://h/fail".to_string(), 1),
+            ],
+            "captures fill later requests; the jar keeps the cookie it could store"
+        );
+        let outcomes: Vec<(&str, bool)> =
+            runs.iter().map(|r| (r.name.as_str(), r.passed())).collect();
+        assert_eq!(
+            outcomes,
+            [
+                ("login", true),
+                ("me", true),
+                ("down", false),
+                ("other", false)
+            ]
+        );
+        assert_eq!(runs[2].outcome, Outcome::Failed("send GET: refused".into()));
+        assert_eq!(
+            runs[3].outcome,
+            Outcome::NotSent(
+                "{{login.response.body.*}}: no request named 'login' in this file".into()
+            ),
+            "request variables stay in their file; globals do not"
+        );
+        let Outcome::Answered(login) = &runs[0].outcome else {
+            panic!("{:?}", runs[0]);
+        };
+        assert_eq!(login.target, "POST http://h/login");
+        assert_eq!(login.cookie_notes.len(), 1, "the Secure cookie over HTTP");
+
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.starts_with("a.http\n  ok   login: POST http://h/login -> 200 (1 ms)\n"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("\nb.http\n  FAIL other: not sent:"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("  ok   me: GET http://h/me/{{t}}/{{login.response.body.$.token}}"),
+            "the URL as written: {printed}"
+        );
+    }
+
+    #[test]
+    fn a_folder_gives_its_http_files_by_path_and_an_empty_one_is_an_error() {
+        let dir = TempDir::new();
+        let b = dir.put("api/b.http", "GET http://h/b\n");
+        dir.put("api/a/c.http", "GET http://h/c\n");
+        dir.put("api/.git/x.http", "GET http://h/x\n");
+        dir.put("api/notes.txt", "no");
+        let names: Vec<String> = read_files(&[dir.0.join("api"), b.clone()])
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| {
+                name.strip_prefix(&dir.0.display().to_string())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, ["/api/a/c.http", "/api/b.http", "/api/b.http"]);
+
+        fs::create_dir_all(dir.0.join("none")).unwrap();
+        let empty = read_files(&[dir.0.join("none")]).unwrap_err().to_string();
+        assert!(empty.starts_with("no .http files in "), "{empty}");
+        let missing = read_files(&[dir.0.join("gone.http")]).unwrap_err();
+        let text = missing.to_string();
+        assert!(
+            text.starts_with("read ") && text.contains("gone.http"),
+            "{text}"
+        );
+        assert_eq!(
+            errors_chain(missing.as_ref()),
+            text,
+            "the cause, printed once"
+        );
+        assert!(
+            missing
+                .source()
+                .is_some_and(|cause| cause.is::<io::Error>())
+        );
+    }
+
+    fn options(paths: Vec<PathBuf>, env: Option<&str>) -> Options {
+        Options {
+            paths,
+            env: env.map(Into::into),
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn the_environment_comes_from_the_env_files_next_to_the_first_path_or_those_given() {
+        let dir = TempDir::new();
+        let file = dir.put("api/a.http", "GET {{host}}\n");
+        dir.put(
+            "api/http-client.env.json",
+            r#"{"dev": {"host": "h", "token": ""}, "prod": {}}"#,
+        );
+        dir.put(
+            "api/http-client.private.env.json",
+            r#"{"dev": {"token": "s"}}"#,
+        );
+        let dev = environment(&options(vec![file.clone()], Some("dev")))
+            .unwrap()
+            .unwrap();
+        let values: Vec<(&str, &str)> = dev
+            .variables
+            .iter()
+            .map(|v| (v.key.as_str(), v.value.as_str()))
+            .collect();
+        assert_eq!(values, [("host", "h"), ("token", "s")]);
+        assert!(
+            environment(&options(vec![dir.0.join("api")], Some("prod")))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            environment(&options(vec![file.clone()], None)).unwrap(),
+            None
+        );
+
+        let unknown = environment(&options(vec![file.clone()], Some("qa"))).unwrap_err();
+        assert!(
+            unknown.to_string().ends_with("(found: dev, prod)"),
+            "{unknown}"
+        );
+
+        let other = dir.put("other.json", r#"{"qa": {"host": "q"}}"#);
+        let given = Options {
+            env_file: Some(other),
+            private_env_file: Some(dir.0.join("missing.json")),
+            ..options(vec![file.clone()], Some("qa"))
+        };
+        let missing = environment(&given).unwrap_err().to_string();
+        assert!(
+            missing.contains("missing.json"),
+            "a file given must exist: {missing}"
+        );
+        let given = Options {
+            private_env_file: None,
+            ..given
+        };
+        assert!(environment(&given).unwrap().is_some());
+        let none = environment(&options(vec![dir.0.join("x.http")], Some("dev"))).unwrap_err();
+        assert!(none.to_string().ends_with("(found: none)"), "{none}");
+    }
+
+    #[test]
+    fn env_files_are_looked_for_beside_a_file_or_in_a_folder() {
+        let dir = TempDir::new();
+        let file = dir.put("api/a.http", "");
+        assert_eq!(env_dir(&file), dir.0.join("api"));
+        assert_eq!(env_dir(&dir.0.join("api")), dir.0.join("api"));
+        assert_eq!(env_dir(Path::new("a.http")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn a_missing_default_env_file_is_none_but_an_unreadable_one_is_an_error() {
+        let dir = TempDir::new();
+        assert_eq!(env_text(None, &dir.0.join("none.json")).unwrap(), None);
+        // A folder where the file should be: it exists, but can't be read as text.
+        let err = env_text(None, &dir.0).unwrap_err().to_string();
+        assert!(err.starts_with("read "), "{err}");
+    }
+
+    #[test]
+    fn a_report_is_written_with_its_folder_made() {
+        let dir = TempDir::new();
+        let file = dir.0.join("reports/deep/r.xml");
+        write_report(&file, "<x/>").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "<x/>");
+        let blocked = dir.put("blocker", "");
+        let err = write_report(&blocked.join("r.xml"), "x")
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("create "), "{err}");
+        let err = write_report(&dir.0, "x").err().unwrap();
+        assert!(err.to_string().starts_with("write report "), "{err}");
+        assert!(
+            err.source().is_some_and(|cause| cause.is::<io::Error>()),
+            "the io::Error is kept as the cause"
+        );
+    }
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn main_exits_0_for_help_and_2_when_it_cannot_run() {
+        assert_eq!(main(&words(&["--help"])).await, ExitCode::SUCCESS);
+        assert_eq!(main(&words(&[])).await, ExitCode::from(CANNOT_RUN));
+        assert_eq!(
+            main(&words(&["no-such-file.http"])).await,
+            ExitCode::from(CANNOT_RUN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_with_a_failed_request_exits_1_and_writes_its_report() {
+        let dir = TempDir::new();
+        // Port 1 on loopback refuses at once, so this needs no network.
+        let file = dir.put("a.http", "### down\nGET http://127.0.0.1:1/\n");
+        let report = dir.0.join("out/r.tap");
+        let args = [
+            file.display().to_string(),
+            "--report=tap".into(),
+            "--report-file".into(),
+            report.display().to_string(),
+        ];
+        assert_eq!(main(&args).await, ExitCode::from(1));
+        let tap = fs::read_to_string(&report).unwrap();
+        assert!(tap.contains("not ok 1 - "), "{tap}");
+    }
+}

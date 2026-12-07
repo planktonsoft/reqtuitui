@@ -1123,19 +1123,11 @@ fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
 
 /// `req` with globals and request variables filled into its URL, header values and body,
 /// or why one can't be. Request variables name requests in `req`'s own file.
-fn with_variables(app: &App, mut req: ApiRequest) -> Result<ApiRequest, String> {
+fn with_variables(app: &App, req: ApiRequest) -> Result<ApiRequest, String> {
     let requests = variables::file_requests(&app.root_collection, &req.id);
     let response_of =
         |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
-    let fill = |text: &str| variables::fill(text, &app.globals, &response_of);
-    req.url = fill(&req.url)?;
-    for value in req.headers.values_mut() {
-        *value = fill(value)?;
-    }
-    if let Some(body) = &req.body.content {
-        req.body.content = Some(fill(body)?);
-    }
-    Ok(req)
+    variables::fill_request(req, &app.globals, &response_of)
 }
 
 /// `headers` with every spelling of the `Cookie` header (`cookie`, `COOKIE`, ...) folded
@@ -1426,44 +1418,22 @@ fn store_response(
     response: &ApiResponse,
 ) -> Result<(Vec<Effect>, Vec<String>), CookieError> {
     app.responses.insert(id.to_string(), response.clone());
-    let (set_cookies, unreadable) = set_cookie_values(&response.headers);
-    let unreadable = (0..unreadable).map(|_| UNREADABLE_SET_COOKIE.to_string());
-    if set_cookies.is_empty() {
-        return Ok((vec![], unreadable.collect()));
-    }
     let (jar, rejected) =
         app.cookie_jar
             .clone()
-            .store_response_cookies(&set_cookies, &response.url, app.clock)?;
+            .store_from_headers(&response.headers, &response.url, app.clock)?;
+    let changed = jar != app.cookie_jar;
     app.cookie_jar = jar;
-    let rejected = rejected.iter().map(ToString::to_string).chain(unreadable);
     // Only failure is reported: on success "Request completed." stays in the status line.
-    let save = Effect::new(
-        Io::SaveCookies,
-        Then::ReportFailure {
-            failed: "❌ Failed to save cookies: ",
-        },
-    );
-    Ok((vec![save], rejected.collect()))
-}
-
-const UNREADABLE_SET_COOKIE: &str = "a Set-Cookie header has bytes that are not visible ASCII";
-
-/// The `Set-Cookie` values among `headers`, any spelling. A value that is not visible ASCII
-/// is skipped: the engine shows such bytes as replacement characters, so the cookie as sent
-/// is lost, and storing the altered text would send back a cookie the server never set.
-/// Returns the readable values and how many were skipped.
-fn set_cookie_values(headers: &[(String, String)]) -> (Vec<String>, usize) {
-    let (readable, unreadable): (Vec<_>, Vec<_>) = headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-        .map(|(_, value)| value.clone())
-        .partition(|value| {
-            value
-                .bytes()
-                .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
-        });
-    (readable, unreadable.len())
+    let save = changed.then(|| {
+        Effect::new(
+            Io::SaveCookies,
+            Then::ReportFailure {
+                failed: "❌ Failed to save cookies: ",
+            },
+        )
+    });
+    Ok((save.into_iter().collect(), rejected))
 }
 
 fn show_result(app: &mut App, result: Result<ApiResponse, String>) {
@@ -3144,16 +3114,6 @@ mod tests {
     }
 
     #[test]
-    fn only_visible_ascii_set_cookie_headers_are_read() {
-        let headers = [
-            ("Set-Cookie".to_string(), "a=1".to_string()),
-            ("set-cookie".to_string(), "b=\u{FFFD}".to_string()),
-            ("x-other".to_string(), "c=3".to_string()),
-        ];
-        assert_eq!(set_cookie_values(&headers), (vec!["a=1".to_string()], 1));
-    }
-
-    #[test]
     fn cookies_the_jar_would_not_take_are_named_in_the_status_line() {
         let mut app = app();
         app.active_request_id = Some("r1".into());
@@ -3175,7 +3135,10 @@ mod tests {
         );
         assert_eq!(
             status(&app),
-            format!("🍪 Cookie not stored: {UNREADABLE_SET_COOKIE}")
+            format!(
+                "🍪 Cookie not stored: {}",
+                crate::cookies::UNREADABLE_SET_COOKIE
+            )
         );
     }
 

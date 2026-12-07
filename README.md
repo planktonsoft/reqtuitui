@@ -201,6 +201,32 @@ POST {{host}}/login
 
 Not supported yet: handlers in a separate file (`> ./script.js`), pre-request scripts (`< {% %}`), and saving a response to a file (`>> file`, which is skipped). Globals are not kept after reqtuitui closes.
 
+### Running requests in CI
+
+`reqtuitui run` sends the requests of `.http` files in order without the terminal UI, runs their response handlers, and prints what came of each:
+
+```bash
+reqtuitui run api/ --env dev --report junit
+```
+
+```text
+api/login.http
+  ok   login: POST {{host}}/login -> 200 (41 ms)
+    ok   logged in
+  FAIL me: GET {{host}}/me -> 401 (12 ms)
+    FAIL has a name: no name
+2 requests: 1 passed, 1 failed; 2 tests: 1 passed, 1 failed
+```
+
+- Files run in the order given; a folder runs its `.http` files by path, skipping hidden folders. Globals set by `client.global.set` last the whole run, and request variables read the request's own file, as in the TUI. Each run starts with an empty cookie jar.
+- A request passes when it was answered and its handlers ran without an error and with every test passing. A status such as 404 does not fail a request on its own: assert what you expect in a handler. A `{{name}}` that nothing fills in stops that request, where the TUI would send it as text.
+- `--env <name>` picks an environment from `http-client.env.json` and `http-client.private.env.json` next to the first file (or in the first folder), as JetBrains' `ijhttp` finds them; `--env-file` and `--private-env-file` give other files.
+- `--report junit` writes `reports/report.xml` (one test case per request and per test), `--report tap` writes `reports/report.tap`; `--report-file <path>` writes elsewhere.
+- Results go to stdout, problems that stop the run to stderr. The exit status is 0 when every request passed, 1 when any request or test failed, and 2 when the run could not start (bad arguments, a file that can't be read, an unknown environment).
+- URLs print as written in the file, so tokens filled into them stay out of CI logs.
+
+Not supported yet in a run, as in the TUI: dynamic variables (`{{$uuid}}`, which stop the request), handlers in a separate file, and pre-request scripts. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
+
 ### Cookie Jar Management
 
 `reqtuitui` keeps a cookie jar that follows the browser rules (RFC 6265), so a cookie only goes back to the server it came from:

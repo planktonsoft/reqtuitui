@@ -285,6 +285,25 @@ impl CookieJar {
         Ok((jar, rejected.into_iter().filter_map(Result::err).collect()))
     }
 
+    /// Stores the `Set-Cookie` headers among a response's `headers` (any spelling) under
+    /// the rules of `url`, the final URL after redirects: the jar, and why each header left
+    /// out was. With no readable `Set-Cookie` header the jar is returned as it was.
+    pub fn store_from_headers(
+        self,
+        headers: &[(String, String)],
+        url: &str,
+        now: i64,
+    ) -> Result<(Self, Vec<String>), CookieError> {
+        let (set_cookies, unreadable) = set_cookie_values(headers);
+        let unreadable = (0..unreadable).map(|_| UNREADABLE_SET_COOKIE.to_string());
+        if set_cookies.is_empty() {
+            return Ok((self, unreadable.collect()));
+        }
+        let (jar, rejected) = self.store_response_cookies(&set_cookies, url, now)?;
+        let rejected = rejected.iter().map(ToString::to_string).chain(unreadable);
+        Ok((jar, rejected.collect()))
+    }
+
     /// The `(name, value)` pairs a request to `url` should send, longest path first.
     pub fn cookies_for(&self, url: &Url, now: i64) -> Vec<(&str, &str)> {
         let mut matching: Vec<&StoredCookie> = self
@@ -365,6 +384,26 @@ fn parse_line(line: &str, now: i64) -> Result<StoredCookie, String> {
     parse_set_cookie(set_cookie.trim(), &url, now).map_err(|e| e.to_string())
 }
 
+/// Why a `Set-Cookie` header with bytes that are not visible ASCII was not stored.
+pub const UNREADABLE_SET_COOKIE: &str = "a Set-Cookie header has bytes that are not visible ASCII";
+
+/// The `Set-Cookie` values among `headers`, any spelling. A value that is not visible ASCII
+/// is skipped: the engine shows such bytes as replacement characters, so the cookie as sent
+/// is lost, and storing the altered text would send back a cookie the server never set.
+/// Returns the readable values and how many were skipped.
+fn set_cookie_values(headers: &[(String, String)]) -> (Vec<String>, usize) {
+    let (readable, unreadable): (Vec<_>, Vec<_>) = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, value)| value.clone())
+        .partition(|value| {
+            value
+                .bytes()
+                .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+        });
+    (readable, unreadable.len())
+}
+
 /// The `Cookie` header to send: the request's own cookies first, then jar
 /// cookies whose names the request didn't already set (explicit values win).
 pub fn cookie_header(explicit: Option<&str>, from_jar: &[(&str, &str)]) -> Option<String> {
@@ -393,6 +432,17 @@ pub fn cookie_header(explicit: Option<&str>, from_jar: &[(&str, &str)]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visible_ascii_set_cookie_headers_are_read() {
+        let headers = [
+            ("Set-Cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=\u{FFFD}".to_string()),
+            ("x-other".to_string(), "c=3".to_string()),
+        ];
+        assert_eq!(set_cookie_values(&headers), (vec!["a=1".to_string()], 1));
+    }
+
     use proptest::prelude::*;
 
     const NOW: i64 = 1_800_000_000;

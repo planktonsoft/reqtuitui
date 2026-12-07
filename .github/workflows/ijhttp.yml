@@ -1,0 +1,56 @@
+name: ijhttp
+
+# The same .http files should do the same under JetBrains' ijhttp runner: this sends each
+# fixture in tests/ijhttp with both runners to one logging server and compares what each
+# sent and whether each passed.
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+
+    # ijhttp is a Java program; it checks the version and refuses older ones (it needs 25).
+    - name: Set up Java
+      uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: "25"
+
+    - name: Get ijhttp
+      run: |
+        curl -fsSL -o "$RUNNER_TEMP/ijhttp.zip" https://jb.gg/ijhttp/latest
+        unzip -q "$RUNNER_TEMP/ijhttp.zip" -d "$RUNNER_TEMP"
+        "$RUNNER_TEMP/ijhttp/ijhttp" --version
+
+    - name: Build
+      run: cargo build --locked
+
+    - name: Compare
+      run: tests/ijhttp/run.sh target/debug/reqtuitui "$RUNNER_TEMP/ijhttp/ijhttp" out
+
+    - name: Upload reports and request logs
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ijhttp-comparison
+        path: out
