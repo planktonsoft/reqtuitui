@@ -479,7 +479,17 @@ fn headers(headers: &Headers, notes: &mut Vec<String>) -> Vec<(String, String)> 
     match headers {
         Headers::Text(text) => text
             .lines()
-            .filter_map(|line| line.split_once(':'))
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| {
+                let pair = line.split_once(':');
+                if pair.is_none() {
+                    notes.push(format!(
+                        "header line {:?} left out: it has no `:`",
+                        line.trim()
+                    ));
+                }
+                pair
+            })
             .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
             .collect(),
         Headers::List(list) => list
@@ -1342,7 +1352,7 @@ mod tests {
             "item": [
                 {"name": "f", "event": [{"listen": "test", "script": {"exec": "pm.y()"}}], "item": [
                     {"name": "r", "event": [{"listen": "other", "script": {"exec": ["z"]}}], "response": [{}, {}],
-                     "request": {"method": "GET", "url": "http://h/{{$guid}}", "header": "X-A: {{$guid}}\nX-B: {{$timestamp}}\nnot a header"}},
+                     "request": {"method": "GET", "url": "http://h/{{$guid}}", "header": "X-A: {{$guid}}\n \nX-B: {{$timestamp}}\nnot a header"}},
                     {"name": "purge", "request": {"method": "PURGE", "url": "http://h/"}},
                     {"name": "cut", "request": {"method": "POST", "url": "http://h/", "body": {"mode": "raw", "raw": "a\n### b"}}},
                     {"name": "off", "request": {"url": "http://h/", "header": [{"key": "X-Off", "value": "1", "disabled": true}]}}
@@ -1356,6 +1366,7 @@ mod tests {
                 "Shop/f: test script left out: Postman scripts can't run here",
                 "Shop/f/r: other script left out: Postman scripts can't run here",
                 "Shop/f/r: 2 saved example response(s) left out",
+                "Shop/f/r: header line \"not a header\" left out: it has no `:`",
                 "Shop/f/r: uses {{$guid}}, a dynamic variable reqtuitui doesn't fill yet",
                 "Shop/f/r: uses {{$timestamp}}, a dynamic variable reqtuitui doesn't fill yet",
                 "Shop/f/purge: left out: method PURGE is not supported",
