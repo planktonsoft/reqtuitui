@@ -18,6 +18,8 @@ mod parser;
 mod response_viewer;
 mod shell;
 mod storage;
+#[cfg(test)]
+mod test_support;
 mod ui;
 mod variables;
 mod vim;

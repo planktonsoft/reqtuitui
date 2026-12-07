@@ -7,8 +7,28 @@ on:
   issue_comment:
     types: [created]
 
+# Only runs that can start a review share the PR's group, so a newer push or `/review` cancels
+# an older review. Every other run (a plain comment, another label, a comment by someone who
+# can't ask for a review) gets a group of its own: sharing would let it cancel a review in
+# progress and then, finding nothing to review, leave the PR's head unreviewed (seen on PR 87,
+# a comment 3 s after a push). The group is fixed before `detect` runs, so it repeats `detect`'s
+# checks: a same-repo PR event, or a collaborator's comment on a PR whose first line is
+# `/review`. Expression strings have no `\n`, so `fromJSON` writes the line break. A `/review`
+# line with spaces around it, which `detect` trims, gets a group of its own: it still reviews,
+# it just neither cancels nor is cancelled.
 concurrency:
-  group: mutual-review-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: >-
+    mutual-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{
+    ((github.event_name == 'pull_request' &&
+    github.event.pull_request.head.repo.full_name == github.repository &&
+    (github.event.action != 'labeled' || github.event.label.name == 'needs-ai-review')) ||
+    (github.event_name == 'issue_comment' &&
+    github.event.issue.pull_request &&
+    contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+    (github.event.comment.body == '/review' ||
+    startsWith(github.event.comment.body, fromJSON('"/review\n"')) ||
+    startsWith(github.event.comment.body, fromJSON('"/review\r\n"')))))
+    && 'review' || github.run_id }}
   cancel-in-progress: true
 
 permissions:
