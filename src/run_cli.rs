@@ -87,6 +87,7 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Box<dyn Error>
     Ok(files)
 }
 
+/// The error for failing to read `path`, naming it and keeping `source`.
 pub fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
     Box::new(file_error("read", path)(source))
 }

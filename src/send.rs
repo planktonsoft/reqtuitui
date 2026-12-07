@@ -116,6 +116,7 @@ fn value<'a>(
     }
 }
 
+/// Stores the value of option `name` in `options`.
 fn set(options: &mut Options, name: &str, value: String) -> Result<(), String> {
     match name {
         "--env" => options.env = Some(value),
@@ -185,6 +186,7 @@ fn index_of(planned: &[(String, Result<ApiRequest, String>)], name: &str) -> Opt
     planned.iter().position(|(n, r)| n == name && r.is_ok())
 }
 
+/// Why `name` names no request, listing the names there are.
 fn no_such_request(planned: &[(String, Result<ApiRequest, String>)], name: &str) -> String {
     let names: Vec<&str> = planned
         .iter()
@@ -229,8 +231,8 @@ pub fn output(run: &RequestRun, asked: bool, json_lines: bool, printed: usize) -
     }
 }
 
-/// The text lines for `run`: in full when it was asked for, else the one line
-/// `reqtuitui run` prints for it.
+/// The text lines for `run`, one per item: in full when it was asked for, with a blank line
+/// before its body and before its tests and notes; else the one line `reqtuitui run` prints.
 pub fn text(run: &RequestRun, asked: bool) -> Vec<String> {
     match (&run.outcome, asked) {
         (Outcome::Answered(answer), true) => {
@@ -239,20 +241,30 @@ pub fn text(run: &RequestRun, asked: bool) -> Vec<String> {
                 format!("{} ({} ms)", answer.status, answer.duration_ms),
             ];
             let headers = answer.headers.iter().map(|(n, v)| format!("{n}: {v}"));
-            let body =
-                (!answer.body.is_empty()).then(|| format!("\n{}", prettify_json(&answer.body)));
+            let body: Vec<String> = prettify_json(&answer.body)
+                .lines()
+                .map(String::from)
+                .collect();
             let notes: Vec<String> = run::request_lines(run).into_iter().skip(1).collect();
-            let notes = (!notes.is_empty()).then(|| format!("\n{}", notes.join("\n")));
             head.into_iter()
                 .chain(headers)
-                .chain(body)
-                .chain(notes)
+                .chain(paragraph(body))
+                .chain(paragraph(notes))
                 .collect()
         }
         _ => run::request_lines(run),
     }
 }
 
+/// `lines` after a blank line, or nothing when there are none.
+fn paragraph(lines: Vec<String>) -> Vec<String> {
+    match lines.is_empty() {
+        true => lines,
+        false => std::iter::once(String::new()).chain(lines).collect(),
+    }
+}
+
+/// The word that opens a request's full output: whether it passed.
 fn mark(run: &RequestRun) -> &'static str {
     match run.passed() {
         true => "ok",
@@ -475,6 +487,7 @@ NOPE
     #[test]
     fn a_request_asked_for_prints_status_headers_body_and_its_tests() {
         let run = answered(vec![test("has a token", true), test("is one", false)]);
+        assert!(text(&run, true).iter().all(|line| !line.contains('\n')));
         assert_eq!(
             text(&run, true).join("\n"),
             "FAIL login: POST http://h/login

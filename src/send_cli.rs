@@ -98,6 +98,7 @@ struct Printer<'a, W> {
 }
 
 impl<W: Write> Printer<'_, W> {
+    /// Prints `run`, the next request sent, then flushes so it shows as it finishes.
     fn print(&mut self, run: &RequestRun) -> io::Result<()> {
         let asked = self.chosen[self.printed].asked;
         for line in send::output(run, asked, self.json, self.printed) {

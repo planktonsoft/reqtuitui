@@ -314,6 +314,7 @@ impl RequestRun {
         }
     }
 
+    /// The results of the tests its response handlers ran; none when it wasn't answered.
     pub(crate) fn tests(&self) -> &[crate::handler::TestResult] {
         match &self.outcome {
             Outcome::Answered(Answer {
@@ -324,7 +325,7 @@ impl RequestRun {
     }
 }
 
-pub(crate) fn first_line(text: &str) -> &str {
+fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
 
