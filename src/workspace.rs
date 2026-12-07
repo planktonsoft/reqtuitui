@@ -449,6 +449,14 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
     }
 }
 
+/// Whether `request` can be written to a `.http` file; else why not.
+pub fn check_writable(request: &ApiRequest) -> Result<(), String> {
+    to_http(request).map(drop).map_err(|e| match e {
+        RenderError::InvalidRequest { reason, .. } => reason,
+        other => other.to_string(),
+    })
+}
+
 /// A request as written to a file: headers sorted by name, and a body only for a body
 /// type with text, with the `Content-Type` the engine would send if none is set.
 fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
