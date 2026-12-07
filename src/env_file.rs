@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use crate::models::{EnvVariable, Environment};
+use crate::models::{AuthConfigs, EnvVariable, Environment};
 
 /// The shared env file, safe to commit.
 pub const SHARED_FILE: &str = "http-client.env.json";
@@ -22,6 +22,10 @@ pub const PRIVATE_FILE: &str = "http-client.private.env.json";
 /// off when false.
 const SSL: &str = "SSLConfiguration";
 const VERIFY: &str = "verifyHostCertificate";
+
+/// Where JetBrains keeps an environment's auth configs: `"Security": {"Auth": {id: {...}}}`.
+const SECURITY: &str = "Security";
+const AUTH: &str = "Auth";
 
 /// A JSON object: one env file, or one environment in it.
 type Object = Map<String, Value>;
@@ -101,6 +105,7 @@ impl EnvFiles {
             variables: all,
             accept_invalid_certs: checks_certificates(private).or(checks_certificates(shared))
                 == Some(false),
+            auth: auth_configs([shared, private]),
         }
     }
 
@@ -287,6 +292,25 @@ fn scalar_text(value: &Value) -> Option<String> {
     }
 }
 
+/// The auth configs under JetBrains' `Security.Auth` of one environment in each file, by
+/// id; a key in a later file (the private one) overrides the same key in an earlier one,
+/// so a client secret can live apart from the rest of its config.
+fn auth_configs(envs: [Option<&Object>; 2]) -> AuthConfigs {
+    let mut configs = AuthConfigs::new();
+    let each = envs
+        .into_iter()
+        .flatten()
+        .filter_map(|env| env.get(SECURITY)?.get(AUTH)?.as_object())
+        .flatten();
+    for (id, config) in each {
+        if let Some(config) = config.as_object() {
+            let merged = configs.entry(id.clone()).or_default();
+            merged.extend(config.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+    configs
+}
+
 fn checks_certificates(env: Option<&Object>) -> Option<bool> {
     env?.get(SSL)?.get(VERIFY)?.as_bool()
 }
@@ -301,6 +325,37 @@ mod tests {
         parse(Some(&shared.to_string()), Some(&private.to_string())).unwrap()
     }
 
+    #[test]
+    fn auth_configs_come_from_security_auth_and_private_keys_win() {
+        let files = files(
+            json!({"dev": {"host": "h", "Security": {"Auth": {
+                "api": {"Type": "OAuth2", "Client ID": "id", "Client Secret": "shared"},
+                "odd": "not an object"
+            }}}}),
+            json!({"dev": {"Security": {"Auth": {
+                "api": {"Client Secret": "{{secret}}"},
+                "other": {"Type": "OAuth2"}
+            }}}}),
+        );
+        let dev = &files.environments()[0];
+        assert_eq!(
+            serde_json::to_value(&dev.auth).unwrap(),
+            json!({
+                "api": {"Type": "OAuth2", "Client ID": "id", "Client Secret": "{{secret}}"},
+                "other": {"Type": "OAuth2"}
+            })
+        );
+        assert!(
+            dev.variables.iter().all(|v| v.key != "Security"),
+            "Security is not a variable"
+        );
+        assert_eq!(
+            files.with_environments(std::slice::from_ref(dev)),
+            files,
+            "saving keeps Security"
+        );
+    }
+
     fn var(key: &str, value: &str, private: bool) -> EnvVariable {
         EnvVariable {
             key: key.into(),
@@ -312,6 +367,7 @@ mod tests {
 
     fn env(name: &str, variables: Vec<EnvVariable>) -> Environment {
         Environment {
+            auth: Default::default(),
             id: name.into(),
             name: name.into(),
             variables,

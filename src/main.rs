@@ -1,4 +1,5 @@
 mod app;
+mod auth;
 mod cookies;
 mod engine;
 mod env_file;
@@ -14,6 +15,7 @@ mod input;
 mod json_filter;
 mod json_tree;
 mod models;
+mod oauth;
 mod parser;
 mod response_viewer;
 mod run;

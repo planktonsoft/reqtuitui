@@ -79,6 +79,7 @@ When the sidebar is focused:
 - **`e`**: Edit the URL of the selected request
 - **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
 - **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, and **`Esc`** closes it. See [Request history](#request-history).
+- **`a`**: Set the auth of the selected request, or of every request in the selected folder: none, a Bearer token, Basic (user and password) or OAuth2 client credentials. **`Up`/`Down`** move between the type and its fields, **`Left`/`Right`** change the type, **`Enter`** sets it, **`Esc`** cancels. See [Auth](#auth).
 - **`q`**: Quit application
 
 #### Response Pane
@@ -130,6 +131,36 @@ Both map an environment's name to its variables. A variable in both files takes 
 Saving changes only the values you edited; keys reqtuitui doesn't use, such as `$shared`, stay. Turning certificate checks off (`c`) writes JetBrains' `"SSLConfiguration": { "verifyHostCertificate": false }`.
 
 Environments saved by earlier versions in the local database are moved to these files on first start. Every value goes to the private file, as reqtuitui can't tell which ones are secrets; move the others above the `# private` line to share them.
+
+### Auth
+
+Auth is an `Authorization` header written the way JetBrains HTTP Client writes it, so the same files work in IntelliJ, `ijhttp` and `reqtuitui run`. Press **`a`** in the sidebar to set it without writing the header by hand:
+
+- **Bearer:** `Authorization: Bearer {{token}}`.
+- **Basic:** `Authorization: Basic {{user}} {{password}}`. reqtuitui sends it base64-encoded, as JetBrains does; `Basic user:password` (REST Client's form) works too, and an already-encoded value is sent as it is.
+- **OAuth2 client credentials:** `Authorization: Bearer {{$auth.token("my-api")}}`, with the config `my-api` in the environment (below).
+- **On a folder:** the header is written into every request in the folder, nested ones included, and saved at once. A request you create in the folder later gets it too, while all the folder's requests share one. On a request, the line goes into the headers editor, and **`Ctrl + S`** saves it.
+
+Keep tokens and passwords in `http-client.private.env.json` and use them as `{{variables}}`, so they stay out of git.
+
+An OAuth2 config lives under `Security.Auth` in an environment, as JetBrains reads it. Keep the client secret in the private file, as a variable the config uses (below), or in a `Security.Auth` entry with the same id there, whose keys override the shared file's:
+
+```json
+{ "dev": { "Security": { "Auth": { "my-api": {
+  "Type": "OAuth2",
+  "Grant Type": "Client Credentials",
+  "Token URL": "https://idp.example.com/oauth/token",
+  "Client ID": "my-app",
+  "Client Secret": "{{client_secret}}",
+  "Scope": "read write"
+} } } } }
+```
+
+```json
+{ "dev": { "client_secret": "the-secret" } }
+```
+
+The first request that uses `{{$auth.token("my-api")}}` fetches a token from the token URL; later ones reuse it until 30 seconds before it expires (`expires_in`), then fetch a new one. Tokens are kept in memory only and never written to disk, so the app fetches a fresh one after a restart, and `reqtuitui run` fetches once per run. The client id and secret are sent as a Basic header; `"Client Credentials": "in body"` sends them in the form instead. Only the client-credentials grant is supported; a request whose config is missing, incomplete or refused by the server fails with the reason.
 
 ### Headers
 
