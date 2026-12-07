@@ -129,9 +129,16 @@ struct SendFailure {
 /// Whether a failure is the one a hint explains.
 type Matches = fn(&SendFailure) -> bool;
 
-/// Plain-words reasons for well-known send failures, first match wins. Matched on the
-/// cause chain's text, as hyper and rustls report these only as messages.
+/// Plain-words reasons for well-known send failures, first match wins. reqwest's own
+/// flags come first; the rest match the cause chain's text, as hyper and rustls report
+/// these only as messages. That text starts with the URL, so each phrase is one a URL
+/// would not hold, such as rustls' "invalid peer certificate" rather than "certificate".
 const HINTS: &[(Matches, &str)] = &[
+    (
+        |f| f.timeout,
+        "no connection within 30 s; check the host, port and network",
+    ),
+    (|f| f.redirect, "the server redirected too many times"),
     (
         // h2 sends the header beside `:authority`; servers reset the stream (xh #493).
         |f| f.host_over_https && f.chain.contains("http2 error"),
@@ -147,15 +154,10 @@ const HINTS: &[(Matches, &str)] = &[
         "nothing is listening at that host and port; is the server running?",
     ),
     (
-        |f| f.chain.contains("certificate"),
+        |f| f.chain.contains("invalid peer certificate"),
         "the server's TLS certificate is not trusted; for a self-signed or local server, \
          turn certificate checks off in its environment (verifyHostCertificate: false)",
     ),
-    (
-        |f| f.timeout,
-        "no connection within 30 s; check the host, port and network",
-    ),
-    (|f| f.redirect, "the server redirected too many times"),
 ];
 
 /// The plain-words reason for `failure`, if it is a well-known one.
@@ -169,7 +171,11 @@ fn hint(failure: &SendFailure) -> Option<&'static str> {
 /// Whether a request to `url` with `headers` sets its own `Host` over HTTPS, which HTTP/2
 /// can't send cleanly (see [`HINTS`]).
 fn host_over_https(url: &str, headers: &HeaderMap) -> bool {
-    url.starts_with("https:") && headers.contains_key(reqwest::header::HOST)
+    // Schemes ignore case (RFC 3986 §3.1): `HTTPS://` is HTTPS too.
+    let https = url
+        .get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https:"));
+    https && headers.contains_key(reqwest::header::HOST)
 }
 
 /// An HTTP client could not be built; names which certificate setting it was for and
@@ -780,6 +786,8 @@ mod tests {
             HeaderValue::from_static("other.test"),
         )]);
         assert!(host_over_https("https://a.test/", &with_host));
+        assert!(host_over_https("HTTPS://a.test/", &with_host));
+        assert!(!host_over_https("http:", &with_host));
         assert!(!host_over_https("http://a.test/", &with_host));
         assert!(!host_over_https("https://a.test/", &HeaderMap::new()));
     }
@@ -818,6 +826,22 @@ mod tests {
             hint(&timeout)
                 .unwrap()
                 .starts_with("no connection within 30 s")
+        );
+        let timeout_at_a_certificate_url = SendFailure {
+            timeout: true,
+            ..failure("error sending request for url (https://a/certificates): timed out")
+        };
+        assert!(
+            hint(&timeout_at_a_certificate_url)
+                .unwrap()
+                .starts_with("no connection within 30 s"),
+            "the URL's words don't decide the hint"
+        );
+        assert_eq!(
+            hint(&failure(
+                "error sending request for url (https://a/certificate)"
+            )),
+            None
         );
         let redirect = SendFailure {
             redirect: true,

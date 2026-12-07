@@ -28,9 +28,10 @@ pub fn merge(headers: impl IntoIterator<Item = (String, String)>) -> HashMap<Str
 }
 
 fn separator(name: &str) -> &'static str {
-    match name.eq_ignore_ascii_case("cookie") {
-        true => "; ",
-        false => ", ",
+    if name.eq_ignore_ascii_case("cookie") {
+        "; "
+    } else {
+        ", "
     }
 }
 
