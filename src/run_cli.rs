@@ -1,6 +1,5 @@
-//! The shell of `reqtuitui run`: reads the files and environments, sends each request,
-//! runs its response handlers, and prints what came of each as it finishes. What to send
-//! and whether it passed are decided in [`crate::run`].
+//! The shell of `reqtuitui run`: the file, network and terminal side of a headless run.
+//! What to send and whether it passed are decided in [`crate::run`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -47,8 +46,7 @@ pub async fn main(args: &[String]) -> ExitCode {
     }
 }
 
-/// Runs every request `options` names, writes the report it asks for, and returns the exit
-/// status: 0 if all passed, else 1.
+/// The exit status of running every request `options` names: 0 if all passed, else 1.
 async fn start(options: Options) -> Result<u8, Box<dyn Error>> {
     let files = read_files(&options.paths)?;
     let env = environment(&options)?;
@@ -57,7 +55,7 @@ async fn start(options: Options) -> Result<u8, Box<dyn Error>> {
     finish(&runs, options.report.as_ref())
 }
 
-/// Prints the summary of `runs`, writes the `report` asked for, and returns the exit status.
+/// Ends a run with its summary line and `report`, returning the exit status of `runs`.
 fn finish(runs: &[RequestRun], report: Option<&run::Report>) -> Result<u8, Box<dyn Error>> {
     println!("{}", run::summary(runs));
     if let Some(report) = report {
@@ -89,8 +87,49 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Box<dyn Error>
     Ok(files)
 }
 
-fn read_error(path: &Path, e: io::Error) -> Box<dyn Error> {
-    format!("read {}: {e}", path.display()).into()
+fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
+    Box::new(FileError {
+        operation: "read",
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// A file operation that failed, on which path, keeping the `io::Error` as its cause.
+#[derive(Debug)]
+struct FileError {
+    /// What was being done, e.g. "read".
+    operation: &'static str,
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.operation,
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl Error for FileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Wraps an `io::Error` from `operation` on `path`.
+fn file_error(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FileError {
+    let path = path.to_path_buf();
+    move |source| FileError {
+        operation,
+        path,
+        source,
+    }
 }
 
 /// The environment `--env` names, from the env files: those given, else the ones next to
@@ -302,14 +341,15 @@ impl State {
 /// Writes `text` to `file`, making its folder first.
 fn write_report(file: &Path, text: &str) -> Result<(), Box<dyn Error>> {
     if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(file_error("create", dir))?;
     }
-    fs::write(file, text).map_err(|e| format!("write report {}: {e}", file.display()).into())
+    fs::write(file, text).map_err(|e| file_error("write report", file)(e).into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::chain as errors_chain;
     use std::sync::Mutex;
 
     /// A directory under the system temp dir, deleted when dropped.
@@ -464,12 +504,21 @@ GET http://h/fail
         fs::create_dir_all(dir.0.join("none")).unwrap();
         let empty = read_files(&[dir.0.join("none")]).unwrap_err().to_string();
         assert!(empty.starts_with("no .http files in "), "{empty}");
-        let missing = read_files(&[dir.0.join("gone.http")])
-            .unwrap_err()
-            .to_string();
+        let missing = read_files(&[dir.0.join("gone.http")]).unwrap_err();
+        let text = missing.to_string();
         assert!(
-            missing.starts_with("read ") && missing.contains("gone.http"),
-            "{missing}"
+            text.starts_with("read ") && text.contains("gone.http"),
+            "{text}"
+        );
+        assert_eq!(
+            errors_chain(missing.as_ref()),
+            text,
+            "the cause, printed once"
+        );
+        assert!(
+            missing
+                .source()
+                .is_some_and(|cause| cause.is::<io::Error>())
         );
     }
 
@@ -567,6 +616,12 @@ GET http://h/fail
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("create "), "{err}");
+        let err = write_report(&dir.0, "x").err().unwrap();
+        assert!(err.to_string().starts_with("write report "), "{err}");
+        assert!(
+            err.source().is_some_and(|cause| cause.is::<io::Error>()),
+            "the io::Error is kept as the cause"
+        );
     }
 
     fn words(args: &[&str]) -> Vec<String> {

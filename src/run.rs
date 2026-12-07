@@ -46,6 +46,7 @@ pub enum Command {
     Run(Options),
 }
 
+/// The files to run and how to run them.
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
     /// Files and folders, in the order given; never empty.
@@ -63,6 +64,7 @@ pub struct Report {
     pub file: PathBuf,
 }
 
+/// The kind of report file a CI system reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Format {
     Junit,
@@ -224,7 +226,12 @@ fn undefined(request: &ApiRequest, env: Option<&Environment>) -> Option<String> 
         _ => request.body.content.as_deref(),
     };
     std::iter::once(request.url.as_str())
-        .chain(request.headers.values().map(String::as_str))
+        .chain(
+            request
+                .headers
+                .iter()
+                .flat_map(|(name, value)| [name.as_str(), value.as_str()]),
+        )
         .chain(body)
         .find_map(|text| {
             let filled = parser.parse_string(text, env);
@@ -257,6 +264,7 @@ pub struct RequestRun {
     pub outcome: Outcome,
 }
 
+/// What came of one request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     /// The file holds a request reqtuitui can't read.
@@ -268,6 +276,7 @@ pub enum Outcome {
     Answered(Answer),
 }
 
+/// A response to a request, with what its handlers made of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     /// Method and URL, as sent.
@@ -373,6 +382,7 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .collect()
 }
 
+/// The run's last line, counting passed and failed requests and tests, e.g.
 /// "3 requests: 2 passed, 1 failed; 4 tests: 4 passed, 0 failed".
 pub fn summary(runs: &[RequestRun]) -> String {
     let passed = runs.iter().filter(|r| r.passed()).count();
@@ -665,6 +675,15 @@ mod tests {
                 request("http://h", "1", Some("{{ id }}")),
                 Some(&dev),
                 "{{id}} is not defined in environment 'dev'",
+            ),
+            (
+                {
+                    let mut req = request("http://h", "1", None);
+                    req.headers.insert("X-{{side}}".into(), "1".into());
+                    req
+                },
+                Some(&dev),
+                "{{side}} is not defined in environment 'dev'",
             ),
             (
                 request("http://h/{{$uuid}}", "1", None),

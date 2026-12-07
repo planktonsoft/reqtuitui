@@ -178,9 +178,12 @@ pub fn fill_request(
 ) -> Result<ApiRequest, String> {
     let fill = |text: &str| fill(text, globals, response_of);
     req.url = fill(&req.url)?;
-    for value in req.headers.values_mut() {
-        *value = fill(value)?;
-    }
+    // Names too: the engine fills the environment into header names, so globals go there
+    // as well.
+    req.headers = std::mem::take(&mut req.headers)
+        .into_iter()
+        .map(|(name, value)| Ok((fill(&name)?, fill(&value)?)))
+        .collect::<Result<_, String>>()?;
     if let Some(body) = &req.body.content {
         req.body.content = Some(fill(body)?);
     }
