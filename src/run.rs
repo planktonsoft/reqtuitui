@@ -120,7 +120,7 @@ fn value<'a>(
 }
 
 /// `arg` as an option's name and its `=value`, if it is an option.
-fn option(arg: &str) -> Option<(&str, Option<&str>)> {
+pub(crate) fn option(arg: &str) -> Option<(&str, Option<&str>)> {
     if !arg.starts_with('-') || arg == "-" {
         return None;
     }
@@ -283,6 +283,8 @@ pub struct Answer {
     pub target: String,
     pub status: u16,
     pub duration_ms: u128,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
     /// Why each `Set-Cookie` the jar did not take was left out.
     pub cookie_notes: Vec<String>,
     /// What the response handlers did, if the request has any.
@@ -295,7 +297,7 @@ impl RequestRun {
     }
 
     /// What failed the request itself, as against one of its tests.
-    fn problem(&self) -> Option<String> {
+    pub(crate) fn problem(&self) -> Option<String> {
         match &self.outcome {
             Outcome::Unreadable(why) => Some(format!("can't be read: {why}")),
             Outcome::NotSent(why) => Some(format!("not sent: {why}")),
@@ -308,7 +310,7 @@ impl RequestRun {
         }
     }
 
-    fn tests(&self) -> &[crate::handler::TestResult] {
+    pub(crate) fn tests(&self) -> &[crate::handler::TestResult] {
         match &self.outcome {
             Outcome::Answered(Answer {
                 handlers: Some(h), ..
@@ -318,7 +320,7 @@ impl RequestRun {
     }
 }
 
-fn first_line(text: &str) -> &str {
+pub(crate) fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
 
@@ -727,6 +729,8 @@ mod tests {
                 target: "GET http://h/x".into(),
                 status: 200,
                 duration_ms: 12,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: r#"{"ok":true}"#.into(),
                 cookie_notes: vec![],
                 handlers: Some(HandlerOutcome {
                     changes: vec![],

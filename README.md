@@ -247,6 +247,29 @@ api/login.http
 
 Not supported yet in a run, as in the TUI: dynamic variables (`{{$uuid}}`, which stop the request), handlers in a separate file, and pre-request scripts. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
 
+### Sending one request from the command line
+
+`reqtuitui send` sends a request of a `.http` file without the terminal UI and prints its whole response, for you or for a coding agent working on the same files:
+
+```sh
+reqtuitui send api/users.http#me --env dev
+reqtuitui send api/users.http#me --env dev --json
+reqtuitui send api/users.http          # every request of the file
+```
+
+The name after `#` is the request's `###` name. Before it, `send` sends only the requests it reads a response from (`{{login.response.body.$.token}}`), and theirs, in file order; nothing else in the file is sent. Those print one line each; the request you named prints its status, timing, headers, body (JSON indented) and test results. The request line shows the URL as written, `{{variables}}` and all, so secrets stay out of what you paste.
+
+With `--json`, every request sent prints one JSON object on its own line, as it finishes:
+
+```json
+{"version":1,"file":"api/users.http","name":"me","asked":true,"passed":true,"error":null,
+ "tests":[{"name":"authorized","passed":true,"message":null}],"request":"GET {{base}}/me",
+ "status":200,"duration_ms":12,"headers":[{"name":"content-type","value":"application/json"}],
+ "body":"{\"id\":7}","cookie_notes":[],"logs":[]}
+```
+
+(shown wrapped). `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
+
 ### Importing from Postman
 
 ```bash

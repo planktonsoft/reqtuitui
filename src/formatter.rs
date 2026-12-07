@@ -15,7 +15,7 @@ static JSON_HIGHLIGHT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid json highlight regex")
 });
 
-fn prettify_json(raw: &str) -> String {
+pub fn prettify_json(raw: &str) -> String {
     match serde_json::from_str::<Value>(raw) {
         Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.to_string()),
         Err(_) => raw.to_string(),
