@@ -1,8 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::cookies::CookieJar;
+use crate::handler::HandlerOutcome;
 use crate::history::HistoryEntry;
-use crate::models::{ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder};
+use crate::models::{
+    ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler,
+};
 use crate::response_viewer::ResponseViewer;
 use crate::vim::VimMode;
 use tui_input::Input;
@@ -60,13 +63,23 @@ pub enum CurrentScreen {
 pub enum WorkMessage {
     /// The jar is a snapshot: the worker only reads it, and the UI thread
     /// stores the response's cookies, so two requests in flight can't lose updates.
-    RunRequest(ApiRequest, Option<Environment>, CookieJar),
+    RunRequest(Box<ApiRequest>, Option<Environment>, CookieJar),
+    /// Run the response handlers of request `id` for its `response`, starting from
+    /// `globals`, a snapshot as for the jar.
+    RunHandlers {
+        id: String,
+        handlers: Vec<Handler>,
+        response: Box<ApiResponse>,
+        globals: BTreeMap<String, String>,
+    },
 }
 
 /// Messages sent from the background HTTP worker back to the TUI
 pub enum UiMessage {
     RequestStarted(String),
     RequestCompleted(String, Result<ApiResponse, String>),
+    /// What request `id`'s response handlers did.
+    HandlersRan(String, HandlerOutcome),
 }
 
 pub struct App<'a> {
@@ -123,6 +136,11 @@ pub struct App<'a> {
     pub cookie_popup_open: bool,
     pub cookie_input: tui_textarea::TextArea<'a>,
     pub cookie_jar: CookieJar,
+    /// Variables response handlers set with `client.global.set`, kept until the app quits,
+    /// as JetBrains keeps them until the IDE restarts.
+    pub globals: BTreeMap<String, String>,
+    /// What each request's response handlers did on its latest response, by request id.
+    pub handler_results: HashMap<String, HandlerOutcome>,
     /// Unix seconds, set by the shell before each key or worker message: the core reads no
     /// clock, so cookie expiry is decided from this value.
     pub clock: i64,
@@ -178,6 +196,8 @@ impl<'a> App<'a> {
             active_request_id: None,
             loading_requests: HashSet::new(),
             responses: HashMap::new(),
+            globals: BTreeMap::new(),
+            handler_results: HashMap::new(),
 
             vim_emulation_active: false,
             vim_mode: VimMode::Normal, // Start in Normal mode when enabled
@@ -472,6 +492,7 @@ mod tests {
             url: "https://example.com".to_string(),
             method: HttpMethod::GET,
             headers: HashMap::new(),
+            response_handlers: vec![],
             query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::None,

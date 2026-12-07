@@ -1,0 +1,385 @@
+//! `{{...}}` values that come from earlier requests, filled in before a request is sent.
+//!
+//! The rule: in a request's URL, headers and body, `{{name}}` is the global variable
+//! `name` when a response handler set one (`client.global.set`), and
+//! `{{login.response.body.$.token}}` / `{{login.response.headers.X-Token}}` (REST Client
+//! request variables) is that value from the latest response of the request named `login`
+//! in the same file. Anything else is left for the environment. A request variable that
+//! can't be filled in is an error naming it, as sending `{{login...}}` as text would fail
+//! at the server in a way that hides why.
+
+use std::collections::BTreeMap;
+
+use regex::{Captures, Regex};
+use serde_json::Value;
+use serde_json_path::JsonPath;
+
+use crate::models::{ApiRequest, ApiResponse, Collection, CollectionItem};
+
+/// A REST Client request variable: a value from the latest response of `request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestVariable {
+    pub request: String,
+    pub part: Part,
+}
+
+/// Which part of the response a request variable reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// `body.*`: the whole body.
+    Body,
+    /// `body.$...`: the first JSONPath match in a JSON body.
+    BodyPath(String),
+    /// `headers.Name`: the first header of that name, any case.
+    Header(String),
+}
+
+/// Whether `inner`, the text between `{{` and `}}`, is a request variable: `None` if not,
+/// else the variable or why it can't be one.
+pub fn request_variable(inner: &str) -> Option<Result<RequestVariable, String>> {
+    let (request, rest) = inner.split_once('.')?;
+    let (source, rest) = rest.split_once('.').unwrap_or((rest, ""));
+    if !matches!(source, "response" | "request") {
+        return None;
+    }
+    Some(parse_part(source, rest).map(|part| RequestVariable {
+        request: request.to_string(),
+        part,
+    }))
+}
+
+fn parse_part(source: &str, rest: &str) -> Result<Part, String> {
+    if source == "request" {
+        return Err("only response values can be used, not request ones".into());
+    }
+    match rest.split_once('.').unwrap_or((rest, "")) {
+        ("body", "*") => Ok(Part::Body),
+        ("body", path) if path.starts_with('$') => Ok(Part::BodyPath(path.to_string())),
+        ("body", path) if path.starts_with('/') => {
+            Err("XPath is not supported; use JSONPath ($...)".into())
+        }
+        ("headers", name) if !name.is_empty() => Ok(Part::Header(name.to_string())),
+        _ => Err("expected response.body.*, response.body.$..., or response.headers.Name".into()),
+    }
+}
+
+/// `variable`'s value in `response`.
+pub fn value(variable: &RequestVariable, response: &ApiResponse) -> Result<String, String> {
+    match &variable.part {
+        Part::Body => Ok(response.body.clone()),
+        Part::Header(name) => response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| format!("the response has no {name} header")),
+        Part::BodyPath(path) => json_value(path, &response.body),
+    }
+}
+
+/// The first match of JSONPath `path` in `body`: a string as its text, anything else as
+/// JSON.
+fn json_value(path: &str, body: &str) -> Result<String, String> {
+    let query = JsonPath::parse(path).map_err(|e| format!("JSONPath {path:?}: {e}"))?;
+    let json: Value =
+        serde_json::from_str(body).map_err(|e| format!("the response body is not JSON: {e}"))?;
+    match query.query(&json).first() {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(other) => Ok(other.to_string()),
+        None => Err(format!("JSONPath {path} matched nothing in the response")),
+    }
+}
+
+/// The requests of the file that holds request `id`: those directly in the same folder, as
+/// the workspace makes each `.http` file a folder. Empty if `id` is not in `tree`.
+pub fn file_requests<'a>(tree: &'a Collection, id: &str) -> Vec<&'a ApiRequest> {
+    file_of(&tree.items, id)
+        .map(requests_in)
+        .unwrap_or_default()
+}
+
+/// The items of the folder (or root) that directly holds request `id`.
+fn file_of<'a>(items: &'a [CollectionItem], id: &str) -> Option<&'a [CollectionItem]> {
+    let here = items
+        .iter()
+        .any(|item| matches!(item, CollectionItem::Request(r) if r.id == id));
+    if here {
+        return Some(items);
+    }
+    items.iter().find_map(|item| match item {
+        CollectionItem::Folder(folder) => file_of(&folder.items, id),
+        CollectionItem::Request(_) => None,
+    })
+}
+
+fn requests_in(items: &[CollectionItem]) -> Vec<&ApiRequest> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            CollectionItem::Request(r) => Some(r),
+            CollectionItem::Folder(_) => None,
+        })
+        .collect()
+}
+
+/// The latest response of the request named `name` among `requests`, the requests of the
+/// sending request's file, from `responses` (by request id).
+pub fn latest_response<'a>(
+    name: &str,
+    requests: &[&ApiRequest],
+    responses: &'a std::collections::HashMap<String, ApiResponse>,
+) -> Result<&'a ApiResponse, String> {
+    let request = requests
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| format!("no request named '{name}' in this file"))?;
+    responses
+        .get(&request.id)
+        .ok_or_else(|| format!("'{name}' has no response yet; send it first"))
+}
+
+/// `text` with globals and request variables filled in. `response_of` gives the latest
+/// response of a request by name, or why there is none.
+pub fn fill(
+    text: &str,
+    globals: &BTreeMap<String, String>,
+    response_of: &dyn Fn(&str) -> Result<ApiResponse, String>,
+) -> Result<String, String> {
+    let mut failure = None;
+    let filled = placeholder().replace_all(text, |caps: &Captures| {
+        let inner = caps[1].trim();
+        let found = match request_variable(inner) {
+            Some(variable) => {
+                Some(variable.and_then(|v| response_of(&v.request).and_then(|r| value(&v, &r))))
+            }
+            None => globals.get(inner).cloned().map(Ok),
+        };
+        match found {
+            Some(Ok(value)) => value,
+            Some(Err(why)) => {
+                failure.get_or_insert_with(|| format!("{{{{{inner}}}}}: {why}"));
+                caps[0].to_string()
+            }
+            None => caps[0].to_string(),
+        }
+    });
+    match failure {
+        Some(why) => Err(why),
+        None => Ok(filled.into_owned()),
+    }
+}
+
+/// `{{ ... }}`, as the environment's substitution reads it.
+fn placeholder() -> &'static Regex {
+    static PLACEHOLDER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    PLACEHOLDER.get_or_init(|| Regex::new(r"\{\{(.+?)\}\}").expect("a valid regex"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login() -> ApiResponse {
+        ApiResponse {
+            status_code: 200,
+            headers: vec![("X-Token".into(), "h-1".into())],
+            body: r#"{"token":"t-1","user":{"id":7,"roles":["a","b"]}}"#.into(),
+            duration_ms: 1,
+            url: "http://h/login".into(),
+        }
+    }
+
+    fn responses(name: &str) -> Result<ApiResponse, String> {
+        match name {
+            "login" => Ok(login()),
+            other => Err(format!("'{other}' has no response yet; send it first")),
+        }
+    }
+
+    fn fill_with(text: &str, globals: &[(&str, &str)]) -> Result<String, String> {
+        let globals = globals
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        fill(text, &globals, &responses)
+    }
+
+    #[test]
+    fn request_variables_read_the_body_by_jsonpath_or_whole_and_headers() {
+        assert_eq!(
+            fill_with("Bearer {{login.response.body.$.token}}", &[]).unwrap(),
+            "Bearer t-1"
+        );
+        assert_eq!(
+            fill_with(
+                "{{ login.response.body.$.user.id }}/{{login.response.body.$.user.roles}}",
+                &[]
+            )
+            .unwrap(),
+            "7/[\"a\",\"b\"]"
+        );
+        assert_eq!(
+            fill_with("{{login.response.headers.x-token}}", &[]).unwrap(),
+            "h-1"
+        );
+        assert_eq!(
+            fill_with("{{login.response.body.*}}", &[]).unwrap(),
+            login().body
+        );
+    }
+
+    #[test]
+    fn globals_fill_in_and_everything_else_is_left_for_the_environment() {
+        assert_eq!(
+            fill_with(
+                "{{host}}/u/{{id}}?t={{ token }}",
+                &[("id", "7"), ("token", "x")]
+            )
+            .unwrap(),
+            "{{host}}/u/7?t=x"
+        );
+        assert_eq!(
+            fill_with("{{a.b}} {{a.responses.c}}", &[]).unwrap(),
+            "{{a.b}} {{a.responses.c}}"
+        );
+    }
+
+    #[test]
+    fn a_request_variable_that_cannot_be_filled_names_itself_and_why() {
+        let cases = [
+            (
+                "{{other.response.body.*}}",
+                "'other' has no response yet; send it first",
+            ),
+            (
+                "{{login.response.body.$.nope}}",
+                "JSONPath $.nope matched nothing in the response",
+            ),
+            (
+                "{{login.response.headers.X-None}}",
+                "the response has no X-None header",
+            ),
+            (
+                "{{login.request.body.*}}",
+                "only response values can be used, not request ones",
+            ),
+            (
+                "{{login.response.body.//a}}",
+                "XPath is not supported; use JSONPath ($...)",
+            ),
+            (
+                "{{login.response.status}}",
+                "expected response.body.*, response.body.$..., or response.headers.Name",
+            ),
+            (
+                "{{login.response.body.token}}",
+                "expected response.body.*, response.body.$..., or response.headers.Name",
+            ),
+            (
+                "{{login.response.headers.}}",
+                "expected response.body.*, response.body.$..., or response.headers.Name",
+            ),
+            (
+                "{{login.response}}",
+                "expected response.body.*, response.body.$..., or response.headers.Name",
+            ),
+        ];
+        for (text, why) in cases {
+            let inner = &text[2..text.len() - 2];
+            assert_eq!(
+                fill_with(text, &[]),
+                Err(format!("{{{{{inner}}}}}: {why}")),
+                "{text}"
+            );
+        }
+        let bad_path = fill_with("{{login.response.body.$[}}", &[]).unwrap_err();
+        assert!(
+            bad_path.starts_with("{{login.response.body.$[}}: JSONPath \"$[\": "),
+            "{bad_path}"
+        );
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_has_no_jsonpath_values() {
+        let text = ApiResponse {
+            body: "plain".into(),
+            ..login()
+        };
+        let variable = request_variable("login.response.body.$.a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            value(&variable, &text),
+            Err("the response body is not JSON: expected value at line 1 column 1".into())
+        );
+    }
+
+    fn request(id: &str, name: &str) -> ApiRequest {
+        ApiRequest {
+            id: id.into(),
+            name: name.into(),
+            url: String::new(),
+            method: crate::models::HttpMethod::GET,
+            headers: Default::default(),
+            response_handlers: vec![],
+            query_params: Default::default(),
+            body: crate::models::RequestBody {
+                body_type: crate::models::BodyType::None,
+                content: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_files_requests_are_those_in_the_folder_holding_the_request() {
+        use crate::models::Folder;
+        let file = |id: &str, items| {
+            CollectionItem::Folder(Folder {
+                id: id.into(),
+                name: id.into(),
+                items,
+            })
+        };
+        let req = |id: &str| CollectionItem::Request(request(id, id));
+        let tree = Collection {
+            id: "root".into(),
+            name: "root".into(),
+            description: None,
+            items: vec![
+                req("top"),
+                file("a.http", vec![req("a1"), req("a2")]),
+                file("dir", vec![file("b.http", vec![req("b1")]), req("loose")]),
+            ],
+        };
+        let ids = |id: &str| -> Vec<String> {
+            file_requests(&tree, id)
+                .iter()
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        assert_eq!(ids("a2"), ["a1", "a2"]);
+        assert_eq!(ids("b1"), ["b1"]);
+        assert_eq!(ids("loose"), ["loose"]);
+        assert_eq!(ids("top"), ["top"]);
+        assert!(ids("gone").is_empty());
+    }
+
+    #[test]
+    fn the_latest_response_is_found_by_name_among_the_files_requests() {
+        let (a, b) = (request("1", "login"), request("2", "list"));
+        let requests = [&a, &b];
+        let responses = std::collections::HashMap::from([("1".to_string(), login())]);
+        assert_eq!(
+            latest_response("login", &requests, &responses),
+            Ok(&login())
+        );
+        assert_eq!(
+            latest_response("list", &requests, &responses),
+            Err("'list' has no response yet; send it first".into())
+        );
+        assert_eq!(
+            latest_response("gone", &requests, &responses),
+            Err("no request named 'gone' in this file".into())
+        );
+    }
+}

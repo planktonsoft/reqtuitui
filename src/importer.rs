@@ -621,6 +621,7 @@ impl Command {
             method,
             body: request_body(body, &headers),
             headers,
+            response_handlers: vec![],
             query_params: HashMap::new(),
         })
     }

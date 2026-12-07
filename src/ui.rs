@@ -546,6 +546,13 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
     f.render_widget(&app.body_input, chunks[2]);
 
     // Bottom: Response Area
+    let report = app
+        .active_request_id
+        .as_ref()
+        .and_then(|id| app.handler_results.get(id))
+        .map(crate::handler::report)
+        .unwrap_or_default();
+    app.response_viewer.show_handler_report(report);
     app.response_viewer.render(
         f,
         chunks[3],
@@ -593,6 +600,7 @@ mod tests {
             url: "https://example.test/users".to_string(),
             method: HttpMethod::GET,
             headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
+            response_handlers: vec![],
             query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::RawJson,

@@ -9,6 +9,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **JSON Support:** Built-in JSON formatting and request bodies.
 - **Zen Mode:** Full-screen zoom for Headers and Body editors to focus on editing.
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
+- **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
 
 ## Installation
@@ -104,7 +105,7 @@ reqtuitui reads every `.http` file in the `http/` folder of the directory it sta
 - A directory is a folder, and a `.http` file is a folder of the requests in it.
 - Requests directly in a folder are kept in that folder's own file, `<folder>/<folder>.http`; at the top level, `http/requests.http`.
 - Requests are separated by `###` lines, and the text after `###` is the request's name.
-- Saving rewrites only the requests you changed. Comments, `@variables`, `# @directives` and `> {% %}` response handlers stay as they are; handlers are not run yet.
+- Saving rewrites only the requests you changed. Comments, `@variables`, `# @directives` and `> {% %}` response handlers stay as they are.
 - A request reqtuitui can't read (a `TRACE` request, say) is named in the status line and left in its file untouched.
 
 Workspaces saved by earlier versions in the local database are moved to `.http` files in `http/` on first start, when it has none yet.
@@ -158,6 +159,47 @@ Every response a request gets is kept, so you can look back at it after a restar
 - History is kept per request, by the request's name and the folders above it (which name its `.http` file). Renaming a request, or moving it to another folder, starts a fresh history.
 - The last 50 responses per request are kept. A body over 1 MiB is cut, and the list marks it.
 - History lives outside your project, so it is never committed: in `reqtuitui/history/` under your data directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows), one folder per project directory, readable by you only. A `project` file in each names the directory it belongs to.
+
+### Chaining requests
+
+A request can use values from earlier responses, and check its own response, in two ways that JetBrains HTTP Client and VS Code REST Client also read.
+
+**Request variables** (REST Client) read the latest response of another request in the same `.http` file, by its name (the text after `###`):
+
+```http
+### login
+POST {{host}}/login
+
+### me
+GET {{host}}/me
+Authorization: Bearer {{login.response.body.$.token}}
+X-Trace: {{login.response.headers.X-Trace-Id}}
+```
+
+`response.body.*` is the whole body, `response.body.$...` the first JSONPath match in a JSON body, and `response.headers.Name` a header, in any case. A value that can't be filled in (no such request, no response yet, no match) stops the send and the status line says which one and why.
+
+**Response handlers** (JetBrains) run JavaScript after a request's response arrives:
+
+```http
+### login
+POST {{host}}/login
+
+> {%
+  client.global.set("token", response.body.token);
+  client.test("logged in", () => {
+    client.assert(response.status === 200, "status was " + response.status);
+    client.assert(response.headers.valueOf("Content-Type").includes("json"), "not JSON");
+  });
+%}
+```
+
+- `client.global.set(name, value)` keeps a value for this session, and `{{name}}` then fills it into any request, ahead of the environment's variable of that name. Also `get`, `isEmpty`, `clear`, `clearAll`.
+- `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. Each test shows ✅ or ❌ in the response pane, under the time line, and the status line sums them up.
+- `client.log(...)` lines show in the response pane too.
+- `response.status`, `response.body` (parsed when the response is JSON, else text), `response.headers.valueOf(name)` / `valuesOf(name)`, and `response.contentType.mimeType` / `charset`.
+- The response shows before its handlers run. A handler that throws, or has a syntax error, is reported in the status line and stops the handlers after it; what it did before the error is kept. Loops stop after a million turns, and handlers that still haven't finished after 10 seconds are reported and their results not used, so a handler never hangs a request.
+
+Not supported yet: handlers in a separate file (`> ./script.js`), pre-request scripts (`< {% %}`), and saving a response to a file (`>> file`, which is skipped). Globals are not kept after reqtuitui closes.
 
 ### Cookie Jar Management
 

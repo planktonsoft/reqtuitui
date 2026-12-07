@@ -69,6 +69,10 @@ pub struct ApiRequest {
     pub headers: HashMap<String, String>,
     pub query_params: HashMap<String, String>,
     pub body: RequestBody,
+    /// The JetBrains response handlers after the request in its `.http` file, in order.
+    /// The file keeps them; the app runs them once a response arrives.
+    #[serde(default)]
+    pub response_handlers: Vec<Handler>,
     // No `deny_unknown_fields`: requests saved by older versions still carry
     // the removed `pre_script`/`post_script` fields and must keep loading.
 }
@@ -76,6 +80,15 @@ pub struct ApiRequest {
 // -----------------------------------------
 // 3. COLLECTION MODELS
 // -----------------------------------------
+
+/// A JetBrains response handler (`> ...` after a request).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub enum Handler {
+    /// `> {% script %}`: the JavaScript between the markers.
+    Script(String),
+    /// `> path/to/handler.js`: a script in another file.
+    File(String),
+}
 
 /// A Collection can contain direct requests or nested folders
 #[derive(Debug, Serialize, Deserialize, Clone)]

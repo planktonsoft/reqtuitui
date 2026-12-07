@@ -15,6 +15,7 @@ use crate::app::{
 };
 use crate::cookies::{CookieError, CookieJar};
 use crate::errors;
+use crate::handler::{self, HandlerOutcome};
 use crate::headers;
 use crate::history::{self, HistoryEntry, HistoryKey};
 use crate::importer;
@@ -23,6 +24,7 @@ use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
 use crate::response_viewer::{FilterChange, ViewSwitch};
+use crate::variables;
 use crate::vim::{VimMode, apply_vim_style, handle_vim_key};
 
 // -----------------------------------------
@@ -51,6 +53,14 @@ pub enum Io {
     RecordHistory(HistoryKey, Box<HistoryEntry>),
     /// Read a request's history, for [`Then::ShowHistory`].
     LoadHistory(HistoryKey),
+    /// Hand request `id`'s response handlers to the network worker, to run for `response`
+    /// from a snapshot of `globals`. Failing to do so is fatal, as for `SendRequest`.
+    RunHandlers {
+        id: String,
+        handlers: Vec<crate::models::Handler>,
+        response: Box<ApiResponse>,
+        globals: BTreeMap<String, String>,
+    },
 }
 
 /// What an [`Io`] read, for the [`Then`] that uses it; most read nothing.
@@ -804,6 +814,7 @@ fn new_request(app: &mut App) -> Vec<Effect> {
         url: "http://".to_string(),
         method: HttpMethod::GET,
         headers: HashMap::new(),
+        response_handlers: vec![],
         query_params: HashMap::new(),
         body: RequestBody {
             body_type: BodyType::None,
@@ -1052,6 +1063,10 @@ fn show_past_response(app: &mut App) {
     app.is_loading = false;
     app.response_viewer.reset_scroll();
     app.active_response = Some(entry.response.clone());
+    // The handlers' report was for the latest response, not this one.
+    if let Some(id) = &app.active_request_id {
+        app.handler_results.remove(id);
+    }
     let when = history::utc(entry.received_at);
     set_status(app, format!("📜 '{}' as answered at {when}.", list.title));
 }
@@ -1088,19 +1103,39 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
     }
 }
 
-/// Sends `req` as the editors show it, with its own cookies in one `Cookie` header and the
-/// active environment for `{{variables}}`.
+/// Sends `req` as the editors show it, with globals and request variables filled in, its
+/// own cookies in one `Cookie` header, and the active environment for other `{{variables}}`.
 ///
 /// The jar is not added here: which of its cookies go depends on the URL after
 /// `{{variables}}` are resolved, so the engine adds them from the snapshot the shell sends.
 fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
-    let mut req = editor_request(app, req, "❌ Not sent: ")?;
+    let req = editor_request(app, req, "❌ Not sent: ")?;
+    let mut req = with_variables(app, req)
+        .map_err(|e| set_status(app, format!("❌ Not sent: {e}")))
+        .ok()?;
     req.headers = with_one_cookie_header(req.headers);
     let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
     Some(Effect::new(
         Io::SendRequest(Box::new(req), env),
         Then::Nothing,
     ))
+}
+
+/// `req` with globals and request variables filled into its URL, header values and body,
+/// or why one can't be. Request variables name requests in `req`'s own file.
+fn with_variables(app: &App, mut req: ApiRequest) -> Result<ApiRequest, String> {
+    let requests = variables::file_requests(&app.root_collection, &req.id);
+    let response_of =
+        |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
+    let fill = |text: &str| variables::fill(text, &app.globals, &response_of);
+    req.url = fill(&req.url)?;
+    for value in req.headers.values_mut() {
+        *value = fill(value)?;
+    }
+    if let Some(body) = &req.body.content {
+        req.body.content = Some(fill(body)?);
+    }
+    Ok(req)
 }
 
 /// `headers` with every spelling of the `Cookie` header (`cookie`, `COOKIE`, ...) folded
@@ -1256,7 +1291,28 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
             vec![]
         }
         UiMessage::RequestCompleted(id, result) => request_completed(app, id, result),
+        UiMessage::HandlersRan(id, outcome) => {
+            handlers_ran(app, id, outcome);
+            vec![]
+        }
     }
+}
+
+/// Applies `outcome`, what request `id`'s response handlers did, to the app: their changes
+/// go to the globals, the outcome is kept for the response pane, and its summary goes to
+/// the status line, naming the request unless it is selected.
+fn handlers_ran(app: &mut App, id: String, outcome: HandlerOutcome) {
+    handler::apply(&mut app.globals, &outcome.changes);
+    if let Some(summary) = handler::summary(&outcome) {
+        let name = history::find(&app.root_collection, &id).map(|(_, req)| req.name.clone());
+        match name {
+            Some(name) if app.active_request_id.as_ref() != Some(&id) => {
+                set_status(app, format!("'{name}': {summary}"));
+            }
+            _ => set_status(app, summary),
+        }
+    }
+    app.handler_results.insert(id, outcome);
 }
 
 fn request_started(app: &mut App, id: String) {
@@ -1265,6 +1321,7 @@ fn request_started(app: &mut App, id: String) {
         app.response_viewer.reset_scroll();
         app.active_response = None;
     }
+    app.handler_results.remove(&id);
     app.loading_requests.insert(id);
 }
 
@@ -1280,6 +1337,10 @@ fn request_completed(
         Ok(response) => record_history(app, &id, response),
         Err(_) => None,
     };
+    let handlers = match &result {
+        Ok(response) => run_handlers(app, &id, response),
+        Err(_) => None,
+    };
     let stored = match &result {
         Ok(response) => store_response(app, &id, response),
         Err(_) => Ok((vec![], vec![])),
@@ -1289,7 +1350,25 @@ fn request_completed(
     }
     // After `show_result`, so "Request completed." cannot hide the error.
     let stored = report_cookies(app, stored);
-    recorded.into_iter().chain(stored).collect()
+    recorded.into_iter().chain(stored).chain(handlers).collect()
+}
+
+/// Runs request `id`'s response handlers for `response`, if it has any and is still in
+/// the tree. They run after the response is shown, so a slow one never holds it back.
+fn run_handlers(app: &App, id: &str, response: &ApiResponse) -> Option<Effect> {
+    let (_, req) = history::find(&app.root_collection, id)?;
+    if req.response_handlers.is_empty() {
+        return None;
+    }
+    Some(Effect::new(
+        Io::RunHandlers {
+            id: id.to_string(),
+            handlers: req.response_handlers.clone(),
+            response: Box::new(response.clone()),
+            globals: app.globals.clone(),
+        },
+        Then::Nothing,
+    ))
 }
 
 /// The effects of storing a response's cookies, putting any failure, or any cookie the
@@ -1471,6 +1550,7 @@ mod tests {
     use super::*;
     use crate::models::{Collection, CollectionItem};
     use proptest::prelude::*;
+    use tui_textarea::TextArea;
 
     // --- Fixtures ---
 
@@ -1481,6 +1561,7 @@ mod tests {
             url: format!("http://h/{id}"),
             method,
             headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
+            response_handlers: vec![],
             query_params: HashMap::new(),
             body: RequestBody {
                 body_type,
@@ -3334,5 +3415,162 @@ mod tests {
         let text = variables_text(&env);
         assert_eq!(text, ["a=1", PRIVATE_MARKER, "t=s", "u=v"]);
         assert_eq!(parse_env_vars_from_ui(&text).unwrap(), env.variables);
+    }
+
+    #[test]
+    fn sending_fills_in_globals_and_values_from_the_files_latest_responses() {
+        let mut app = app();
+        app.responses
+            .insert("r1".into(), response(r#"{"id":5,"tag":"t"}"#, &[]));
+        app.globals.insert("token".into(), "x".into());
+        app.url_input = tui_input::Input::default()
+            .with_value("{{base}}/{{One.response.body.$.id}}?t={{token}}".into());
+        app.headers_input = TextArea::from(["X-Tag: {{One.response.body.$.tag}}"]);
+        app.body_input = TextArea::from(["{\"t\": \"{{ token }}\"}"]);
+        let Io::SendRequest(req, _) = only(step(&mut app, key(KeyCode::Enter))).io else {
+            panic!("expected SendRequest");
+        };
+        assert_eq!(req.url, "{{base}}/5?t=x", "the environment fills the rest");
+        assert_eq!(req.headers["X-Tag"], "t");
+        assert_eq!(req.body.content.as_deref(), Some("{\"t\": \"x\"}"));
+    }
+
+    #[test]
+    fn a_request_variable_that_cannot_be_filled_stops_the_send() {
+        let mut app = app();
+        for (text, why) in [
+            (
+                "{{Two.response.body.*}}",
+                "no request named 'Two' in this file",
+            ),
+            (
+                "{{One.response.body.*}}",
+                "'One' has no response yet; send it first",
+            ),
+        ] {
+            app.body_input = TextArea::from([text]);
+            assert!(step(&mut app, key(KeyCode::Enter)).is_empty(), "{text}");
+            assert_eq!(status(&app), format!("❌ Not sent: {text}: {why}"));
+        }
+        app.body_input = TextArea::from(["{}"]);
+        app.headers_input = TextArea::from(["A: {{One.response.body.*}}"]);
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        app.headers_input = TextArea::from(["A: 1"]);
+        app.url_input = tui_input::Input::default().with_value("{{One.response.body.*}}".into());
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+    }
+
+    /// `app` with request r1 holding one response handler.
+    fn app_with_handler() -> App<'static> {
+        let mut app = app();
+        let mut r1 = tree_request(&app, "r1");
+        r1.response_handlers = vec![crate::models::Handler::Script("1".into())];
+        app.update_request_in_tree(&r1);
+        app.globals.insert("a".into(), "1".into());
+        app
+    }
+
+    #[test]
+    fn a_response_runs_its_requests_handlers_from_the_globals_as_they_stand() {
+        let mut app = app_with_handler();
+        let effects = without_history(on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("ok", &[]))),
+        ));
+        let Io::RunHandlers {
+            id,
+            handlers,
+            response: sent,
+            globals,
+        } = only(effects).io
+        else {
+            panic!("expected RunHandlers");
+        };
+        assert_eq!((id.as_str(), handlers.len()), ("r1", 1));
+        assert_eq!((sent.body.as_str(), globals), ("ok", app.globals.clone()));
+        assert_eq!(
+            app.active_response.as_ref().unwrap().body,
+            "ok",
+            "shown first"
+        );
+
+        let failed = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Err("refused".into())),
+        );
+        assert!(failed.is_empty(), "no response, no handlers");
+    }
+
+    fn outcome(changes: Vec<handler::GlobalChange>, passed: &[bool]) -> HandlerOutcome {
+        HandlerOutcome {
+            changes,
+            tests: passed
+                .iter()
+                .map(|&passed| handler::TestResult {
+                    name: "t".into(),
+                    passed,
+                    message: None,
+                })
+                .collect(),
+            logs: vec![],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn what_handlers_did_is_applied_kept_and_summed_up() {
+        use handler::GlobalChange::{Clear, Set};
+        let mut app = app_with_handler();
+        let ran = outcome(
+            vec![
+                Set {
+                    name: "b".into(),
+                    value: "2".into(),
+                },
+                Clear { name: "a".into() },
+            ],
+            &[true],
+        );
+        assert!(
+            on_ui_message(&mut app, UiMessage::HandlersRan("r1".into(), ran.clone())).is_empty()
+        );
+        assert_eq!(app.globals, BTreeMap::from([("b".into(), "2".into())]));
+        assert_eq!(app.handler_results["r1"], ran);
+        assert_eq!(status(&app), "✅ 1 test passed");
+
+        on_ui_message(
+            &mut app,
+            UiMessage::HandlersRan("r2".into(), outcome(vec![], &[false])),
+        );
+        assert_eq!(status(&app), "'Two': ❌ 1 of 1 tests failed: t");
+        app.status_message = None;
+        on_ui_message(
+            &mut app,
+            UiMessage::HandlersRan("gone".into(), outcome(vec![], &[])),
+        );
+        assert_eq!(app.status_message, None, "nothing to say");
+        assert!(app.handler_results.contains_key("gone"));
+    }
+
+    #[test]
+    fn a_handlers_report_goes_when_its_response_is_replaced() {
+        let mut app = app_with_handler();
+        let ran = |app: &mut App| {
+            on_ui_message(
+                app,
+                UiMessage::HandlersRan("r1".into(), outcome(vec![], &[true])),
+            );
+        };
+        ran(&mut app);
+        on_ui_message(&mut app, UiMessage::RequestStarted("r1".into()));
+        assert!(app.handler_results.is_empty(), "a new response is coming");
+        ran(&mut app);
+        app.history_list = Some(HistoryList {
+            title: "One".into(),
+            entries: vec![past("old", 0)],
+            selected: 0,
+        });
+        step(&mut app, key(KeyCode::Enter));
+        assert!(app.handler_results.is_empty(), "a past response is shown");
     }
 }

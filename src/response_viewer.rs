@@ -34,6 +34,8 @@ pub struct ResponseViewer {
     filtered: Option<Filtered>,
     /// The filter line at the bottom of the pane, while the user types a filter.
     filter_line: Option<Input>,
+    /// What the response handlers reported for the response shown, one row each.
+    handler_report: Vec<String>,
 }
 
 /// A filter's matches in one body; `matches` is `None` if the body is not JSON.
@@ -234,9 +236,13 @@ fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
 }
 
 /// The lines above the body: the state while there is no response; or the status, time and
-/// body size, every response header, and a blank line. Each is its own `Line`: a `\n` inside
+/// body size, the response handlers' `report`, every response header, and a blank line. Each is its own `Line`: a `\n` inside
 /// one `Line` does not break it.
-fn head_lines(is_loading: bool, response: Option<&ApiResponse>) -> Vec<Line<'static>> {
+fn head_lines(
+    is_loading: bool,
+    response: Option<&ApiResponse>,
+    report: &[String],
+) -> Vec<Line<'static>> {
     match (is_loading, response) {
         (true, _) => vec![Line::raw("Sending request...")],
         (false, None) => vec![Line::raw("Awaiting request...")],
@@ -249,6 +255,7 @@ fn head_lines(is_loading: bool, response: Option<&ApiResponse>) -> Vec<Line<'sta
                     size_label(resp.body.len())
                 )),
             ];
+            lines.extend(report.iter().map(|row| Line::raw(row.clone())));
             lines.extend(
                 resp.headers
                     .iter()
@@ -450,7 +457,14 @@ impl ResponseViewer {
             filter: None,
             filtered: None,
             filter_line: None,
+            handler_report: vec![],
         }
+    }
+
+    /// Shows `rows`, the response handlers' report, under the response's time line, until
+    /// the next call.
+    pub fn show_handler_report(&mut self, rows: Vec<String>) {
+        self.handler_report = rows;
     }
 
     /// Switches between raw text and the JSON tree of the response `body`, or of the filter's
@@ -650,7 +664,7 @@ impl ResponseViewer {
         f.render_widget(block, area);
         let inner = self.render_filter_line(f, inner, focused);
 
-        let head = head_lines(is_loading, active_response);
+        let head = head_lines(is_loading, active_response, &self.handler_report);
         let head_rows: usize = head
             .iter()
             .map(|l| wrapped_rows(l.clone(), inner.width))
@@ -703,6 +717,49 @@ impl ResponseViewer {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn the_handlers_report_follows_the_time_line() {
+        let resp = ApiResponse {
+            status_code: 200,
+            headers: vec![("A".into(), "1".into())],
+            body: String::new(),
+            duration_ms: 3,
+            url: String::new(),
+        };
+        let rows = |report: &[String]| -> Vec<String> {
+            head_lines(false, Some(&resp), report)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            rows(&["✅ ok".into(), "❌ bad".into()]),
+            [
+                "Status: 200 OK",
+                "Time: 3ms · Size: 0 B",
+                "✅ ok",
+                "❌ bad",
+                "A: 1",
+                ""
+            ]
+        );
+        assert_eq!(rows(&[]).len(), 4);
+        let mut viewer = ResponseViewer::new();
+        viewer.show_handler_report(vec!["✅ ok".into()]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp), false))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("✅") && screen.contains(" ok"), "{screen}");
+    }
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
@@ -1584,7 +1641,7 @@ mod tests {
 
                 // What goes above the body is `head_lines`' choice, not drawing; only the
                 // drawing is under test here, so the spec takes the same lines.
-                let meta = head_lines(false, Some(resp));
+                let meta = head_lines(false, Some(resp), &[]);
                 text.lines.splice(0..0, meta);
 
                 text
