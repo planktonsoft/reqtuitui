@@ -832,6 +832,60 @@ mod tests {
         );
     }
 
+    /// A server that answers one request with the body it received, read to its
+    /// `Content-Length` (none means empty).
+    async fn body_echo_server() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            let head_end = loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                received.extend_from_slice(&buf[..n]);
+                if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&received[..head_end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            while received.len() < head_end + length {
+                let n = socket.read(&mut buf).await.unwrap();
+                received.extend_from_slice(&buf[..n]);
+            }
+            let body = &received[head_end..head_end + length];
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        addr
+    }
+
+    // Switching body type keeps the old content (Ctrl+B), so None must ignore it.
+    #[tokio::test]
+    async fn only_a_body_type_other_than_none_sends_the_content() {
+        for (body_type, sent) in [(BodyType::None, ""), (BodyType::RawText, "leftover")] {
+            let addr = body_echo_server().await;
+            let mut req = get_request(format!("http://{addr}"));
+            req.method = HttpMethod::POST;
+            let req_type = format!("{body_type:?}");
+            req.body = RequestBody {
+                body_type,
+                content: Some("leftover".to_string()),
+            };
+            let manager = HttpManager::new().unwrap();
+            let resp = manager
+                .execute(req, None, &CookieJar::default())
+                .await
+                .unwrap();
+            assert_eq!(resp.body, sent, "{:?}", req_type);
+        }
+    }
+
     fn get_request(url: String) -> ApiRequest {
         ApiRequest {
             id: "1".to_string(),
