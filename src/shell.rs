@@ -240,7 +240,6 @@ const ENVIRONMENTS_MOVED: &str = "🔐 Environments moved to ./http/http-client.
 fn all_private(envs: Vec<Environment>) -> Vec<Environment> {
     envs.into_iter()
         .map(|env| Environment {
-            auth: Default::default(),
             id: env.name.clone(),
             variables: env
                 .variables

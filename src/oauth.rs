@@ -100,12 +100,11 @@ pub fn config(
     })
 }
 
-/// A config value as text: strings as they are, numbers and booleans printed.
+/// A config value as text: strings as they are, numbers printed.
 fn text(config: &Map<String, Value>, key: &str) -> Option<String> {
     match config.get(key)? {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
 }

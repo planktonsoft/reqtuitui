@@ -1042,6 +1042,40 @@ mod tests {
         assert!(draw(&mut app).contains("Configs: none in the active environment (Security.Auth)"));
     }
 
+    #[test]
+    fn the_auth_popup_marks_the_row_with_the_cursor_and_puts_the_cursor_in_its_field() {
+        use crate::app::{AuthForm, fields};
+        let mut app = sample_app();
+        let values = vec!["ada".to_string(), "pw".to_string()];
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for row in 0..3 {
+            app.auth_form = Some(AuthForm {
+                target: AuthTarget::Request,
+                kind: auth::Kind::Basic,
+                fields: fields(auth::Kind::Basic, &values),
+                row,
+                configs: vec![],
+            });
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            // The popup is 64 wide and 6 high, centred: its first text row is 18, column 29.
+            let (left, top) = ((120 - 64) / 2 + 1, (40 - 6) / 2 + 1);
+            let yellow: Vec<u16> = (0..3)
+                .filter(|r| buf[(left, top + r)].fg == Color::Yellow)
+                .collect();
+            assert_eq!(yellow, [row as u16], "row {row}");
+            let cursor = terminal.get_cursor_position().unwrap();
+            match row {
+                0 => {}
+                _ => assert_eq!(
+                    (cursor.x, cursor.y),
+                    (left + 16 + values[row - 1].len() as u16, top + row as u16),
+                    "row {row}"
+                ),
+            }
+        }
+    }
+
     /// The status bar's text and background, as drawn. It runs along the bottom of the main
     /// panel, right of the sidebar, so the background is read at the screen's right edge.
     fn status_bar_as_drawn(app: &mut App) -> (String, Color) {

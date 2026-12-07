@@ -67,7 +67,6 @@ impl AuthForm {
         *self = AuthForm {
             kind,
             fields: fields(kind, &defaults),
-            row: 0,
             ..self.clone()
         };
     }
