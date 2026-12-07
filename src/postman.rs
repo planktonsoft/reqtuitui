@@ -1077,6 +1077,7 @@ mod tests {
             {"name": "Login", "request": "http://h/login"},
             {"name": "Users / Admin", "item": [{"name": "List\nall", "request": "http://h/u"}]},
             {"name": "Users / Admin", "item": []},
+            {"name": "Users / Admin", "item": []},
             {"name": ".hidden", "item": []},
             {"name": "", "item": []},
             {"name": "Ghost"}
@@ -1089,11 +1090,12 @@ mod tests {
                 "Users - Admin/",
                 "  List all",
                 "Users - Admin 2/",
+                "Users - Admin 3/",
                 "hidden/",
                 "Untitled/"
             ]
         );
-        assert_eq!(counts(&imported.folder.items), (2, 4));
+        assert_eq!(counts(&imported.folder.items), (2, 5));
         assert_eq!(
             notes(&imported),
             ["Shop: \"Ghost\" is neither a request nor a folder; left out"]
@@ -1366,6 +1368,7 @@ mod tests {
                 {"key": "host", "value": "h", "type": "default", "enabled": true},
                 {"key": "pin", "value": 1234, "type": "secret"},
                 {"key": "AuthToken", "value": "t"},
+            {"key": "debug", "value": true},
                 {"key": "old", "value": "x", "enabled": false}
             ]})
             .to_string(),
@@ -1381,7 +1384,8 @@ mod tests {
             [
                 ("host", "h", false),
                 ("pin", "1234", true),
-                ("AuthToken", "t", true)
+                ("AuthToken", "t", true),
+                ("debug", "true", false)
             ]
         );
         assert_eq!((env.id.as_str(), env.name.as_str()), ("dev", "dev"));
