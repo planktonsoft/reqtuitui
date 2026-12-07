@@ -3,6 +3,7 @@
 //! [`crate::postman`].
 
 use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,7 +12,7 @@ use crate::env_file::{self, EnvFiles};
 use crate::errors::{self, file_error};
 use crate::models::{CollectionItem, Environment};
 use crate::postman::{self, Imported};
-use crate::storage::StorageManager;
+use crate::storage::{StorageError, StorageManager};
 use crate::workspace;
 use crate::workspace_dir::{self, Workspace};
 
@@ -21,7 +22,7 @@ usage: reqtuitui import postman <collection.json> [<environment.json>...]
 Imports a Postman Collection v2.1 export into ./http as one folder named after the
 collection, and Postman environment exports into ./http's env files (secrets into the
 git-ignored http-client.private.env.json). Nothing is overwritten: a folder or environment
-that already exists stops the import. What could not be imported is listed.";
+that already exists, or an environment given twice, stops the import. What could not be imported is listed.";
 
 /// Exit status when nothing was imported.
 const NOT_IMPORTED: u8 = 2;
@@ -182,8 +183,10 @@ fn refuse_unmoved(db: &Path, no_files: bool, env_files: &EnvFiles) -> Result<(),
     if !db.exists() {
         return Ok(());
     }
-    let storage = StorageManager::new(&db.display().to_string())
-        .map_err(|e| format!("open {} (is reqtuitui running?): {e}", db.display()))?;
+    let storage = StorageManager::new(&db.display().to_string()).map_err(|source| DbOpenError {
+        db: db.to_path_buf(),
+        source,
+    })?;
     match unmoved(&storage, no_files, env_files)? {
         true => Err(format!(
             "{} still holds requests or environments from an older version; start reqtuitui once so it moves them to ./http, then import",
@@ -191,6 +194,26 @@ fn refuse_unmoved(db: &Path, no_files: bool, env_files: &EnvFiles) -> Result<(),
         )
         .into()),
         false => Ok(()),
+    }
+}
+
+/// The old database at `db` could not be opened, keeping the storage error as its cause.
+#[derive(Debug)]
+struct DbOpenError {
+    db: PathBuf,
+    source: StorageError,
+}
+
+impl fmt::Display for DbOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let db = self.db.display();
+        write!(f, "open {db} (is reqtuitui running?): {}", self.source)
+    }
+}
+
+impl Error for DbOpenError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -417,6 +440,18 @@ mod tests {
             "{unreadable}"
         );
         assert_eq!(dir.files(), before);
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_opened_keeps_its_cause() {
+        let dir = TempDir::new();
+        let _held = unlocked(|| StorageManager::new(&dir.db().display().to_string())).unwrap();
+        let err = refuse_unmoved(&dir.db(), true, &EnvFiles::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("(is reqtuitui running?): "),
+            "{err}"
+        );
+        assert!(err.source().is_some_and(|cause| cause.is::<StorageError>()));
     }
 
     fn old_db(dir: &TempDir, requests: bool, envs: bool) {

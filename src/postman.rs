@@ -379,6 +379,7 @@ fn api_request(
     }
 }
 
+/// The body of a request that sends none.
 fn no_body() -> RequestBody {
     RequestBody {
         body_type: BodyType::None,
@@ -543,6 +544,8 @@ fn body(
     }
 }
 
+/// A raw body's text, with the `Content-Type` and body type its language implies (text
+/// when Postman names none or one the table lacks).
 fn raw_body(body: &Body) -> (String, &'static str, BodyType) {
     let language = body
         .options
@@ -561,6 +564,7 @@ fn raw_body(body: &Body) -> (String, &'static str, BodyType) {
     )
 }
 
+/// The enabled `fields` as a form-urlencoded body; a note for each disabled one.
 fn form_body(fields: &[Pair], notes: &mut Vec<String>) -> String {
     let mut out = vec![];
     for field in fields {
@@ -595,6 +599,7 @@ fn form_encode(text: &str) -> String {
     out
 }
 
+/// `text` form-urlencoded: unreserved bytes as they are, space as `+`, others as `%XX`.
 fn encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
@@ -645,13 +650,28 @@ fn apply_auth(
         Ok(None) => return,
         Err(why) => return notes.push(why),
     };
-    notes.extend(literal_credential(&auth.kind, &credential));
+    // Only a credential that was written needs moving out of the file.
+    match place(placed, headers, url, &auth.kind) {
+        Some(why) => notes.push(why),
+        None => notes.extend(literal_credential(&auth.kind, &credential)),
+    }
+}
+
+/// Writes `placed` into the request's query or headers; why not, if the request sets
+/// that header itself.
+fn place(
+    placed: Placed,
+    headers: &mut Vec<(String, String)>,
+    url: &mut String,
+    kind: &str,
+) -> Option<String> {
     match placed {
         Placed::Query(key, value) => {
             let sep = if url.contains('?') { '&' } else { '?' };
             url.push_str(&format!("{sep}{key}={value}"));
+            None
         }
-        Placed::Header(name, value) => notes.extend(add_header(headers, name, value, &auth.kind)),
+        Placed::Header(name, value) => add_header(headers, name, value, kind),
     }
 }
 
@@ -767,6 +787,7 @@ fn scripts(at: &str, events: &[Event]) -> Vec<Note> {
         .collect()
 }
 
+/// The words a note uses for Postman's script event `listen`.
 fn script_kind(listen: &str) -> &str {
     match listen {
         "prerequest" => "pre-request",
@@ -775,6 +796,7 @@ fn script_kind(listen: &str) -> &str {
     }
 }
 
+/// Whether `script` holds a line that isn't blank, so leaving it out loses something.
 fn has_code(script: &Value) -> bool {
     match script.get("exec") {
         Some(Value::Array(lines)) => lines
@@ -785,6 +807,7 @@ fn has_code(script: &Value) -> bool {
     }
 }
 
+/// The collection's enabled variables as env variables; a note for each disabled one.
 fn collection_variables(at: &str, pairs: &[Pair]) -> (Vec<EnvVariable>, Vec<Note>) {
     let mut notes = vec![];
     let variables = pairs
@@ -832,6 +855,7 @@ pub fn environment(json: &str) -> Result<(Environment, Vec<Note>), String> {
     Ok((named_environment(&pm.name, variables), notes))
 }
 
+/// An environment called `name` holding `variables`, with certificate checks on.
 fn named_environment(name: &str, variables: Vec<EnvVariable>) -> Environment {
     Environment {
         id: name.to_string(),
@@ -911,6 +935,13 @@ pub fn clash(
             "a folder named {folder:?} is already in ./http; rename or move it first"
         ));
     }
+    let twice = repeated_names(new);
+    if !twice.is_empty() {
+        return Some(format!(
+            "environment(s) {} given more than once; each would overwrite the last, so rename them in Postman first",
+            twice.join(", ")
+        ));
+    }
     let taken: Vec<&str> = new
         .iter()
         .filter(|env| existing.iter().any(|old| old.name == env.name))
@@ -922,6 +953,18 @@ pub fn clash(
             taken.join(", ")
         )
     })
+}
+
+/// The names more than one of `envs` has, each once, in the order they first repeat.
+fn repeated_names(envs: &[Environment]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    let mut twice = vec![];
+    for env in envs {
+        if !seen.insert(env.name.as_str()) && !twice.contains(&env.name.as_str()) {
+            twice.push(env.name.as_str());
+        }
+    }
+    twice
 }
 
 /// How many requests and folders `items` holds, nested ones included.
@@ -1188,7 +1231,6 @@ mod tests {
             notes(&imported),
             [
                 "Shop/ops/basic: basic auth holds a literal credential, now in the .http file; move it to a private env variable",
-                "Shop/ops/own: basic auth holds a literal credential, now in the .http file; move it to a private env variable",
                 "Shop/ops/own: basic auth left out: the request sets Authorization itself",
                 "Shop/ops/vars: basic auth uses variables, which can't be encoded ahead of time; left out (set an Authorization header)",
                 "Shop/ops/aws: awsv4 auth left out: it can't be written as a header",
@@ -1420,6 +1462,19 @@ mod tests {
                 "environment(s) qa, dev already in ./http's env files; rename them in Postman or here first"
             )
         );
+    }
+
+    #[test]
+    fn an_import_never_writes_two_environments_with_one_name() {
+        let env = |name: &str| named_environment(name, vec![]);
+        let given = [env("dev"), env("qa"), env("dev"), env("dev"), env("qa")];
+        assert_eq!(
+            clash(&[], "New", &[env("dev")], &given).as_deref(),
+            Some(
+                "environment(s) dev, qa given more than once; each would overwrite the last, so rename them in Postman first"
+            )
+        );
+        assert_eq!(clash(&[], "New", &[], &[env("dev"), env("qa")]), None);
     }
 
     #[test]
