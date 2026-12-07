@@ -225,7 +225,7 @@ api/login.http
 - Results go to stdout, problems that stop the run to stderr. The exit status is 0 when every request passed, 1 when any request or test failed, and 2 when the run could not start (bad arguments, a file that can't be read, an unknown environment).
 - URLs print as written in the file, so tokens filled into them stay out of CI logs.
 
-Not supported yet in a run, as in the TUI: dynamic variables (`{{$uuid}}`, which stop the request), handlers in a separate file, and pre-request scripts. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`.
+Not supported yet in a run, as in the TUI: dynamic variables (`{{$uuid}}`, which stop the request), handlers in a separate file, and pre-request scripts. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
 
 ### Cookie Jar Management
 

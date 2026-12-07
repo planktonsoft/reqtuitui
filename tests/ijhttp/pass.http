@@ -6,6 +6,7 @@ Content-Type: application/json
 
 > {%
     client.global.set("token", response.body.token);
+    client.global.set("trace", response.headers.valueOf("X-Trace"));
     client.test("login answered", function () {
         client.assert(response.status === 200, "status " + response.status);
     });
@@ -14,7 +15,7 @@ Content-Type: application/json
 ### me
 GET http://{{host}}/me?user={{user}}
 Authorization: Bearer {{token}}
-X-Trace: {{login.response.headers.X-Trace}}
+X-Trace: {{trace}}
 
 > {%
     client.test("me sees the token", function () {
