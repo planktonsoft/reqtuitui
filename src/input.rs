@@ -64,6 +64,12 @@ pub enum Io {
     RecordHistory(HistoryKey, Box<HistoryEntry>),
     /// Read a request's history, for [`Then::ShowHistory`].
     LoadHistory(HistoryKey),
+    /// Hand the terminal to the user's editor on `text`, written to a file ending in
+    /// `.extension`, and read back what they saved, for [`Then::ReplaceText`].
+    EditText {
+        text: String,
+        extension: &'static str,
+    },
     /// Hand request `id`'s response handlers to the network worker, to run for `response`
     /// from a snapshot of `globals`. Failing to do so is fatal, as for `SendRequest`.
     RunHandlers {
@@ -79,6 +85,7 @@ pub enum Io {
 pub enum Output {
     Nothing,
     History(Vec<HistoryEntry>),
+    Text(String),
 }
 
 impl From<()> for Output {
@@ -108,6 +115,17 @@ pub enum Then {
     /// Open the history popup on what [`Io::LoadHistory`] read, for the request named
     /// `title`.
     ShowHistory { title: String },
+    /// Put the text [`Io::EditText`] read back into the text box; on failure keep the text
+    /// it had and say why.
+    ReplaceText(TextBox),
+}
+
+impl Io {
+    /// Whether the I/O hands the terminal to another program, after which the screen must
+    /// be drawn again whole.
+    pub fn takes_the_terminal(&self) -> bool {
+        matches!(self, Io::EditText { .. })
+    }
 }
 
 impl Effect {
@@ -132,14 +150,22 @@ pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::Nothing => {}
         Then::ReportFailure { failed } => report_failure(app, failed, result),
         Then::Report { ok, failed } => report(app, &ok, failed, result),
-        Then::SelectCreated { id, ok, failed } => {
-            if result.is_ok() {
-                select_node(app, &id);
-            }
-            report(app, ok, failed, result);
-        }
+        Then::SelectCreated { id, ok, failed } => select_created(app, &id, ok, failed, result),
         Then::AddEnvironment(env) => add_environment(app, env, result.map(drop)),
         Then::ShowHistory { title } => show_history(app, title, result),
+        Then::ReplaceText(text_box) => replace_text(app, text_box, result),
+    }
+}
+
+/// Puts the editor's text into `text_box`, or says why it is kept as it was.
+fn replace_text(app: &mut App, text_box: TextBox, result: Result<Output, String>) {
+    match result {
+        Ok(Output::Text(text)) => {
+            *text_area(app, text_box) = tui_textarea::TextArea::from(text.lines());
+            set_status(app, "📝 Edited in your editor. (Ctrl+S to save)");
+        }
+        Ok(_) => {}
+        Err(e) => set_status(app, format!("❌ Not edited, the text is kept: {e}")),
     }
 }
 
@@ -170,6 +196,14 @@ fn report<T>(app: &mut App, ok: &str, failed: &str, result: Result<T, String>) {
         Err(e) => format!("{failed}{e}"),
     };
     set_status(app, message);
+}
+
+/// Selects the created node `id` if creating it worked, and reports either way.
+fn select_created(app: &mut App, id: &str, ok: &str, failed: &str, result: Result<Output, String>) {
+    if result.is_ok() {
+        select_node(app, id);
+    }
+    report(app, ok, failed, result);
 }
 
 fn select_node(app: &mut App, id: &str) {
@@ -374,6 +408,7 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
     (Action::ToggleZoom, toggle_zoom),
     (Action::FormatBody, format_body),
     (Action::ToggleVim, toggle_vim),
+    (Action::EditExternally, edit_externally),
     (Action::ScrollUp, |app| {
         app.response_viewer.scroll_up(3);
         vec![]
@@ -634,7 +669,7 @@ enum PasteInto {
 
 /// The text boxes that take several lines.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum TextBox {
+pub enum TextBox {
     CookieJar,
     Import,
     Variables,
@@ -1171,6 +1206,48 @@ fn format_body(app: &mut App) -> Vec<Effect> {
         set_status(app, "✨ JSON perfectly formatted!");
     }
     vec![]
+}
+
+/// Opens the focused request editor's text in the user's editor, as a file whose extension
+/// fits it so the editor can highlight it. Other panes have nothing to open.
+fn edit_externally(app: &mut App) -> Vec<Effect> {
+    let Some(text_box) = EXTERNAL_EDITORS
+        .iter()
+        .find(|(focus, _)| *focus == app.focus)
+        .map(|(_, text_box)| *text_box)
+    else {
+        set_status(
+            app,
+            "❗ F6 edits the Headers or Body editor: focus one first.",
+        );
+        return vec![];
+    };
+    let extension = extension(app, text_box);
+    let text = text_area(app, text_box).lines().join("\n");
+    vec![Effect::new(
+        Io::EditText { text, extension },
+        Then::ReplaceText(text_box),
+    )]
+}
+
+/// The panes whose text opens in the user's editor.
+const EXTERNAL_EDITORS: &[(Focus, TextBox)] = &[
+    (Focus::HeadersEditor, TextBox::Headers),
+    (Focus::BodyEditor, TextBox::Body),
+];
+
+/// The file extension of each body type that has one other than `txt`.
+const BODY_EXTENSIONS: &[(BodyType, &str)] = &[(BodyType::RawJson, "json")];
+
+/// The extension for `text_box`'s text: the body's follows its type; the rest is text.
+fn extension(app: &App, text_box: TextBox) -> &'static str {
+    let body_type = selected_request(app)
+        .filter(|_| text_box == TextBox::Body)
+        .map(|req| req.body.body_type);
+    BODY_EXTENSIONS
+        .iter()
+        .find(|(kind, _)| body_type.as_ref() == Some(kind))
+        .map_or("txt", |(_, extension)| extension)
 }
 
 fn toggle_vim(app: &mut App) -> Vec<Effect> {
@@ -1915,6 +1992,99 @@ mod tests {
     }
 
     /// The single effect in `effects`.
+    /// F6 in `focus`: the text and extension it hands to the editor.
+    fn f6(app: &mut App, focus: Focus) -> (String, &'static str, TextBox) {
+        app.focus = focus;
+        let effect = only(step(app, key(KeyCode::F(6))));
+        match (effect.io, effect.then) {
+            (Io::EditText { text, extension }, Then::ReplaceText(text_box)) => {
+                assert!(
+                    Io::EditText {
+                        text: String::new(),
+                        extension
+                    }
+                    .takes_the_terminal()
+                );
+                (text, extension, text_box)
+            }
+            other => panic!("expected an edit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f6_hands_the_focused_editors_text_to_the_editor_as_its_kind_of_file() {
+        let mut app = app();
+        app.headers_input = tui_textarea::TextArea::from(["A: 1", "B: 2"]);
+        assert_eq!(
+            f6(&mut app, Focus::HeadersEditor),
+            ("A: 1\nB: 2".into(), "txt", TextBox::Headers)
+        );
+        app.body_input = tui_textarea::TextArea::from(["{", "}"]);
+        assert_eq!(
+            f6(&mut app, Focus::BodyEditor),
+            ("{\n}".into(), "txt", TextBox::Body),
+            "a body of type None is text"
+        );
+        let mut req = tree_request(&app, "r1");
+        req.body.body_type = BodyType::RawJson;
+        app.update_request_in_tree(&req);
+        assert_eq!(f6(&mut app, Focus::BodyEditor).1, "json");
+        assert_eq!(
+            f6(&mut app, Focus::HeadersEditor).1,
+            "txt",
+            "headers stay text whatever the body is"
+        );
+    }
+
+    #[test]
+    fn f6_elsewhere_says_where_it_works() {
+        let mut app = app();
+        for focus in [Focus::Sidebar, Focus::UrlBar, Focus::Response] {
+            app.focus = focus;
+            assert!(step(&mut app, key(KeyCode::F(6))).is_empty());
+            assert_eq!(
+                status(&app),
+                "❗ F6 edits the Headers or Body editor: focus one first."
+            );
+        }
+        assert!(!Io::SaveCollection.takes_the_terminal());
+    }
+
+    #[test]
+    fn the_edited_text_replaces_the_editors_and_a_failure_keeps_it() {
+        let mut app = app();
+        app.body_input = tui_textarea::TextArea::from(["old"]);
+        after(
+            &mut app,
+            Then::ReplaceText(TextBox::Body),
+            Err("\"vi\" exit status: 1".into()),
+        );
+        assert_eq!(app.body_input.lines(), ["old"]);
+        assert_eq!(
+            status(&app),
+            "❌ Not edited, the text is kept: \"vi\" exit status: 1"
+        );
+
+        after(
+            &mut app,
+            Then::ReplaceText(TextBox::Body),
+            Ok(Output::Text("{\n  \"a\": 1\n}\n".into())),
+        );
+        assert_eq!(app.body_input.lines(), ["{", "  \"a\": 1", "}"]);
+        assert_eq!(status(&app), "📝 Edited in your editor. (Ctrl+S to save)");
+
+        after(
+            &mut app,
+            Then::ReplaceText(TextBox::Headers),
+            Ok(Output::Text(String::new())),
+        );
+        assert_eq!(
+            app.headers_input.lines(),
+            [""],
+            "an emptied file empties the editor"
+        );
+    }
+
     fn only(mut effects: Vec<Effect>) -> Effect {
         assert_eq!(effects.len(), 1, "{effects:?}");
         effects.remove(0)
