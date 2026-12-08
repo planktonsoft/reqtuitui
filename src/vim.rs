@@ -441,7 +441,6 @@ fn meaning_after(keys: Keys, key: KeyEvent) -> Option<Meaning> {
 fn counted(keys: Keys, motion: Motion) -> (Motion, usize) {
     match motion {
         Motion::FirstLine | Motion::LastLine if keys.counted() => (Motion::Line(keys.total()), 1),
-        Motion::FirstLine | Motion::LastLine => (motion, 1),
         _ => (motion, keys.total()),
     }
 }

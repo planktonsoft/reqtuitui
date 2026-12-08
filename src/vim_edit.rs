@@ -524,6 +524,40 @@ mod tests {
     }
 
     #[test]
+    fn each_way_into_insert_mode_puts_the_cursor_where_vim_does() {
+        let cases = [
+            ("i", vec!["ab", "cd"], (0, 1)),
+            ("a", vec!["ab", "cd"], (0, 2)),
+            ("I", vec!["ab", "cd"], (0, 0)),
+            ("A", vec!["ab", "cd"], (0, 2)),
+            ("o", vec!["ab", "", "cd"], (1, 0)),
+            ("O", vec!["", "ab", "cd"], (0, 0)),
+        ];
+        for (keys, lines, cursor) in cases {
+            let mut textarea = editor(&["ab", "cd"], (0, 1));
+            let mut vim = Vim::default();
+            press(&mut textarea, &mut vim, keys);
+            assert_eq!(vim.mode(), Mode::Insert, "{keys}");
+            assert_eq!(textarea.lines(), &lines[..], "{keys}");
+            assert_eq!(textarea.cursor(), cursor, "{keys}");
+        }
+    }
+
+    #[test]
+    fn ctrl_r_redoes_what_u_undid() {
+        let mut textarea = editor(&["ab", "cd"], (0, 0));
+        let mut vim = Vim::default();
+        press(&mut textarea, &mut vim, "ddu");
+        assert_eq!(textarea.lines(), ["ab", "cd"]);
+        handle(
+            &mut textarea,
+            &mut vim,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(textarea.lines(), ["cd"]);
+    }
+
+    #[test]
     fn dd_deletes_whole_lines_wherever_they_are() {
         let lines = ["one", "two", "three"];
         assert_eq!(
@@ -653,6 +687,11 @@ mod tests {
         assert_eq!(
             shown(&["abc", "def"], (1, 1), "Vk"),
             (Some(((0, 1), (1, 3))), (0, 1))
+        );
+        assert_eq!(
+            shown(&["abcd"], (0, 1), "v"),
+            (Some(((0, 1), (0, 1))), (0, 1)),
+            "the cursor's block alone marks one character"
         );
         assert_eq!(shown(&["abcd"], (0, 0), "vl\u{1b}"), (None, (0, 1)));
         assert_eq!(shown(&["abcd"], (0, 0), "vlvl"), (None, (0, 2)));
