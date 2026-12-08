@@ -187,6 +187,9 @@ pub struct App<'a> {
     /// A delete asked for in the sidebar and waiting for the user to confirm it.
     pub pending_delete: Option<PendingDelete>,
 
+    /// Saving the shown response to a file, while its popup is open.
+    pub save_form: Option<crate::save_response::SaveForm>,
+
     /// The key help, when open; it takes every key until closed.
     pub help: Option<HelpView>,
 
@@ -278,6 +281,7 @@ impl<'a> App<'a> {
             rename_popup_open: false,
             rename_input: Input::default(),
             pending_delete: None,
+            save_form: None,
             help: None,
             tree_search: None,
             keymap: crate::keymap::Keymap::default(),

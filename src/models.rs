@@ -130,4 +130,29 @@ pub struct ApiResponse {
     pub duration_ms: u128,
     /// The final URL after redirects: the URL the `Set-Cookie` headers came from.
     pub url: String,
+    /// The body's bytes as received, when `body` does not hold them exactly (a binary body,
+    /// or another charset). Kept in memory only: a response read back from history has its
+    /// text alone.
+    #[serde(skip)]
+    pub raw: Option<Vec<u8>>,
+}
+
+impl ApiResponse {
+    /// The body as received, byte for byte where it is known.
+    pub fn bytes(&self) -> &[u8] {
+        self.raw.as_deref().unwrap_or(self.body.as_bytes())
+    }
+
+    /// The `Content-Type` header's value, if the response has one.
+    pub fn content_type(&self) -> Option<&str> {
+        content_type(&self.headers)
+    }
+}
+
+/// The `Content-Type` among `headers`, matched in any case, if there is one.
+pub fn content_type(headers: &[(String, String)]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
 }

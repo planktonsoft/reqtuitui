@@ -8,7 +8,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
 };
+use crate::save_response;
 use crate::storage::{StorageError, StorageManager};
 use crate::ui;
 use crate::workspace::{self, LoadError, Snapshot};
@@ -359,6 +360,27 @@ pub struct Shell<'a> {
     pub edit: &'a dyn Fn(&str, &str) -> Result<String, String>,
 }
 
+/// Writes `bytes` to the file at `path`, byte for byte. A file already there is replaced only
+/// when `replace` is set; otherwise it is left alone and the result says so. Creating the
+/// file only if it is new is one step, so a file that appears meanwhile is never overwritten.
+fn write_file(path: &Path, bytes: &[u8], replace: bool) -> Result<Output, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if replace {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    match options.open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Output::Exists),
+        Err(e) => Err(e.to_string()),
+        Ok(mut file) => file
+            .write_all(bytes)
+            .map(|()| Output::Nothing)
+            .map_err(|e| e.to_string()),
+    }
+}
+
 /// The message that hands `io`, an effect for the network worker, to it; a request goes
 /// with a snapshot of the cookie jar.
 fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
@@ -398,6 +420,15 @@ impl Shell<'_> {
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
             Io::EditText { text, extension } => Ok((self.edit)(&text, extension).map(Output::Text)),
+            Io::WriteFile {
+                path,
+                bytes,
+                replace,
+            } => {
+                // dirs knows the home folder on every platform; Windows sets no HOME.
+                let path = save_response::resolve(&path, dirs::home_dir().as_deref());
+                Ok(write_file(&path, &bytes, replace))
+            }
         }
     }
 
@@ -784,6 +815,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_write_keeps_a_file_in_the_way_unless_told_to_replace_it() {
+        let dir = TempDir::new();
+        let file = dir.0.join("out.bin");
+        let bytes = [0x00, 0xFF, b'\n', 0x89];
+        assert_eq!(write_file(&file, &bytes, false), Ok(Output::Nothing));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "byte for byte");
+
+        assert_eq!(write_file(&file, b"new", false), Ok(Output::Exists));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "left alone");
+        assert_eq!(write_file(&file, b"new", true), Ok(Output::Nothing));
+        assert_eq!(std::fs::read(&file).unwrap(), b"new", "replaced whole");
+
+        let missing = dir.0.join("no-such-folder").join("x");
+        let err = write_file(&missing, b"x", false).unwrap_err();
+        assert!(err.contains("No such file or directory"), "{err}");
+    }
+
     fn copy_ok(_: String) -> Result<(), String> {
         Ok(())
     }
@@ -820,6 +869,7 @@ mod tests {
             body: body.to_string(),
             duration_ms: 1,
             url: "http://localhost/".to_string(),
+            raw: None,
         }
     }
 
@@ -1257,6 +1307,41 @@ mod tests {
         );
         let read = shell.perform(&app, Io::LoadHistory(key)).await.unwrap();
         assert_eq!(read, Ok(Output::History(vec![entry])));
+    }
+
+    #[tokio::test]
+    async fn perform_writes_a_response_to_the_path_typed() {
+        let dir = TempDir::new();
+        let (storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (worker, _requests) = mpsc::channel(1);
+        let history = dir.history();
+        let shell = Shell {
+            storage: &storage,
+            workspace: &workspace,
+            history: &history,
+            worker,
+            copy: copy_ok,
+            edit: &no_edit,
+        };
+        let file = dir.0.join("r.bin");
+        let write = |replace| Io::WriteFile {
+            path: file.to_str().unwrap().into(),
+            bytes: Arc::from(&b"\x00\xff"[..]),
+            replace,
+        };
+        assert_eq!(
+            shell.perform(&app, write(false)).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        assert_eq!(
+            shell.perform(&app, write(false)).await.unwrap(),
+            Ok(Output::Exists)
+        );
+        assert_eq!(
+            shell.perform(&app, write(true)).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"\x00\xff");
     }
 
     #[tokio::test]

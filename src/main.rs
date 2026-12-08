@@ -1,5 +1,6 @@
 mod app;
 mod auth;
+mod body_text;
 mod config;
 mod cookies;
 mod curl_export;
@@ -34,6 +35,8 @@ mod query;
 mod response_viewer;
 mod run;
 mod run_cli;
+mod save_name;
+mod save_response;
 mod send;
 mod send_cli;
 mod shell;

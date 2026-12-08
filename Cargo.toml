@@ -10,6 +10,8 @@ description = "A terminal UI for making HTTP requests"
 [dependencies]
 base64 = "0.22"
 crossterm = "0.28.1"
+# Decodes a response body in the charset its Content-Type names, as reqwest's text() did.
+encoding_rs = "0.8"
 # `line_count` (rendered-line-info) gives the wrapped height the response pane scrolls over.
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 regex = "1.13.1"

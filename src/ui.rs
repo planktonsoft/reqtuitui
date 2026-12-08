@@ -71,6 +71,14 @@ const POPUPS: &[Popup] = &[
         |app| app.auth_form.is_some(),
         |f, app| render_auth_popup(f, app),
     ),
+    (
+        |app| app.save_form.is_some(),
+        |f, app| render_save_popup(f, app),
+    ),
+    (
+        |app| app.save_form.as_ref().is_some_and(|form| form.replaces()),
+        |f, app| render_overwrite_popup(f, app),
+    ),
     // Last, so it sits on top of the popup it was opened from.
     (|app| app.help.is_some(), |f, app| render_help(f, app)),
 ];
@@ -346,7 +354,33 @@ fn render_delete_popup(f: &mut Frame, app: &App) {
     let Some(pending) = &app.pending_delete else {
         return;
     };
-    let question = format!("Delete {}?", pending.what);
+    render_question(
+        f,
+        app,
+        " Delete? (y or Enter to delete, n or Esc to keep) ",
+        format!("Delete {}?", pending.what),
+    );
+}
+
+/// The question before replacing a file with the response.
+fn render_overwrite_popup(f: &mut Frame, app: &App) {
+    let Some(form) = &app.save_form else {
+        return;
+    };
+    render_question(
+        f,
+        app,
+        " Replace? (y or Enter to replace, n or Esc to keep) ",
+        format!(
+            "{} already exists. Replace it with the response?",
+            form.path()
+        ),
+    );
+}
+
+/// A yes-or-no question that cannot be undone once answered yes, centred, in red, with the
+/// keys that answer it in `title`.
+fn render_question(f: &mut Frame, app: &App, title: &str, question: String) {
     // The question, wrapped in the box: 2 columns of border and 2 of padding.
     let width = f.area().width.min(60);
     let rows = Paragraph::new(question.as_str())
@@ -362,7 +396,7 @@ fn render_delete_popup(f: &mut Frame, app: &App) {
 
     f.render_widget(Clear, area);
     let block = Block::default()
-        .title(" Delete? (y or Enter to delete, n or Esc to keep) ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(app.theme.fg(app.theme.danger))
         .padding(Padding::horizontal(1));
@@ -485,6 +519,38 @@ fn render_rename_popup(f: &mut Frame, app: &App) {
     // Draw the blinking cursor inside the popup
     f.set_cursor_position(Position {
         x: area.x + 1 + app.rename_input.visual_cursor() as u16,
+        y: area.y + 1,
+    });
+}
+
+/// The path the response is saved to, scrolled to keep the cursor in view, with the body's
+/// size in the corner.
+fn render_save_popup(f: &mut Frame, app: &App) {
+    let Some(form) = &app.save_form else {
+        return;
+    };
+    let width = f.area().width.min(70);
+    let [area] = Layout::vertical([Constraint::Length(3)])
+        .flex(Flex::Center)
+        .areas(f.area());
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(area);
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .title(" Save response to (Enter save, Esc cancel) ")
+        .title_bottom(Line::from(format!(" {} bytes ", form.bytes.len())).right_aligned())
+        .borders(Borders::ALL)
+        .border_style(app.theme.focused());
+    let inner = usize::from(width.saturating_sub(2));
+    let scroll = form.path.visual_scroll(inner.saturating_sub(1));
+    let field = Paragraph::new(form.path.value())
+        .scroll((0, u16::try_from(scroll).unwrap_or(u16::MAX)))
+        .block(block);
+    f.render_widget(field, area);
+    let cursor = form.path.visual_cursor().saturating_sub(scroll);
+    f.set_cursor_position(Position {
+        x: area.x + 1 + u16::try_from(cursor).unwrap_or(u16::MAX),
         y: area.y + 1,
     });
 }
@@ -986,6 +1052,7 @@ mod tests {
             body: "{\"ok\":true}".to_string(),
             duration_ms: 12,
             url: "http://localhost/".to_string(),
+            raw: None,
         });
         assert!(draw(&mut app).contains("200"));
     }
@@ -1089,6 +1156,61 @@ mod tests {
     }
 
     #[test]
+    fn the_save_popup_shows_the_path_the_size_then_the_question() {
+        let mut app = sample_app();
+        let mut form = crate::save_response::SaveForm::new(&[0; 1234], "posts-1.json".into());
+        app.save_form = Some(form.clone());
+        let screen = draw(&mut app);
+        let row = |text: &str| {
+            screen
+                .lines()
+                .find(|r| r.contains(text))
+                .map(str::to_string)
+        };
+        assert!(
+            row("┌ Save response to (Enter save, Esc cancel) ").is_some(),
+            "{screen}"
+        );
+        assert!(row("│posts-1.json ").is_some(), "{screen}");
+        assert!(row(" 1234 bytes ┘").is_some(), "{screen}");
+        assert!(!screen.contains("Replace?"), "{screen}");
+
+        // A path longer than the box scrolls to keep its end, where the cursor is, in view.
+        form.path = tui_input::Input::new(format!("{}/end.json", "d".repeat(100)));
+        form.stage = crate::save_response::Stage::ConfirmingOverwrite;
+        app.save_form = Some(form);
+        let screen = draw(&mut app);
+        assert!(screen.contains("/end.json"), "{screen}");
+        assert!(
+            screen.contains("┌ Replace? (y or Enter to replace, n or Esc to keep) "),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("already exists. Replace it with the"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_save_popups_cursor_follows_the_path_as_it_scrolls() {
+        let cursor_after = |path: String| {
+            let mut app = sample_app();
+            let mut form = crate::save_response::SaveForm::new(b"x", String::new());
+            form.path = tui_input::Input::new(path);
+            app.save_form = Some(form);
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            terminal.get_cursor_position().unwrap()
+        };
+        // The 70-column box is centred in 120 x 40: its border at column 25, row 19; the
+        // text starts one in.
+        assert_eq!(cursor_after("a.json".into()), Position { x: 32, y: 20 });
+        // A path longer than the 68 columns inside scrolls; the cursor stays at the end,
+        // in the last column.
+        assert_eq!(cursor_after("d".repeat(100)), Position { x: 93, y: 20 });
+    }
+
+    #[test]
     fn render_draws_each_open_popup() {
         let setters: [fn(&mut App); 9] = [
             |a| {
@@ -1102,6 +1224,7 @@ mod tests {
                             body: "{}".into(),
                             duration_ms: 5,
                             url: "https://example.test/users".into(),
+                            raw: None,
                         },
                         0,
                     )],
