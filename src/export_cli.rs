@@ -79,9 +79,10 @@ fn exit_code(exported: Result<u8, Box<dyn Error>>) -> ExitCode {
     }
 }
 
-/// Exports the request `options` names, sending what it reads from with `execute` and its
-/// tokens with `tokens`: prints its oha command to `out` and returns 0, or reports to `err`
-/// what failed and returns 1.
+/// Exports the request `options` names as an oha command, printed to `out`.
+///
+/// The requests it reads from are sent with `execute`, and its tokens fetched with
+/// `tokens`. Returns 0 when exported, or 1 after reporting to `err` what failed.
 async fn start(
     options: &Options,
     execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
@@ -128,6 +129,11 @@ fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
     let chosen =
         send::chosen(&planned, options.name.as_deref()).map_err(|e| format!("{name}: {e}"))?;
     let (asked, before): (Vec<&send::Chosen>, Vec<_>) = chosen.iter().partition(|c| c.asked);
+    // `send::chosen` marks the named request, so this fails only if that contract breaks.
+    let target = asked
+        .first()
+        .map(|c| c.index)
+        .ok_or_else(|| format!("{name}: no request was chosen to export"))?;
     let files = EnvFiles {
         shared: options.env_file.as_deref(),
         private: options.private_env_file.as_deref(),
@@ -135,7 +141,7 @@ fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
     let env = run_cli::named_environment(options.env.as_deref(), files, &options.file)?;
     Ok(Plan {
         before: before.iter().map(|c| c.index).collect(),
-        target: asked[0].index,
+        target,
         name,
         planned,
         env,

@@ -134,7 +134,7 @@ fn curl_word_end(input: &str, start: usize) -> Option<usize> {
 /// quotes outside quotes; inside straight quotes they are literal text. A
 /// shell operator that starts an argument (`|`, `>`, `;`, `&&`) ends the
 /// command: what follows, like `| jq .`, is another program.
-pub fn split_args(command: &str) -> Result<Vec<String>, ImportError> {
+pub(crate) fn split_args(command: &str) -> Result<Vec<String>, ImportError> {
     let mut args = Vec::new();
     let mut current: Option<String> = None;
     let mut chars = command.chars().peekable();
