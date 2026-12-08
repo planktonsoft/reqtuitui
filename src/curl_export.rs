@@ -48,10 +48,18 @@ fn method(request: &ApiRequest) -> Option<String> {
     }
 }
 
-/// The header lines sent, sorted by name: the request's own, without `Content-Length`
-/// (curl sets it from the body, as the engine does), plus the `Content-Type` of its body
-/// type when it sets none.
+/// The header lines sent, as curl's `-H` writes them.
 fn headers(request: &ApiRequest) -> Vec<String> {
+    header_pairs(request)
+        .into_iter()
+        .map(|(n, v)| header_line(&n, &v))
+        .collect()
+}
+
+/// The headers sent, sorted by name: the request's own, without `Content-Length` (the
+/// client sets it from the body, as the engine does), plus the `Content-Type` of its body
+/// type when it sets none.
+pub fn header_pairs(request: &ApiRequest) -> Vec<(String, String)> {
     let mut lines: Vec<(String, String)> = request
         .headers
         .iter()
@@ -67,9 +75,6 @@ fn headers(request: &ApiRequest) -> Vec<String> {
     }
     lines.sort_by_key(|(name, _)| name.to_ascii_lowercase());
     lines
-        .into_iter()
-        .map(|(n, v)| header_line(&n, &v))
-        .collect()
 }
 
 /// `-H`'s form for a header: `Name: value`, or `Name;` for an empty value, since curl
@@ -84,7 +89,7 @@ fn header_line(name: &str, value: &str) -> String {
 
 /// The body sent: the text, for a body type that has one; none for HEAD, which curl can't
 /// send with a body.
-fn body(request: &ApiRequest) -> Option<&str> {
+pub fn body(request: &ApiRequest) -> Option<&str> {
     match (&request.method, &request.body.body_type) {
         (HttpMethod::HEAD, _) | (_, BodyType::None) => None,
         _ => request.body.content.as_deref(),

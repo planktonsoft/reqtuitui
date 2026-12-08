@@ -203,6 +203,14 @@ pub struct File<'a> {
     pub env: Option<&'a Environment>,
 }
 
+/// The requests of `file` that could be read.
+fn readable(file: &File<'_>) -> Vec<ApiRequest> {
+    file.planned
+        .iter()
+        .filter_map(|(_, r)| r.as_ref().ok().cloned())
+        .collect()
+}
+
 /// Prints `done`'s lines and flushes, so a slow run shows each request as it finishes.
 fn print(out: &mut impl Write, done: &RequestRun) -> io::Result<()> {
     for line in run::request_lines(done) {
@@ -238,12 +246,51 @@ impl State {
         execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
         done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
     ) -> io::Result<Vec<RequestRun>> {
-        let readable: Vec<ApiRequest> = file
-            .planned
-            .iter()
-            .filter_map(|(_, r)| r.as_ref().ok().cloned())
-            .collect();
         let mut responses = HashMap::new();
+        self.run_each(&file, chosen, &mut responses, execute, done)
+            .await
+    }
+
+    /// Runs the requests of `file` at `before`, as [`State::run_file`] does, then fills in
+    /// the request at `target` from what they left, without sending it: their runs, and the
+    /// request ready for the engine to fill in its environment, or why it can't be.
+    pub async fn prepare_after(
+        &mut self,
+        file: File<'_>,
+        before: &[usize],
+        target: usize,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    ) -> io::Result<(Vec<RequestRun>, Result<ApiRequest, String>)> {
+        let mut responses = HashMap::new();
+        let runs = self
+            .run_each(&file, before, &mut responses, execute, &mut |_| Ok(()))
+            .await?;
+        let readable = readable(&file);
+        let file_requests: Vec<&ApiRequest> = readable.iter().collect();
+        let response_of =
+            |name: &str| variables::latest_response(name, &file_requests, &responses).cloned();
+        let ready = file.planned[target]
+            .1
+            .clone()
+            .and_then(|request| run::prepare(request, &self.globals, &response_of, file.env));
+        Ok((runs, ready))
+    }
+
+    /// The cookies the requests run so far have set.
+    pub fn jar(&self) -> &CookieJar {
+        &self.jar
+    }
+
+    /// Runs the requests of `file` at `chosen`, keeping their responses in `responses`.
+    async fn run_each(
+        &mut self,
+        file: &File<'_>,
+        chosen: &[usize],
+        responses: &mut HashMap<String, ApiResponse>,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
+    ) -> io::Result<Vec<RequestRun>> {
+        let readable = readable(file);
         let mut runs = vec![];
         for &i in chosen {
             let (name, request) = file.planned[i].clone();
@@ -252,7 +299,7 @@ impl State {
                 Ok(request) => {
                     let sent = Sent {
                         file_requests: &readable,
-                        responses: &mut responses,
+                        responses,
                         env: file.env,
                     };
                     self.outcome(request, sent, execute).await

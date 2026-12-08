@@ -6,6 +6,8 @@ mod curl_export;
 mod engine;
 mod env_file;
 mod errors;
+mod export;
+mod export_cli;
 mod formatter;
 mod handler;
 mod headers;
@@ -20,6 +22,7 @@ mod json_tree;
 mod keymap;
 mod models;
 mod oauth;
+mod oha_export;
 mod parser;
 mod postman;
 mod response_viewer;
@@ -78,6 +81,7 @@ async fn subcommand(args: &[String]) -> Option<ExitCode> {
     match args.split_first() {
         Some((first, rest)) if first == "run" => Some(run_cli::main(rest).await),
         Some((first, rest)) if first == "send" => Some(send_cli::main(rest).await),
+        Some((first, rest)) if first == "export" => Some(export_cli::main(rest).await),
         Some((first, rest)) if first == "import" => Some(import_cli::main(rest, &places)),
         _ => None,
     }
@@ -173,6 +177,10 @@ mod tests {
         );
         assert_eq!(
             subcommand(&words(&["send", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["export", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(
