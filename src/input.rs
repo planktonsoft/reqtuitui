@@ -1735,8 +1735,8 @@ fn editor_box(focus: Focus) -> Option<TextBox> {
         .map(|(_, text_box)| *text_box)
 }
 
-/// Vim's mode and selection belong to one editor: in another, Vim starts afresh in Normal
-/// mode, and the last editor's selection is taken down.
+/// Starts Vim afresh in Normal mode when keys reach another editor, taking down the last
+/// editor's selection: Vim's state belongs to one editor.
 fn follow_editor(app: &mut App) {
     if app.vim_editor == Some(app.focus) {
         return;
@@ -3440,6 +3440,26 @@ mod tests {
             "F4 takes it down too"
         );
         assert_eq!(app.vim.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn text_from_the_external_editor_ends_vims_selection() {
+        let mut app = app();
+        app.focus = Focus::HeadersEditor;
+        app.headers_input = tui_textarea::TextArea::from(["A: 1", "B: 2", "C: 3"]);
+        step(&mut app, key(KeyCode::F(4)));
+        for c in "GV".chars() {
+            step(&mut app, ch(c));
+        }
+        f6(&mut app, Focus::HeadersEditor);
+        after(
+            &mut app,
+            Then::ReplaceText(TextBox::Headers),
+            Ok(Output::Text("A: 1".into())),
+        );
+        step(&mut app, ch('d'));
+        assert_eq!(app.vim.mode(), Mode::Normal);
+        assert_eq!(app.headers_input.lines(), ["A: 1"], "d waits for a motion");
     }
 
     #[test]

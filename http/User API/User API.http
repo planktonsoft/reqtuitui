@@ -1,0 +1,5 @@
+### Get JSON data
+GET {{base_url}}/posts/1
+Accept: text/plain
+X-X-Span: one two, one two
+

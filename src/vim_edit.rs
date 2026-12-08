@@ -31,6 +31,22 @@ impl Buffer {
         self.selection = None;
     }
 
+    /// Whether the selection's anchor still lies in `textarea`'s text. Other code can replace
+    /// the text under a selection (the external editor, loading another request, formatting
+    /// JSON), and an anchor past the new end would be sliced out of range.
+    pub fn selection_fits(&self, textarea: &TextArea) -> bool {
+        self.selection.is_none_or(
+            |Selection {
+                 anchor: (row, col), ..
+             }| {
+                textarea
+                    .lines()
+                    .get(row)
+                    .is_some_and(|line| col <= line.chars().count())
+            },
+        )
+    }
+
     /// The search being typed.
     pub fn query(&self) -> &str {
         &self.query
@@ -565,6 +581,26 @@ mod tests {
             after(&["ab", "", "c"], (0, 0), "yljp"),
             (strings(&["ab", "a", "c"]), (1, 0))
         );
+    }
+
+    #[test]
+    fn a_selection_fits_while_its_anchor_is_in_the_text() {
+        let textarea = editor(&["ab", ""], (0, 0));
+        let fits = |anchor| {
+            super::Buffer {
+                selection: Some(super::Selection {
+                    anchor,
+                    linewise: false,
+                }),
+                ..super::Buffer::default()
+            }
+            .selection_fits(&textarea)
+        };
+        assert!(super::Buffer::default().selection_fits(&textarea));
+        assert!(fits((0, 2)), "the end of a line");
+        assert!(fits((1, 0)));
+        assert!(!fits((0, 3)));
+        assert!(!fits((2, 0)));
     }
 
     #[test]

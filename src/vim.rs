@@ -327,7 +327,7 @@ fn meaning(key: KeyEvent) -> Option<Meaning> {
     table.iter().find(|(k, _)| *k == c).map(|(_, m)| *m)
 }
 
-/// The next state and the command `key` makes in state `keys`.
+/// What `key` does in state `keys`: the state it leaves Vim in, with the command to carry out.
 pub fn step(keys: Keys, key: KeyEvent) -> (Keys, Command) {
     match keys.mode {
         Insert if key.code == KeyCode::Esc => (enter(keys, Trigger::Escape), Command::StepBack),
@@ -562,8 +562,12 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
-/// Reads `key` with Vim's keys and carries it out on `textarea`.
+/// Carries out on `textarea` what `key` means to Vim.
 pub fn handle(textarea: &mut TextArea, vim: &mut Vim, key: KeyEvent) -> Outcome {
+    // A selection over text that has since been replaced selects nothing that is there.
+    if !vim.buffer.selection_fits(textarea) {
+        vim.reset();
+    }
     let (keys, command) = step(vim.keys, key);
     vim.keys = keys;
     match command {
