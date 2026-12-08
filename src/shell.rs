@@ -505,7 +505,7 @@ impl Error for InputModeError {
 }
 
 /// The input modes the app runs the terminal in.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputModes {
     /// Whether to turn on the kitty keyboard protocol, which reports Ctrl+Enter apart from
     /// Enter; only terminals that support it get it.
@@ -519,8 +519,10 @@ const KITTY_KEYS: &str = "kitty key reporting";
 /// change how plain typing arrives.
 const KEY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
-/// Turns on `modes` and bracketed paste in the terminal `out` writes to, so a paste arrives
-/// as one [`Event::Paste`] instead of as keystrokes.
+/// Sets up the terminal `out` writes to for the app's input.
+///
+/// Bracketed paste is always turned on, so a paste arrives as one [`Event::Paste`] instead of
+/// as keystrokes; the kitty keyboard protocol only when `modes` asks for it.
 pub fn enable_input_modes(
     out: &mut impl io::Write,
     modes: InputModes,
@@ -552,10 +554,14 @@ pub fn disable_input_modes(
             source,
         }
     };
-    if modes.kitty_keys {
-        execute!(out, PopKeyboardEnhancementFlags).map_err(off(KITTY_KEYS))?;
-    }
-    execute!(out, DisableBracketedPaste).map_err(off(PASTE))
+    // Each mode is turned off even when the one before was refused, so a refused pop
+    // can't leave bracketed paste on in the shell; the first refusal is reported.
+    let keys = match modes.kitty_keys {
+        true => execute!(out, PopKeyboardEnhancementFlags).map_err(off(KITTY_KEYS)),
+        false => Ok(()),
+    };
+    let paste = execute!(out, DisableBracketedPaste).map_err(off(PASTE));
+    keys.and(paste)
 }
 
 /// A future that runs one request.
@@ -1474,6 +1480,34 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A terminal that refuses the kitty flags' pop and keeps everything else.
+    #[derive(Default)]
+    struct RefusingPop(Vec<u8>);
+
+    impl io::Write for RefusingPop {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.ends_with(b"<1u") {
+                return Err(io::Error::other("pop refused"));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_refused_pop_still_turns_bracketed_paste_off() {
+        let mut out = RefusingPop::default();
+        let refused = disable_input_modes(&mut out, InputModes { kitty_keys: true });
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "turn off kitty key reporting: pop refused"
+        );
+        assert_eq!(out.0, b"\x1b[?2004l");
     }
 
     #[test]
