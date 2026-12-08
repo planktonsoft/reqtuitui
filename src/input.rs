@@ -30,7 +30,7 @@ use crate::models::{
 use crate::query;
 use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::variables;
-use crate::vim::{self, Keys, apply_vim_style};
+use crate::vim::{self, apply_vim_style};
 
 // -----------------------------------------
 // Effects: I/O the shell performs for the core
@@ -1283,7 +1283,11 @@ fn extension(app: &App, text_box: TextBox) -> &'static str {
 
 fn toggle_vim(app: &mut App) -> Vec<Effect> {
     app.vim_emulation_active = !app.vim_emulation_active;
-    app.vim.keys = Keys::default(); // Every toggle starts in Normal mode, the register kept
+    // Every toggle starts in Normal mode with nothing selected; the register is kept.
+    app.vim.reset();
+    for (_, text_box) in EDITORS {
+        text_area(app, *text_box).cancel_selection();
+    }
     let status = if app.vim_emulation_active {
         "🟢 Vim Mode Enabled"
     } else {
@@ -1613,18 +1617,42 @@ fn commit_url(app: &mut App) {
 
 /// The editor the focus is on; the body editor for a pane that isn't one.
 fn focused_editor<'t, 'a>(app: &'t mut App<'a>) -> &'t mut tui_textarea::TextArea<'a> {
-    let text_box = match app.focus {
-        Focus::ParamsEditor => TextBox::Params,
-        Focus::HeadersEditor => TextBox::Headers,
-        _ => TextBox::Body,
-    };
+    let text_box = editor_box(app.focus).unwrap_or(TextBox::Body);
     text_area(app, text_box)
+}
+
+/// The request editors' text boxes, by the focus that edits each.
+const EDITORS: &[(Focus, TextBox)] = &[
+    (Focus::ParamsEditor, TextBox::Params),
+    (Focus::HeadersEditor, TextBox::Headers),
+    (Focus::BodyEditor, TextBox::Body),
+];
+
+fn editor_box(focus: Focus) -> Option<TextBox> {
+    EDITORS
+        .iter()
+        .find(|(each, _)| *each == focus)
+        .map(|(_, text_box)| *text_box)
+}
+
+/// Vim's mode and selection belong to one editor: in another, Vim starts afresh in Normal
+/// mode, and the last editor's selection is taken down.
+fn follow_editor(app: &mut App) {
+    if app.vim_editor == Some(app.focus) {
+        return;
+    }
+    if let Some(old) = app.vim_editor.and_then(editor_box) {
+        text_area(app, old).cancel_selection();
+    }
+    app.vim.reset();
+    app.vim_editor = Some(app.focus);
 }
 
 /// Routes a key pressed in the params, headers or body editor: Esc leaves for the sidebar
 /// (from vim's Normal mode only, when vim is on); every other key edits the focused editor.
 fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     let outcome = if app.vim_emulation_active {
+        follow_editor(app);
         let mut vim = std::mem::take(&mut app.vim);
         let outcome = vim::handle(focused_editor(app), &mut vim, key);
         app.vim = vim;
@@ -3273,6 +3301,34 @@ mod tests {
             step(&mut app, ch('j')).is_empty(),
             "a motion copies nothing"
         );
+    }
+
+    #[test]
+    fn another_editor_starts_vim_afresh_and_takes_the_old_selection_down() {
+        let mut app = app();
+        app.focus = Focus::HeadersEditor;
+        app.headers_input = tui_textarea::TextArea::from(["A: 1"]);
+        step(&mut app, key(KeyCode::F(4)));
+        step(&mut app, ch('v'));
+        step(&mut app, ch('l'));
+        assert_eq!(app.vim.mode(), Mode::Visual);
+        assert!(app.headers_input.selection_range().is_some());
+
+        app.focus = Focus::BodyEditor; // as Tab would
+        app.body_input = tui_textarea::TextArea::from(["ab"]);
+        step(&mut app, ch('l'));
+        assert_eq!(app.vim.mode(), Mode::Normal);
+        assert_eq!(app.headers_input.selection_range(), None);
+        assert_eq!(app.body_input.selection_range(), None, "l only moved");
+
+        step(&mut app, ch('v'));
+        step(&mut app, key(KeyCode::F(4)));
+        assert_eq!(
+            app.body_input.selection_range(),
+            None,
+            "F4 takes it down too"
+        );
+        assert_eq!(app.vim.mode(), Mode::Normal);
     }
 
     #[test]

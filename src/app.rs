@@ -101,7 +101,7 @@ pub struct VisibleNode {
     pub node_type: NodeType,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Sidebar,
     UrlBar,
@@ -229,6 +229,8 @@ pub struct App<'a> {
     // --- Vim State ---
     pub vim_emulation_active: bool,
     pub vim: Vim,
+    /// The editor `vim` was last used in.
+    pub vim_editor: Option<Focus>,
 }
 
 impl<'a> App<'a> {
@@ -291,6 +293,7 @@ impl<'a> App<'a> {
 
             vim_emulation_active: false,
             vim: Vim::default(), // Starts in Normal mode when enabled
+            vim_editor: None,
         };
 
         app.sync_ui_to_selected_node();

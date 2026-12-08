@@ -13,6 +13,27 @@ pub struct Register {
     pub linewise: bool,
 }
 
+/// What editing keeps between keys: the register, and what Visual mode is selecting.
+#[derive(Debug, Clone, Default)]
+pub struct Buffer {
+    register: Register,
+    selection: Option<Selection>,
+}
+
+impl Buffer {
+    /// Forgets what Visual mode was selecting.
+    pub fn unselect(&mut self) {
+        self.selection = None;
+    }
+}
+
+/// A Visual-mode selection: from `anchor`, where it started, to the cursor.
+#[derive(Debug, Clone, Copy)]
+struct Selection {
+    anchor: Pos,
+    linewise: bool,
+}
+
 /// A position in the text: row, then column in characters.
 type Pos = (usize, usize);
 
@@ -79,21 +100,71 @@ enum Step {
 }
 
 /// Carries out `command` on `textarea`, returning the text it put in `register`, if any.
-pub fn run(textarea: &mut TextArea, register: &mut Register, command: Command) -> Option<String> {
+pub fn run(textarea: &mut TextArea, buffer: &mut Buffer, command: Command) -> Option<String> {
     let taken = match command {
+        Command::Operate(op, Target::Selection { .. }, _) => {
+            let selection = buffer.selection.take()?;
+            textarea.cancel_selection();
+            on_selection(textarea, op, selection)
+        }
         Command::Operate(op, target, count) => operate(textarea, op, target, count),
         Command::DeleteChars(count) => delete_chars(textarea, count),
         Command::Paste { before, count } => {
-            paste(textarea, register, before, count);
+            paste(textarea, &buffer.register, before, count);
             None
         }
         command => {
-            edit(textarea, command);
+            select_or_edit(textarea, buffer, command);
             None
         }
     }?;
-    *register = taken;
-    Some(register.text.clone())
+    buffer.register = taken;
+    Some(buffer.register.text.clone())
+}
+
+/// Carries out a command that leaves the register alone, keeping any selection shown.
+fn select_or_edit(textarea: &mut TextArea, buffer: &mut Buffer, command: Command) {
+    match command {
+        Command::Select { linewise } => {
+            let anchor = buffer.selection.map_or(textarea.cursor(), |s| s.anchor);
+            buffer.selection = Some(Selection { anchor, linewise });
+        }
+        Command::Unselect => buffer.selection = None,
+        command => edit(textarea, command),
+    }
+    show(textarea, buffer.selection);
+}
+
+/// Shows `selection` with the cursor where it is. The text area highlights up to the
+/// cursor, not including it; the cursor's own block marks its character, so the anchor's
+/// character is what must be added when the cursor is before it.
+fn show(textarea: &mut TextArea, selection: Option<Selection>) {
+    textarea.cancel_selection();
+    let Some(Selection { anchor, linewise }) = selection else {
+        return;
+    };
+    let cursor = textarea.cursor();
+    let start = match (linewise, cursor < anchor) {
+        (false, false) => anchor,
+        (false, true) => next_char(textarea, anchor),
+        (true, false) => (anchor.0, 0),
+        (true, true) => (anchor.0, line_len(textarea, anchor.0)),
+    };
+    jump(textarea, start);
+    textarea.start_selection();
+    jump(textarea, cursor);
+}
+
+/// Applies `op` to what `selection` covers: the characters from its anchor to the cursor,
+/// both included, or the whole lines between them.
+fn on_selection(textarea: &mut TextArea, op: Operator, selection: Selection) -> Option<Register> {
+    let cursor = textarea.cursor();
+    let (from, to) = (cursor.min(selection.anchor), cursor.max(selection.anchor));
+    if selection.linewise {
+        on_lines(textarea, op, from.0, to.0)
+    } else {
+        on_chars(textarea, op, from, next_char(textarea, to))
+    }
 }
 
 /// Carries out a command that leaves the register alone.
@@ -139,6 +210,7 @@ fn operate(
             let end = (start.0 + count - 1).min(last);
             return on_lines(textarea, op, start.0, end);
         }
+        Target::Selection { .. } => return None,
         Target::Motion(m) => {
             let (cursor_move, kind) = motion(m);
             (0..count).for_each(|_| textarea.move_cursor(cursor_move));
@@ -444,6 +516,103 @@ mod tests {
         assert_eq!(empty.lines(), ["ab"], "an empty register pastes nothing");
     }
 
+    #[test]
+    fn visual_mode_acts_on_the_characters_from_the_anchor_to_the_cursor_both_included() {
+        assert_eq!(
+            after(&["foo bar"], (0, 0), "vey"),
+            (strings(&["foo bar"]), (0, 0))
+        );
+        assert_eq!(
+            after(&["abc", "def"], (0, 1), "vjd"),
+            (strings(&["af"]), (0, 1))
+        );
+        assert_eq!(after(&["abcd"], (0, 2), "vhd"), (strings(&["ad"]), (0, 1)));
+        assert_eq!(after(&["abcd"], (0, 1), "vx"), (strings(&["acd"]), (0, 1)));
+        assert_eq!(
+            after(&["abcd"], (0, 0), "vlcX"),
+            (strings(&["Xcd"]), (0, 1))
+        );
+        let mut textarea = editor(&["foo bar"], (0, 4));
+        assert_eq!(
+            press(&mut textarea, &mut Vim::default(), "v$y"),
+            Some("bar".into())
+        );
+    }
+
+    #[test]
+    fn visual_line_mode_acts_on_whole_lines() {
+        let lines = ["one", "two", "three"];
+        assert_eq!(after(&lines, (2, 1), "Vkd"), (strings(&["one"]), (0, 0)));
+        assert_eq!(after(&lines, (0, 2), "Vjc").0, strings(&["", "three"]));
+        let mut textarea = editor(&lines, (1, 2));
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut textarea, &mut vim, "Vy"), Some("two".into()));
+        press(&mut textarea, &mut vim, "p");
+        assert_eq!(textarea.lines(), ["one", "two", "two", "three"]);
+        assert_eq!(
+            after(&lines, (0, 0), "vjVd").0,
+            strings(&["three"]),
+            "v then V"
+        );
+    }
+
+    #[test]
+    fn the_selection_is_shown_with_the_cursor_left_where_it_is() {
+        let shown = |lines: &[&str], at, keys| {
+            let mut textarea = editor(lines, at);
+            press(&mut textarea, &mut Vim::default(), keys);
+            (textarea.selection_range(), textarea.cursor())
+        };
+        assert_eq!(
+            shown(&["abcd"], (0, 0), "vl"),
+            (Some(((0, 0), (0, 1))), (0, 1))
+        );
+        assert_eq!(
+            shown(&["abcd"], (0, 2), "vhh"),
+            (Some(((0, 0), (0, 3))), (0, 0)),
+            "the anchor's character is included"
+        );
+        assert_eq!(
+            shown(&["abc", "def"], (0, 1), "Vj"),
+            (Some(((0, 0), (1, 1))), (1, 1))
+        );
+        assert_eq!(
+            shown(&["abc", "def"], (1, 1), "Vk"),
+            (Some(((0, 1), (1, 3))), (0, 1))
+        );
+        assert_eq!(shown(&["abcd"], (0, 0), "vl\u{1b}"), (None, (0, 1)));
+        assert_eq!(shown(&["abcd"], (0, 0), "vlvl"), (None, (0, 2)));
+    }
+
+    /// The text from `from` to `to`, both included, as a plain scan over the lines: the spec
+    /// for what Visual mode selects.
+    fn between(lines: &[String], from: (usize, usize), to: (usize, usize)) -> String {
+        let mut out = String::new();
+        for (row, line) in lines.iter().enumerate().take(to.0 + 1).skip(from.0) {
+            let chars: Vec<char> = line.chars().collect();
+            let start = if row == from.0 { from.1 } else { 0 };
+            let end = if row == to.0 {
+                (to.1 + 1).min(chars.len())
+            } else {
+                chars.len()
+            };
+            out.extend(&chars[start.min(end)..end]);
+            if row < to.0 {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Keys that only move the cursor, in Visual mode or out of it.
+    fn motions() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop::sample::select(vec!['h', 'j', 'k', 'l', 'w', 'b', 'e', '0', '$']),
+            0..4,
+        )
+        .prop_map(|keys| keys.into_iter().collect())
+    }
+
     fn text() -> impl Strategy<Value = Vec<String>> {
         prop::collection::vec("[ab .]{0,6}", 1..5)
     }
@@ -501,6 +670,40 @@ mod tests {
             let mut textarea = editor(&lines_of(&text), at);
             let mut vim = Vim::default();
             if press(&mut textarea, &mut vim, &format!("d{motion}")).is_some() {
+                press(&mut textarea, &mut vim, "P");
+            }
+            prop_assert_eq!(textarea.lines(), &text[..]);
+        }
+
+        /// Visual mode yanks exactly the characters from the anchor to the cursor.
+        #[test]
+        fn visual_mode_yanks_from_the_anchor_to_the_cursor(
+            text in text(),
+            at in cursor(),
+            moves in motions(),
+        ) {
+            let mut textarea = editor(&lines_of(&text), at);
+            let anchor = textarea.cursor();
+            let mut vim = Vim::default();
+            press(&mut textarea, &mut vim, &format!("v{moves}"));
+            let cursor = textarea.cursor();
+            let yanked = press(&mut textarea, &mut vim, "y");
+            let spec = between(&text, anchor.min(cursor), anchor.max(cursor));
+            prop_assert_eq!(yanked.unwrap_or_default(), spec);
+            prop_assert_eq!(textarea.lines(), &text[..]);
+            prop_assert_eq!(textarea.selection_range(), None);
+        }
+
+        /// Deleting a Visual selection, then pasting it before the cursor, gives the text back.
+        #[test]
+        fn a_visual_delete_pasted_back_restores_the_text(
+            text in text(),
+            at in cursor(),
+            moves in motions(),
+        ) {
+            let mut textarea = editor(&lines_of(&text), at);
+            let mut vim = Vim::default();
+            if press(&mut textarea, &mut vim, &format!("v{moves}d")).is_some() {
                 press(&mut textarea, &mut vim, "P");
             }
             prop_assert_eq!(textarea.lines(), &text[..]);

@@ -8,7 +8,7 @@
 //! Deleting, changing and yanking fill one register, which `p` and `P` paste. Its text is
 //! also handed back to the caller, to copy to the system clipboard.
 
-use crate::vim_edit::{self, Register};
+use crate::vim_edit::{self, Buffer};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use tui_textarea::TextArea;
@@ -18,6 +18,10 @@ pub enum Mode {
     #[default]
     Normal,
     Insert,
+    /// Characters from where `v` was pressed to the cursor are selected.
+    Visual,
+    /// Whole lines from where `V` was pressed to the cursor's are selected.
+    VisualLine,
 }
 
 /// A cursor motion, alone or as an operator's target.
@@ -47,6 +51,10 @@ pub enum Operator {
 pub enum Target {
     Motion(Motion),
     Lines,
+    /// What Visual mode selected, characters or whole lines.
+    Selection {
+        linewise: bool,
+    },
 }
 
 /// Where Insert mode starts, as `i I a A o O` choose it.
@@ -81,6 +89,12 @@ pub enum Command {
     },
     Undo,
     Redo,
+    /// Start selecting from the cursor, or switch what is selected to characters or lines.
+    Select {
+        linewise: bool,
+    },
+    /// Stop selecting.
+    Unselect,
 }
 
 /// What makes the mode change. Only the moves in [`TRANSITIONS`] exist.
@@ -91,15 +105,33 @@ pub enum Trigger {
     /// `c` with its target.
     Change,
     Escape,
+    /// `v`.
+    Visual,
+    /// `V`.
+    VisualLine,
+    /// `d`, `y` or `x` on what Visual mode selected.
+    Operated,
 }
 
-use Mode::{Insert, Normal};
+use Mode::{Insert, Normal, Visual, VisualLine};
 
 /// Every mode change: from a mode, on a trigger, to a mode.
 pub const TRANSITIONS: &[(Mode, Trigger, Mode)] = &[
     (Normal, Trigger::Insert, Insert),
     (Normal, Trigger::Change, Insert),
     (Insert, Trigger::Escape, Normal),
+    (Normal, Trigger::Visual, Visual),
+    (Normal, Trigger::VisualLine, VisualLine),
+    (Visual, Trigger::Visual, Normal),
+    (Visual, Trigger::VisualLine, VisualLine),
+    (VisualLine, Trigger::VisualLine, Normal),
+    (VisualLine, Trigger::Visual, Visual),
+    (Visual, Trigger::Escape, Normal),
+    (VisualLine, Trigger::Escape, Normal),
+    (Visual, Trigger::Operated, Normal),
+    (VisualLine, Trigger::Operated, Normal),
+    (Visual, Trigger::Change, Insert),
+    (VisualLine, Trigger::Change, Insert),
 ];
 
 /// The mode `trigger` leads to from `mode`; `None` if the table has no such move.
@@ -194,6 +226,17 @@ const NORMAL_KEYS: &[(char, Meaning)] = &[
         ),
     ),
     ('u', Do(Command::Undo, None)),
+    (
+        'v',
+        Do(Command::Select { linewise: false }, Some(Trigger::Visual)),
+    ),
+    (
+        'V',
+        Do(
+            Command::Select { linewise: true },
+            Some(Trigger::VisualLine),
+        ),
+    ),
 ];
 
 /// Normal-mode keys with Ctrl.
@@ -218,7 +261,45 @@ pub fn step(keys: Keys, key: KeyEvent) -> (Keys, Command) {
         Insert if key.code == KeyCode::Esc => (enter(keys, Trigger::Escape), Command::StepBack),
         Insert => (keys, Command::Type),
         Normal => normal(keys, key),
+        Visual | VisualLine => visual(keys, key),
     }
+}
+
+/// A key in Visual mode: motions move the cursor, extending the selection; an operator, or
+/// `x` for `d`, acts on the selection; `v` and `V` switch what is selected or stop selecting.
+fn visual(keys: Keys, key: KeyEvent) -> (Keys, Command) {
+    let linewise = keys.mode == VisualLine;
+    match (key.code, meaning(key)) {
+        (KeyCode::Esc, _) => (enter(keys, Trigger::Escape), Command::Unselect),
+        (_, Some(Meaning::Motion(motion))) => (keys, Command::Move(motion, 1)),
+        (_, Some(Meaning::Operator(op))) => on_selection(keys, op, linewise),
+        (_, Some(Do(Command::DeleteChars(_), _))) => on_selection(keys, Operator::Delete, linewise),
+        (_, Some(Do(Command::Select { .. }, Some(trigger)))) => switch(keys, trigger),
+        _ => (keys, Command::Wait),
+    }
+}
+
+/// `v` or `V` in Visual mode: the same key stops selecting, the other switches to it.
+fn switch(keys: Keys, trigger: Trigger) -> (Keys, Command) {
+    let keys = enter(keys, trigger);
+    let command = match keys.mode {
+        Normal => Command::Unselect,
+        mode => Command::Select {
+            linewise: mode == VisualLine,
+        },
+    };
+    (keys, command)
+}
+
+fn on_selection(keys: Keys, op: Operator, linewise: bool) -> (Keys, Command) {
+    let trigger = match op {
+        Operator::Change => Trigger::Change,
+        _ => Trigger::Operated,
+    };
+    (
+        enter(keys, trigger),
+        Command::Operate(op, Target::Selection { linewise }, 1),
+    )
 }
 
 /// `keys` moved to the mode `trigger` leads to, with nothing pending.
@@ -282,11 +363,11 @@ fn operate(keys: Keys, op: Operator, target: Target) -> (Keys, Command) {
     (keys, Command::Operate(op, target, 1))
 }
 
-/// Vim's state in an editor: the grammar's and the register's.
+/// Vim's state in an editor: the grammar's and the editing's.
 #[derive(Debug, Clone, Default)]
 pub struct Vim {
     pub keys: Keys,
-    register: Register,
+    buffer: Buffer,
 }
 
 impl Vim {
@@ -294,11 +375,19 @@ impl Vim {
         self.keys.mode
     }
 
+    /// Back to Normal mode with nothing pending or selected; the register is kept.
+    pub fn reset(&mut self) {
+        self.keys = Keys::default();
+        self.buffer.unselect();
+    }
+
     /// The mode as the editor's title shows it.
     pub fn label(&self) -> String {
         match self.keys.mode {
             Normal => "NORMAL",
             Insert => "INSERT",
+            Visual => "VISUAL",
+            VisualLine => "VISUAL LINE",
         }
         .to_string()
     }
@@ -329,7 +418,7 @@ pub fn handle(textarea: &mut TextArea, vim: &mut Vim, key: KeyEvent) -> Outcome 
             ..Outcome::default()
         },
         command => Outcome {
-            yanked: vim_edit::run(textarea, &mut vim.register, command),
+            yanked: vim_edit::run(textarea, &mut vim.buffer, command),
             ..Outcome::default()
         },
     }
@@ -373,6 +462,18 @@ mod tests {
             ("Normal", "Insert", "Insert"),
             ("Normal", "Change", "Insert"),
             ("Insert", "Escape", "Normal"),
+            ("Normal", "Visual", "Visual"),
+            ("Normal", "VisualLine", "VisualLine"),
+            ("Visual", "Visual", "Normal"),
+            ("Visual", "VisualLine", "VisualLine"),
+            ("VisualLine", "VisualLine", "Normal"),
+            ("VisualLine", "Visual", "Visual"),
+            ("Visual", "Escape", "Normal"),
+            ("VisualLine", "Escape", "Normal"),
+            ("Visual", "Operated", "Normal"),
+            ("VisualLine", "Operated", "Normal"),
+            ("Visual", "Change", "Insert"),
+            ("VisualLine", "Change", "Insert"),
         ];
         let table: Vec<(String, String, String)> = TRANSITIONS
             .iter()
@@ -452,6 +553,87 @@ mod tests {
         let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert_eq!(step(Keys::default(), ctrl_r).1, Command::Redo);
         assert_eq!(step(Keys::default(), press('r')).1, Command::Wait);
+    }
+
+    /// The state and command after each of `typed`, from Normal mode.
+    fn states(typed: &str) -> Vec<(Mode, Command)> {
+        let mut keys = Keys::default();
+        typed
+            .chars()
+            .map(|c| {
+                let event = match c {
+                    '\u{1b}' => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                    c => press(c),
+                };
+                let (next, command) = step(keys, event);
+                keys = next;
+                (keys.mode, command)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v_selects_characters_and_an_operator_acts_on_them() {
+        let chars = Target::Selection { linewise: false };
+        assert_eq!(
+            states("vjd"),
+            [
+                (Visual, Command::Select { linewise: false }),
+                (Visual, Command::Move(Motion::Down, 1)),
+                (Normal, Command::Operate(Operator::Delete, chars, 1)),
+            ]
+        );
+        assert_eq!(
+            states("vx")[1],
+            (Normal, Command::Operate(Operator::Delete, chars, 1))
+        );
+        assert_eq!(
+            states("vy")[1],
+            (Normal, Command::Operate(Operator::Yank, chars, 1))
+        );
+        assert_eq!(
+            states("vc")[1],
+            (Insert, Command::Operate(Operator::Change, chars, 1))
+        );
+        assert_eq!(
+            states("vi")[1],
+            (Visual, Command::Wait),
+            "i inserts nothing here"
+        );
+    }
+
+    #[test]
+    fn v_and_v_switch_or_stop_selecting_and_esc_stops() {
+        let lines = Target::Selection { linewise: true };
+        assert_eq!(
+            states("VvVV"),
+            [
+                (VisualLine, Command::Select { linewise: true }),
+                (Visual, Command::Select { linewise: false }),
+                (VisualLine, Command::Select { linewise: true }),
+                (Normal, Command::Unselect),
+            ]
+        );
+        assert_eq!(states("vv")[1], (Normal, Command::Unselect));
+        assert_eq!(states("v\u{1b}")[1], (Normal, Command::Unselect));
+        assert_eq!(states("v\u{1b}\u{1b}")[2], (Normal, Command::Leave));
+        assert_eq!(
+            states("Vd")[1],
+            (Normal, Command::Operate(Operator::Delete, lines, 1))
+        );
+    }
+
+    #[test]
+    fn the_label_names_the_mode() {
+        let mut vim = Vim::default();
+        let labels: Vec<String> = [Normal, Insert, Visual, VisualLine]
+            .into_iter()
+            .map(|mode| {
+                vim.keys.mode = mode;
+                vim.label()
+            })
+            .collect();
+        assert_eq!(labels, ["NORMAL", "INSERT", "VISUAL", "VISUAL LINE"]);
     }
 
     fn any_key() -> impl Strategy<Value = KeyEvent> {
