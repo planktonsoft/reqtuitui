@@ -305,7 +305,7 @@ fn place(app: &App) -> Context {
 /// that place's text field, if it has one.
 pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     let place = place(app);
-    match keymap::action(&keymap::layers(place), key) {
+    match app.keymap.action(&keymap::layers(place), key) {
         Some(action) => run(app, action),
         None => type_key(app, place, key),
     }
@@ -567,8 +567,9 @@ fn toggle_help(app: &mut App) -> Vec<Effect> {
 
 /// Scrolls the help by `lines`, staying between its first line and its last.
 fn scroll_help(app: &mut App, lines: i16) -> Vec<Effect> {
+    let keymap = &app.keymap;
     if let Some(help) = app.help.as_mut() {
-        let last = keymap::help_height(&help.layers).saturating_sub(1);
+        let last = keymap.help_height(&help.layers).saturating_sub(1);
         help.scroll = help.scroll.saturating_add_signed(lines).min(last);
     }
     vec![]
@@ -2452,7 +2453,7 @@ mod tests {
             step(&mut app, ch('j'));
         }
         let help = app.help.clone().unwrap();
-        assert_eq!(help.scroll, keymap::help_height(&help.layers) - 1);
+        assert_eq!(help.scroll, app.keymap.help_height(&help.layers) - 1);
         step(&mut app, key(KeyCode::Up));
         assert_eq!(app.help.unwrap().scroll, help.scroll - 1);
     }
@@ -3085,6 +3086,18 @@ mod tests {
         assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
         assert_eq!(app.get_visible_nodes().len(), 2);
         assert!(step(&mut empty_app(), key(KeyCode::Enter)).is_empty());
+    }
+
+    #[test]
+    fn the_keymap_knows_every_place_that_types_text() {
+        let typing: Vec<Context> = TYPING.iter().map(|(context, _)| *context).collect();
+        let shared = [Context::Always, Context::Panes];
+        let listed: Vec<Context> = keymap::TYPES_TEXT
+            .iter()
+            .copied()
+            .filter(|context| !shared.contains(context))
+            .collect();
+        assert_eq!(typing, listed);
     }
 
     #[test]

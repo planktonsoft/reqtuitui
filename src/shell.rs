@@ -69,9 +69,10 @@ pub struct Places {
 /// Failing here stops startup while stderr is still visible.
 pub fn start(places: Places) -> Result<Started, Box<dyn Error>> {
     // First, so a bad setting stops the app before it opens anything.
-    let theme = config::load_theme(places.config.as_deref(), &|name| std::env::var(name).ok())?;
+    let settings = config::load(places.config.as_deref(), &|name| std::env::var(name).ok())?;
     let (storage, mut app, workspace) = open(&places.db, &places.root)?;
-    app.set_theme(theme);
+    app.set_theme(settings.theme);
+    app.keymap = settings.keymap;
     let history = open_history(places.project, places.data)?;
     let http = Arc::new(HttpManager::new()?);
     Ok(Started {

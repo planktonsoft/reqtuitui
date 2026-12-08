@@ -9,7 +9,6 @@ use ratatui::{
 use crate::app::{App, AuthTarget, Focus, NodeType};
 use crate::auth;
 use crate::history;
-use crate::keymap;
 use crate::models::{ApiRequest, Environment};
 use crate::theme::Theme;
 
@@ -105,7 +104,7 @@ fn render_help(f: &mut Frame, app: &App) {
     let area = centered_rect(70, 80, f.area());
     f.render_widget(Clear, area);
     let heading = app.theme.focused().add_modifier(Modifier::BOLD);
-    let text = help_lines(&keymap::help(&help.layers), heading);
+    let text = help_lines(&app.keymap.help(&help.layers), heading);
     let widget = Paragraph::new(text).scroll((help.scroll, 0)).block(
         Block::default()
             .title(" Keys (j/k scroll, Esc close) ")
@@ -809,11 +808,12 @@ mod tests {
 
     #[test]
     fn help_height_is_the_number_of_lines_the_help_draws() {
-        use crate::keymap::{Context, help, help_height, layers};
+        use crate::keymap::{Context, Keymap, layers};
+        let keymap = Keymap::default();
         for place in [Context::Sidebar, Context::Environments, Context::Help] {
             let layers = layers(place);
-            let drawn = help_lines(&help(&layers), Style::default()).len();
-            assert_eq!(usize::from(help_height(&layers)), drawn, "{place:?}");
+            let drawn = help_lines(&keymap.help(&layers), Style::default()).len();
+            assert_eq!(usize::from(keymap.help_height(&layers)), drawn, "{place:?}");
         }
     }
 

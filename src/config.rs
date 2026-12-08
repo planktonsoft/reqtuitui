@@ -6,6 +6,8 @@
 //! `themes/<name>.toml` in the same folder. A missing `config.toml` is no settings; one
 //! that can't be read, an unknown setting, or a theme that can't be found or read stops
 //! the app with the reason, as a silent fallback would hide a typo.
+//!
+//! The `[keys.<place>]` tables rebind keys; [`crate::user_keys`] reads them.
 
 use std::error::Error;
 use std::fs;
@@ -15,7 +17,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::errors::{file_error, parse_error};
+use crate::keymap::Keymap;
 use crate::theme::{self, Theme};
+use crate::user_keys::{self, UserKeys};
 
 /// reqtuitui's folder in the OS config folder.
 pub const FOLDER: &str = "reqtuitui";
@@ -34,6 +38,15 @@ pub const THEME_VAR: &str = "REQTUITUI_THEME";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub theme: Option<String>,
+    #[serde(default)]
+    pub keys: UserKeys,
+}
+
+/// The settings the app runs with.
+#[derive(Debug)]
+pub struct Settings {
+    pub theme: Theme,
+    pub keymap: Keymap,
 }
 
 /// The settings `text` holds, or why it can't be read.
@@ -79,15 +92,31 @@ pub enum Source {
     File(PathBuf),
 }
 
-/// The theme to draw with, from the settings in `dir` (reqtuitui's config folder, if the
-/// OS has one) and the environment as `var` reads it, shown as the terminal can.
-pub fn load_theme(
+/// The settings in `dir` (reqtuitui's config folder, if the OS has one) and the
+/// environment as `var` reads it.
+pub fn load(
+    dir: Option<&Path>,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<Settings, Box<dyn Error>> {
+    let path = dir.map(|d| d.join(FILE));
+    let config = path
+        .as_deref()
+        .map_or_else(|| Ok(Config::default()), read_config)?;
+    let theme = load_theme(&config, dir, var)?;
+    let keymap = user_keys::keymap(&config.keys)
+        .map_err(|e| parse_error("read keys", path.as_deref().unwrap_or(Path::new(FILE)))(e))?;
+    Ok(Settings { theme, keymap })
+}
+
+/// The theme to draw with, from `config`, the themes in `dir` and the environment as `var`
+/// reads it, shown as the terminal can.
+fn load_theme(
+    config: &Config,
     dir: Option<&Path>,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Theme, Box<dyn Error>> {
-    let config = dir.map_or_else(|| Ok(Config::default()), |d| read_config(&d.join(FILE)))?;
     let from_env = var(THEME_VAR);
-    let name = theme_name(from_env.as_deref(), &config);
+    let name = theme_name(from_env.as_deref(), config);
     let themes = dir.map(|d| d.join(THEMES));
     let theme = named_theme(name, themes.as_deref())?;
     let support = theme::color_support(var("NO_COLOR").as_deref(), var("COLORTERM").as_deref());
@@ -137,7 +166,8 @@ mod tests {
         assert_eq!(
             parse("theme = \"light\"").unwrap(),
             Config {
-                theme: Some("light".into())
+                theme: Some("light".into()),
+                keys: UserKeys::new(),
             }
         );
         assert!(
@@ -152,6 +182,7 @@ mod tests {
     fn the_environment_wins_then_the_file_then_dark() {
         let set = Config {
             theme: Some("light".into()),
+            keys: UserKeys::new(),
         };
         assert_eq!(theme_name(Some("mine"), &set), "mine");
         assert_eq!(theme_name(Some(""), &set), "light");
@@ -206,15 +237,23 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
+    fn settings(dir: &TempDir, env: &[(&str, &str)]) -> Result<Settings, String> {
+        super::load(Some(&dir.0), &vars(env)).map_err(|e| chain(e.as_ref()))
+    }
+
     fn load(dir: &TempDir, env: &[(&str, &str)]) -> Result<Theme, String> {
-        load_theme(Some(&dir.0), &vars(env)).map_err(|e| chain(e.as_ref()))
+        settings(dir, env).map(|s| s.theme)
     }
 
     #[test]
     fn the_theme_comes_from_the_settings_the_environment_or_a_users_file() {
         let dir = TempDir::new();
         assert_eq!(load(&dir, &[]), Ok(Theme::default()));
-        assert_eq!(load_theme(None, &vars(&[])).unwrap(), Theme::default());
+        let none = super::load(None, &vars(&[])).unwrap();
+        assert_eq!(
+            (none.theme, none.keymap),
+            (Theme::default(), Keymap::default())
+        );
         fs::write(dir.0.join(FILE), "theme = \"light\"").unwrap();
         let light = theme::parse(theme::built_in("light").unwrap()).unwrap();
         assert_eq!(load(&dir, &[]), Ok(light));
@@ -259,5 +298,31 @@ mod tests {
         fs::remove_file(dir.0.join(FILE)).unwrap();
         fs::create_dir(dir.0.join(FILE)).unwrap();
         assert!(load(&dir, &[]).unwrap_err().contains("read settings"));
+    }
+
+    #[test]
+    fn the_keys_tables_rebind_keys_and_a_bad_one_names_the_file() {
+        use crate::keymap::{Action, Context, layers};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = TempDir::new();
+        fs::write(
+            dir.0.join(FILE),
+            "[keys.sidebar]\nedit_url = [\"ctrl+l\"]\n",
+        )
+        .unwrap();
+        let keymap = settings(&dir, &[]).unwrap().keymap;
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert_eq!(
+            keymap.action(&layers(Context::Sidebar), ctrl_l),
+            Some(Action::EditUrl)
+        );
+        fs::write(dir.0.join(FILE), "[keys.sidebar]\nedit = [\"e\"]\n").unwrap();
+        let error = settings(&dir, &[]).unwrap_err();
+        assert!(
+            error.starts_with("read keys ")
+                && error.contains("config.toml")
+                && error.contains("[keys.sidebar] edit: no such action here"),
+            "{error}"
+        );
     }
 }
