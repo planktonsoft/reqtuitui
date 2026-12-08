@@ -21,6 +21,7 @@ mod input;
 mod json_filter;
 mod json_tree;
 mod keymap;
+mod line_search;
 mod models;
 mod oauth;
 mod oha_export;
@@ -42,6 +43,7 @@ mod ui;
 mod user_keys;
 mod variables;
 mod vim;
+mod vim_edit;
 mod workspace;
 mod workspace_dir;
 

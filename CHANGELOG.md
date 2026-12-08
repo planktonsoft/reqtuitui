@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Fuller Vim mode (#52): `d`, `c` and `y` with motions or doubled (`dw`, `ce`, `yy`), `p`/`P`, Visual and Visual Line modes (`v`, `V`), `/` search with `n`/`N`, `gg`/`G` and counts (`3j`, `2dd`, `d3w`). Deletes and yanks fill one register and are copied to the system clipboard. The focused editor shows the Vim mode.
 - Request search (#51): **`/`** in the sidebar searches the requests by method, name and URL, each word's letters in order and ignoring case, showing the found ones under their folders. **`Enter`** goes to the selected request in the whole tree, opening its folders; **`Esc`** goes back to the tree and the row as they were.
 - Query parameters (#49): a **Params** pane beside Headers shows the URL's query as `name=value` lines, decoded, in order and with repeated names kept, and writes edits back into the URL percent-encoded, leaving `{{variables}}` as they are. Editing either side updates the other.
 - Edit in your own editor (#50): **`F6`** in the Params, Headers or Body editor opens its text in `$VISUAL` or `$EDITOR`, as a `.json` file for a JSON body and `.txt` otherwise. The app hands the terminal over while the editor runs and redraws in full after. The saved text replaces the editor's; a missing editor or a failed exit is reported and the text is kept.

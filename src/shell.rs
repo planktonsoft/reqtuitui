@@ -487,7 +487,7 @@ pub async fn run<B: Backend>(
     Ok(())
 }
 
-/// Applies one key press or paste and performs its effects.
+/// Performs the effects of one key press or paste.
 async fn apply_input<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App<'_>,
