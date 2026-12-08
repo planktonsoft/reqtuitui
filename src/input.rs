@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::app::{
     App, AuthForm, AuthTarget, CurrentScreen, Focus, HelpView, HistoryList, NodeType,
-    PendingDelete, UiMessage, VisibleNode,
+    PendingDelete, TreeSearch, UiMessage, VisibleNode,
 };
 use crate::auth;
 use crate::cookies::{CookieError, CookieJar};
@@ -271,11 +271,15 @@ pub enum UserInput {
 pub fn handle(app: &mut App, input: UserInput) -> Vec<Effect> {
     let url = app.url_input.value().to_string();
     let params = app.params_input.lines().to_vec();
+    let query = search_text(app);
     let effects = match input {
         UserInput::Key(key) => step(app, key),
         UserInput::Paste(text) => paste(app, &text),
     };
     sync_query(app, &url, &params);
+    if app.tree_search.is_some() && search_text(app) != query {
+        select_first_found(app);
+    }
     effects
 }
 
@@ -290,6 +294,11 @@ fn sync_query(app: &mut App, url: &str, params: &[String]) {
     }
 }
 
+/// The open search's text, typed or pasted; `None` while it is closed.
+fn search_text(app: &App) -> Option<String> {
+    Some(app.tree_search.as_ref()?.query.value().to_string())
+}
+
 type KeyHandler = fn(&mut App, KeyEvent) -> Vec<Effect>;
 type ActionHandler = fn(&mut App) -> Vec<Effect>;
 /// An open popup: whether it is open, the keymap context of its keys, and where pasted text
@@ -300,6 +309,11 @@ type Popup = (fn(&App) -> bool, Context, Option<PasteInto>);
 /// list wins.
 const POPUPS: &[Popup] = &[
     (|app| app.help.is_some(), Context::Help, None),
+    (
+        |app| app.tree_search.is_some(),
+        Context::TreeSearch,
+        Some(PasteInto::Line(TextLine::TreeSearch)),
+    ),
     (
         |app| app.cookie_popup_open,
         Context::CookieJar,
@@ -399,6 +413,12 @@ const TYPING: &[(Context, KeyHandler)] = &[
     }),
     (Context::Editor, editor_key),
     (Context::FilterLine, filter_line_key),
+    (Context::TreeSearch, |app, key| {
+        if let Some(search) = app.tree_search.as_mut() {
+            search.query.handle_event(&Event::Key(key));
+        }
+        vec![]
+    }),
     (Context::NewEnvironment, |app, key| {
         app.new_env_input.handle_event(&Event::Key(key));
         vec![]
@@ -464,6 +484,9 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
         app.response_viewer.scroll_down(3);
         vec![]
     }),
+    (Action::OpenTreeSearch, open_tree_search),
+    (Action::PickSearchResult, pick_search_result),
+    (Action::CancelTreeSearch, cancel_tree_search),
     (Action::SelectNext, |app| {
         select_next(app);
         vec![]
@@ -734,6 +757,7 @@ enum TextLine {
     Rename,
     Filter,
     Url,
+    TreeSearch,
 }
 
 /// Pastes `text` where typing would go, as one edit: an open popup's field, else the
@@ -794,6 +818,7 @@ fn text_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_inp
         TextLine::Rename => Some(&mut app.rename_input),
         TextLine::Url => Some(&mut app.url_input),
         TextLine::Filter => app.response_viewer.filter_line(),
+        TextLine::TreeSearch => app.tree_search.as_mut().map(|search| &mut search.query),
     }
 }
 
@@ -1488,6 +1513,55 @@ fn show_past_response(app: &mut App) {
     }
     let when = history::utc(entry.received_at);
     set_status(app, format!("📜 '{}' as answered at {when}.", list.title));
+}
+
+/// Opens the sidebar's search, remembering the selected row to come back to.
+fn open_tree_search(app: &mut App) -> Vec<Effect> {
+    app.tree_search = Some(TreeSearch {
+        query: tui_input::Input::default(),
+        previous: app.selected_node_idx,
+    });
+    vec![]
+}
+
+/// After the query changed: selects the first request found, or, with no words left, the
+/// row selected before the search, where the whole tree shows again.
+fn select_first_found(app: &mut App) {
+    let Some(previous) = app.tree_search.as_ref().map(|search| search.previous) else {
+        return;
+    };
+    let first_request = app
+        .get_visible_nodes()
+        .iter()
+        .position(|node| matches!(node.node_type, NodeType::Request(_)));
+    app.selected_node_idx = match app.search_query() {
+        Some(_) => first_request.unwrap_or(0),
+        None => previous,
+    };
+    app.sync_ui_to_selected_node();
+}
+
+/// Closes the search on the selected row: the whole tree returns with the folders around
+/// that row opened, and the row stays selected. With nothing found it is like cancelling.
+fn pick_search_result(app: &mut App) -> Vec<Effect> {
+    let Some(id) = selected_node(app).map(|node| node.id) else {
+        set_status(app, "❗ No request matches; back to the tree as it was.");
+        return cancel_tree_search(app);
+    };
+    app.tree_search = None;
+    let folders = crate::tree_search::folders_around(&app.root_collection.items, &id);
+    app.expanded_folders.extend(folders.unwrap_or_default());
+    select_node(app, &id);
+    vec![]
+}
+
+/// Closes the search, back to the whole tree and the row selected before it opened.
+fn cancel_tree_search(app: &mut App) -> Vec<Effect> {
+    if let Some(search) = app.tree_search.take() {
+        app.selected_node_idx = search.previous;
+        app.sync_ui_to_selected_node();
+    }
+    vec![]
 }
 
 fn select_next(app: &mut App) {
@@ -4670,5 +4744,145 @@ mod tests {
         });
         step(&mut app, key(KeyCode::Enter));
         assert!(app.handler_results.is_empty(), "a past response is shown");
+    }
+
+    // --- Request search in the sidebar ---
+
+    fn send(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+        handle(app, UserInput::Key(key))
+    }
+
+    fn search(app: &mut App, text: &str) {
+        for c in text.chars() {
+            assert!(send(app, ch(c)).is_empty());
+        }
+    }
+
+    fn selected_id(app: &App) -> Option<String> {
+        selected_node(app).map(|node| node.id)
+    }
+
+    fn visible_ids(app: &App) -> Vec<String> {
+        app.get_visible_nodes().into_iter().map(|n| n.id).collect()
+    }
+
+    #[test]
+    fn slash_in_the_sidebar_opens_the_search_on_the_whole_tree() {
+        let mut app = app();
+        assert!(send(&mut app, ch('/')).is_empty());
+        assert!(app.tree_search.is_some());
+        assert_eq!(visible_ids(&app), ["r1", "f1"]);
+        assert_eq!(selected_id(&app).as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn typing_shows_the_found_requests_and_selects_the_first() {
+        let mut app = app();
+        send(&mut app, ch('/'));
+        search(&mut app, "post two");
+        assert_eq!(
+            visible_ids(&app),
+            ["f1", "r2"],
+            "the folder opens around it"
+        );
+        assert_eq!(selected_id(&app).as_deref(), Some("r2"));
+        assert_eq!(app.active_request_id.as_deref(), Some("r2"));
+        assert!(
+            !app.expanded_folders.contains("f1"),
+            "the tree's own folders stay as they were"
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_through_what_is_found() {
+        let mut app = app();
+        send(&mut app, ch('/'));
+        search(&mut app, "h/r");
+        assert_eq!(visible_ids(&app), ["r1", "f1", "r2"]);
+        send(&mut app, key(KeyCode::Down));
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+        send(&mut app, key(KeyCode::Down));
+        assert_eq!(selected_id(&app).as_deref(), Some("r2"));
+        send(&mut app, key(KeyCode::Up));
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+    }
+
+    #[test]
+    fn enter_goes_to_the_request_in_the_whole_tree() {
+        let mut app = app();
+        send(&mut app, ch('/'));
+        search(&mut app, "two");
+        assert!(send(&mut app, key(KeyCode::Enter)).is_empty());
+        assert!(app.tree_search.is_none());
+        assert_eq!(visible_ids(&app), ["r1", "f1", "r2"]);
+        assert!(app.expanded_folders.contains("f1"));
+        assert_eq!(selected_id(&app).as_deref(), Some("r2"));
+        assert_eq!(app.active_request_id.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn esc_brings_back_the_tree_and_the_row_as_they_were() {
+        let mut app = app();
+        send(&mut app, key(KeyCode::Down));
+        send(&mut app, ch('/'));
+        search(&mut app, "one");
+        assert_eq!(selected_id(&app).as_deref(), Some("r1"));
+        assert!(send(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(app.tree_search.is_none());
+        assert_eq!(visible_ids(&app), ["r1", "f1"]);
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+    }
+
+    #[test]
+    fn clearing_the_query_selects_the_row_from_before_the_search() {
+        let mut app = app();
+        send(&mut app, key(KeyCode::Down));
+        send(&mut app, ch('/'));
+        search(&mut app, "one");
+        send(&mut app, key(KeyCode::Backspace));
+        send(&mut app, key(KeyCode::Backspace));
+        assert_eq!(
+            selected_id(&app).as_deref(),
+            Some("r1"),
+            "\"o\" still finds"
+        );
+        send(&mut app, key(KeyCode::Backspace));
+        assert_eq!(visible_ids(&app), ["r1", "f1"]);
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+    }
+
+    #[test]
+    fn a_paste_searches_like_typing() {
+        let mut app = app();
+        send(&mut app, ch('/'));
+        assert!(handle(&mut app, UserInput::Paste("two".into())).is_empty());
+        assert_eq!(app.tree_search.as_ref().unwrap().query.value(), "two");
+        assert_eq!(selected_id(&app).as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn enter_with_nothing_found_goes_back_and_says_so() {
+        let mut app = app();
+        send(&mut app, key(KeyCode::Down));
+        send(&mut app, ch('/'));
+        search(&mut app, "qz");
+        assert!(visible_ids(&app).is_empty());
+        send(&mut app, key(KeyCode::Enter));
+        assert!(app.tree_search.is_none());
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+        assert_eq!(
+            status(&app),
+            "❗ No request matches; back to the tree as it was."
+        );
+    }
+
+    #[test]
+    fn keys_that_do_not_change_the_query_keep_the_selection() {
+        let mut app = app();
+        send(&mut app, ch('/'));
+        search(&mut app, "h/r");
+        send(&mut app, key(KeyCode::Down));
+        send(&mut app, key(KeyCode::Left));
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
     }
 }
