@@ -8,6 +8,7 @@ mod env_file;
 mod errors;
 mod export;
 mod export_cli;
+mod external_editor;
 mod formatter;
 mod handler;
 mod headers;
@@ -109,19 +110,46 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let executor = shell::http_executor(http);
     tokio::spawn(shell::run_worker(worker_requests, worker_results, executor));
 
+    // Panics if the terminal can't be set up; also restores the terminal on any later panic.
+    let mut terminal = ratatui::init();
+    // The probe asks the terminal and waits for its answer. One that never answers doesn't
+    // speak the kitty protocol either, so that error means "no", and F5 still sends.
+    let kitty_keys = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    let modes = shell::InputModes { kitty_keys };
+    let edit = move |text: &str, extension: &str| edit_in_editor(modes, text, extension);
     let shell = Shell {
         storage: &storage,
         workspace: &workspace,
         history: &started.history,
         worker: to_worker,
         copy: copy_to_clipboard,
+        edit: &edit,
     };
 
-    // Panics if the terminal can't be set up; also restores the terminal on any later panic.
-    let mut terminal = ratatui::init();
-    let result = run_with_input_modes(&mut terminal, &mut app, &shell, &mut from_worker).await;
+    let result =
+        run_with_input_modes(&mut terminal, &mut app, &shell, &mut from_worker, modes).await;
     ratatui::restore();
     result
+}
+
+/// `text` as edited in the user's editor, which gets the terminal while it runs. The editor
+/// is looked up first, so a missing one is reported without the screen flashing.
+fn edit_in_editor(modes: shell::InputModes, text: &str, extension: &str) -> Result<String, String> {
+    let editor = external_editor::command(|name| std::env::var(name).ok())?;
+    shell::handed_over(&mut io::stdout(), modes, &mut set_raw_mode, || {
+        external_editor::edit(text, extension, &editor, &std::env::temp_dir(), |command| {
+            command.status()
+        })
+    })
+}
+
+/// Turns the terminal's raw mode on or off.
+fn set_raw_mode(on: bool) -> io::Result<()> {
+    if on {
+        crossterm::terminal::enable_raw_mode()
+    } else {
+        crossterm::terminal::disable_raw_mode()
+    }
 }
 
 /// Runs the app with its input modes on, turning them off again even when the run fails; a
@@ -131,11 +159,8 @@ async fn run_with_input_modes(
     app: &mut app::App<'_>,
     shell: &Shell<'_>,
     from_worker: &mut mpsc::Receiver<UiMessage>,
+    modes: shell::InputModes,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // The probe asks the terminal and waits for its answer. One that never answers doesn't
-    // speak the kitty protocol either, so that error means "no", and F5 still sends.
-    let kitty_keys = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let modes = shell::InputModes { kitty_keys };
     turn_off_input_modes_on_panic(modes);
     shell::enable_input_modes(&mut io::stdout(), modes)?;
     let ran = shell::run(terminal, app, shell, from_worker, read_input).await;

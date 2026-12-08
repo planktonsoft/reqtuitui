@@ -10,6 +10,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Themes:** Dark and light built in, your own as TOML files, and `NO_COLOR` respected. See [Themes](#themes).
 - **Query parameters:** A Params pane shows the URL's query as `name=value` lines and keeps both in step as you edit either. See [Query parameters](#query-parameters).
 - **Zen Mode:** Full-screen zoom for the Params, Headers and Body editors to focus on editing.
+- **Your own editor:** `F6` opens the params, headers or body in `$VISUAL` or `$EDITOR`. See [Editing in your own editor](#editing-in-your-own-editor).
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
@@ -78,6 +79,7 @@ reqtuitui
 - **`F2`**: Toggle Zen Mode (zoom/unzoom) for the Params, Headers and Body editors
 - **`F3`**: Format JSON request body (when Body editor is focused)
 - **`F4`**: Toggle Vim mode for the Params, Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
+- **`F6`**: Edit the focused Params, Headers or Body editor in `$VISUAL` or `$EDITOR`
 - **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + K`**: Copy response body to clipboard
 - **`Esc`**: Close popups or cancel actions
@@ -185,6 +187,15 @@ The Params pane, beside Headers, shows the URL's query string as one `name=value
 - Typing or pasting in the pane rewrites the URL's query, keeping the address and any `#fragment`. Empty lines are left out.
 
 Lines are decoded so they read plainly and percent-encoded as they go into the URL: `q=hello world` becomes `q=hello%20world`, and `&`, `=`, `+`, `#` and `%` inside a name or value are encoded too. A `+` in the URL reads as a space, as servers read form-encoded queries. `{{variables}}` are left as they are, in names and values, so they still fill in when the request is sent. A URL typed by hand keeps its own encoding until you edit its params.
+
+### Editing in your own editor
+
+Press **`F6`** in the Params, Headers or Body editor to edit its text in your own editor: `$VISUAL` if it is set, else `$EDITOR` (for example `export EDITOR=vim`, or `EDITOR="code --wait"` for an editor that would otherwise return at once). The words of the variable are split at spaces; quotes are not read.
+
+- The text goes into a temporary file whose extension fits it, so your editor highlights it: `.json` for a `RawJson` body, `.txt` for params, headers and other bodies. The file is removed afterwards.
+- reqtuitui gives the editor the terminal as a shell would (normal screen, normal keys), and redraws itself in full when the editor exits.
+- When the editor exits successfully, what you saved replaces the editor's text; press `Ctrl+S` to save the request.
+- If neither variable is set, the editor can't be started, or it exits with an error, the status line says so and the text is kept as it was.
 
 ### Headers
 
@@ -380,7 +391,7 @@ Any key in the tables above can be changed in `config.toml` (the same file as th
 ```toml
 [keys.panes]
 send = ["ctrl+enter", "f5", "ctrl+r"]   # Ctrl+R is rename by default, so move it too:
-rename = ["f6"]
+rename = ["f8"]
 
 [keys.sidebar]
 select_next = ["down", "alt+j"]          # j no longer moves down

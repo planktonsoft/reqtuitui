@@ -14,11 +14,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::{Terminal, backend::Backend};
 use tokio::sync::mpsc;
 
@@ -351,6 +353,9 @@ pub struct Shell<'a> {
     pub history: &'a HistoryStore,
     pub worker: mpsc::Sender<WorkMessage>,
     pub copy: fn(String) -> Result<(), String>,
+    /// Edits `text` in the user's editor, with the terminal handed over to it, as a file
+    /// ending in the given extension.
+    pub edit: &'a dyn Fn(&str, &str) -> Result<String, String>,
 }
 
 /// The message that hands `io`, an effect for the network worker, to it; a request goes
@@ -383,17 +388,28 @@ impl Shell<'_> {
     ) -> Result<Result<Output, String>, Box<dyn Error>> {
         let done = |result: Result<(), String>| Ok(result.map(Output::from));
         match io {
-            Io::SaveCollection => done(chained(self.workspace.save(&app.root_collection))),
-            Io::SaveEnvironment(env) => {
-                let envs = with_saved(&app.environments, env);
-                done(chained(self.workspace.save_environments(&envs)))
+            Io::SaveCollection | Io::SaveEnvironment(_) | Io::SaveCookies => {
+                done(self.save_io(app, io))
             }
-            Io::SaveCookies => done(chained(self.storage.save_cookie_jar(&app.cookie_jar))),
             Io::CopyToClipboard(_) | Io::CopyFilledCurl { .. } => done(self.copy_io(app, io)),
             Io::SendRequest(..) | Io::RunHandlers { .. } => {
                 done(self.send(worker_message(app, io)).await?)
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
+            Io::EditText { text, extension } => Ok((self.edit)(&text, extension).map(Output::Text)),
+        }
+    }
+
+    /// Saves what an effect names: the collection, an environment or the cookie jar.
+    fn save_io(&self, app: &App<'_>, io: Io) -> Result<(), String> {
+        match io {
+            Io::SaveCollection => chained(self.workspace.save(&app.root_collection)),
+            Io::SaveEnvironment(env) => {
+                let envs = with_saved(&app.environments, env);
+                chained(self.workspace.save_environments(&envs))
+            }
+            Io::SaveCookies => chained(self.storage.save_cookie_jar(&app.cookie_jar)),
+            other => unreachable!("not a save effect: {other:?}"),
         }
     }
 
@@ -460,15 +476,32 @@ pub async fn run<B: Backend>(
     while !matches!(app.current_screen, CurrentScreen::Exiting) {
         terminal.draw(|f| ui::render(f, app))?;
         if let Some(input) = next_input()? {
-            app.clock = unix_now();
-            let effects = input::handle(app, input);
-            shell.run_effects(app, effects).await?;
+            apply_input(terminal, app, shell, input).await?;
         }
         while let Ok(message) = worker_messages.try_recv() {
             app.clock = unix_now();
             let effects = input::on_ui_message(app, message);
             shell.run_effects(app, effects).await?;
         }
+    }
+    Ok(())
+}
+
+/// Applies one key press or paste and performs its effects.
+async fn apply_input<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App<'_>,
+    shell: &Shell<'_>,
+    input: UserInput,
+) -> Result<(), Box<dyn Error>> {
+    app.clock = unix_now();
+    let effects = input::handle(app, input);
+    let redraw = effects.iter().any(|effect| effect.io.takes_the_terminal());
+    shell.run_effects(app, effects).await?;
+    if redraw {
+        // Another program drew on the screen; the next draw must repaint all of it, not
+        // only what changed since the app last drew.
+        terminal.clear()?;
     }
     Ok(())
 }
@@ -563,6 +596,52 @@ pub fn disable_input_modes(
     };
     let paste = execute!(out, DisableBracketedPaste).map_err(off(PASTE));
     keys.and(paste)
+}
+
+/// Runs `program` with the terminal handed over to it, then takes the terminal back: the
+/// app's input modes, alternate screen and raw mode (switched with `raw_mode`) are off while
+/// `program` runs, as a program started from a shell expects them. The terminal is taken
+/// back even when handing it over failed partway, so the app's screen and keys return.
+pub fn handed_over(
+    out: &mut impl io::Write,
+    modes: InputModes,
+    raw_mode: &mut impl FnMut(bool) -> io::Result<()>,
+    program: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let given = give_terminal(out, modes, raw_mode);
+    let ran = given.and_then(|()| program());
+    take_terminal(out, modes, raw_mode).and(ran)
+}
+
+/// Turns off what the app turned on, in the reverse order [`take_terminal`] turns it on.
+fn give_terminal(
+    out: &mut impl io::Write,
+    modes: InputModes,
+    raw_mode: &mut impl FnMut(bool) -> io::Result<()>,
+) -> Result<(), String> {
+    const DOING: &str = "hand the terminal over";
+    disable_input_modes(out, modes).map_err(failed(DOING))?;
+    // Shown, since the app hides it and not every program shows it again.
+    execute!(out, LeaveAlternateScreen, Show).map_err(failed(DOING))?;
+    raw_mode(false).map_err(failed(DOING))
+}
+
+/// Turns on again what [`give_terminal`] turned off. The cursor is hidden as the app left
+/// it, since the program may have shown it and the app's drawing assumes it is hidden.
+fn take_terminal(
+    out: &mut impl io::Write,
+    modes: InputModes,
+    raw_mode: &mut impl FnMut(bool) -> io::Result<()>,
+) -> Result<(), String> {
+    const DOING: &str = "take the terminal back";
+    raw_mode(true).map_err(failed(DOING))?;
+    execute!(out, EnterAlternateScreen, Hide).map_err(failed(DOING))?;
+    enable_input_modes(out, modes).map_err(failed(DOING))
+}
+
+/// An error turned into `doing`, a colon, and the error with its causes.
+fn failed<E: Error + 'static>(doing: &'static str) -> impl Fn(E) -> String {
+    move |e| format!("{doing}: {}", errors::chain(&e))
 }
 
 /// A future that runs one request.
@@ -705,6 +784,10 @@ mod tests {
 
     fn copy_ok(_: String) -> Result<(), String> {
         Ok(())
+    }
+
+    fn no_edit(_: &str, _: &str) -> Result<String, String> {
+        Err("no editor in tests".into())
     }
 
     fn copy_fails(_: String) -> Result<(), String> {
@@ -936,6 +1019,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            edit: &no_edit,
         };
         assert_eq!(
             shell.perform(&app, Io::SaveCollection).await.unwrap(),
@@ -1157,6 +1241,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            edit: &no_edit,
         };
         let key = crate::history::HistoryKey {
             folders: vec!["User API".into()],
@@ -1184,6 +1269,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            edit: &no_edit,
         };
 
         assert_eq!(
@@ -1271,6 +1357,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_records,
+            edit: &no_edit,
         };
         app.cookie_jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
         let mut request = sample_request("c1");
@@ -1318,6 +1405,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_fails,
+            edit: &no_edit,
         };
         let copied = shell
             .perform(&app, Io::CopyToClipboard("x".into()))
@@ -1343,6 +1431,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_fails,
+            edit: &no_edit,
         };
         app.active_response = Some(response("body"));
         let effects = input::step(&mut app, key(KeyCode::Char('k'), KeyModifiers::CONTROL));
@@ -1374,6 +1463,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            edit: &no_edit,
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
 
@@ -1427,6 +1517,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            edit: &no_edit,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let result = run(&mut terminal, &mut app, &shell, &mut messages, || {
@@ -1434,6 +1525,187 @@ mod tests {
         })
         .await;
         assert_eq!(result.unwrap_err().to_string(), "tty gone");
+    }
+
+    /// A test terminal that counts how often the whole screen is cleared.
+    struct CountingClears {
+        screen: TestBackend,
+        clears: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Backend for CountingClears {
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.screen.draw(content)
+        }
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.screen.hide_cursor()
+        }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.screen.show_cursor()
+        }
+        fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+            self.screen.get_cursor_position()
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> io::Result<()> {
+            self.screen.set_cursor_position(position)
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            self.screen.clear()
+        }
+        fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+            if clear_type == ratatui::backend::ClearType::All {
+                self.clears.set(self.clears.get() + 1);
+            }
+            self.screen.clear_region(clear_type)
+        }
+        fn size(&self) -> io::Result<ratatui::layout::Size> {
+            self.screen.size()
+        }
+        fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+            self.screen.window_size()
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.screen.flush()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_screen_is_drawn_whole_after_the_editor_had_it() {
+        let dir = TempDir::new();
+        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (worker, _requests) = mpsc::channel(1);
+        let (_results, mut messages) = mpsc::channel(1);
+        let history = dir.history();
+        let edits = std::cell::RefCell::new(vec![]);
+        let edit = |text: &str, extension: &str| {
+            edits.borrow_mut().push(format!("{text}.{extension}"));
+            Ok("edited".to_string())
+        };
+        let shell = Shell {
+            storage: &storage,
+            workspace: &workspace,
+            history: &history,
+            worker,
+            copy: copy_ok,
+            edit: &edit,
+        };
+        let clears = std::rc::Rc::new(std::cell::Cell::new(0));
+        let backend = CountingClears {
+            screen: TestBackend::new(80, 24),
+            clears: clears.clone(),
+        };
+        let mut terminal = Terminal::new(backend).unwrap();
+        app.focus = crate::app::Focus::BodyEditor;
+        app.body_input = tui_textarea::TextArea::from(["before"]);
+        let mut keys = vec![
+            Some(UserInput::Key(key(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))),
+            Some(UserInput::Key(key(KeyCode::F(6), KeyModifiers::NONE))),
+        ];
+        run(&mut terminal, &mut app, &shell, &mut messages, || {
+            keys.pop()
+                .ok_or_else(|| io::Error::other("the test ran out of keys before the app quit"))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(*edits.borrow(), ["before.txt"]);
+        assert_eq!(app.body_input.lines(), ["edited"]);
+        assert_eq!(
+            clears.get(),
+            1,
+            "cleared after the edit only, not after Ctrl+C"
+        );
+    }
+
+    /// A terminal that logs each flushed write as one entry, beside other steps.
+    struct Logged<'l>(&'l std::cell::RefCell<Vec<String>>, Vec<u8>);
+
+    impl io::Write for Logged<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.1.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let written = String::from_utf8_lossy(&std::mem::take(&mut self.1)).into_owned();
+            self.0.borrow_mut().push(written);
+            Ok(())
+        }
+    }
+
+    /// Runs [`handed_over`] with `raw_mode` failing for `refuse_raw`, logging every step.
+    fn hand_over(
+        modes: InputModes,
+        refuse_raw: Option<bool>,
+        program: Result<String, String>,
+    ) -> (Result<String, String>, Vec<String>) {
+        let log = std::cell::RefCell::new(vec![]);
+        let mut out = Logged(&log, vec![]);
+        let mut raw_mode = |on: bool| {
+            log.borrow_mut().push(format!("raw {on}"));
+            if refuse_raw == Some(on) {
+                Err(io::Error::other("no tty"))
+            } else {
+                Ok(())
+            }
+        };
+        let result = handed_over(&mut out, modes, &mut raw_mode, || {
+            log.borrow_mut().push("editor".into());
+            program
+        });
+        (result, log.into_inner())
+    }
+
+    #[test]
+    fn the_editor_gets_the_terminal_as_a_shell_leaves_it_and_the_app_takes_it_back() {
+        let (result, log) = hand_over(InputModes { kitty_keys: true }, None, Ok("t".into()));
+        assert_eq!(result, Ok("t".into()));
+        assert_eq!(
+            log,
+            [
+                "\x1b[<1u",
+                "\x1b[?2004l",
+                "\x1b[?1049l\x1b[?25h",
+                "raw false",
+                "editor",
+                "raw true",
+                "\x1b[?1049h\x1b[?25l",
+                "\x1b[?2004h",
+                "\x1b[>1u",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_editors_own_failure_is_passed_on_after_the_terminal_is_back() {
+        let (result, log) = hand_over(InputModes { kitty_keys: false }, None, Err("vi".into()));
+        assert_eq!(result, Err("vi".into()));
+        assert_eq!(log.last().map(String::as_str), Some("\x1b[?2004h"));
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_be_handed_over_runs_no_editor_and_is_taken_back() {
+        let plain = InputModes { kitty_keys: false };
+        let (result, log) = hand_over(plain, Some(false), Ok("t".into()));
+        assert_eq!(result, Err("hand the terminal over: no tty".into()));
+        assert!(!log.contains(&"editor".to_string()), "{log:?}");
+        assert_eq!(log.last().map(String::as_str), Some("\x1b[?2004h"));
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_be_taken_back_is_the_error() {
+        let plain = InputModes { kitty_keys: false };
+        let (result, log) = hand_over(plain, Some(true), Ok("t".into()));
+        assert_eq!(result, Err("take the terminal back: no tty".into()));
+        assert_eq!(log.last().map(String::as_str), Some("raw true"));
     }
 
     #[test]

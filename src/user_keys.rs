@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_key_moved_off_a_shared_row_frees_it_for_a_pane() {
-        let mut keys = user("panes", "new_request", &["f6"]);
+        let mut keys = user("panes", "new_request", &["f8"]);
         keys.extend(user("sidebar", "select_next", &["ctrl+n"]));
         let keymap = keymap(&keys).unwrap();
         let ctrl_n = press(KeyCode::Char('n'), KeyModifiers::CONTROL);
@@ -366,7 +366,7 @@ mod tests {
                 .starts_with("no such place; the places are always, panes, sidebar, url_bar,"),
             "{error}"
         );
-        let error = keymap(&user("sidebar", "send", &["f6"])).unwrap_err();
+        let error = keymap(&user("sidebar", "send", &["f8"])).unwrap_err();
         assert_eq!(
             error.to_string().split(':').next(),
             Some("[keys.sidebar] send")

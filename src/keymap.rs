@@ -88,6 +88,8 @@ pub enum Action {
     ToggleZoom,
     FormatBody,
     ToggleVim,
+    /// Edit the focused request editor's text in `$VISUAL` or `$EDITOR`.
+    EditExternally,
     ScrollUp,
     ScrollDown,
     SelectNext,
@@ -324,6 +326,12 @@ pub const BINDINGS: &[Binding] = &[
         &[key(KeyCode::F(4))],
         A::ToggleVim,
         "Vim keys in the editors on or off",
+    ),
+    row(
+        C::Panes,
+        &[key(KeyCode::F(6))],
+        A::EditExternally,
+        "Edit the params, headers or body in $VISUAL or $EDITOR",
     ),
     row(
         C::Panes,
