@@ -1192,6 +1192,25 @@ mod tests {
     }
 
     #[test]
+    fn the_save_popups_cursor_follows_the_path_as_it_scrolls() {
+        let cursor_after = |path: String| {
+            let mut app = sample_app();
+            let mut form = crate::save_response::SaveForm::new(b"x", String::new());
+            form.path = tui_input::Input::new(path);
+            app.save_form = Some(form);
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            terminal.get_cursor_position().unwrap()
+        };
+        // The 70-column box is centred in 120 x 40: its border at column 25, row 19; the
+        // text starts one in.
+        assert_eq!(cursor_after("a.json".into()), Position { x: 32, y: 20 });
+        // A path longer than the 68 columns inside scrolls; the cursor stays at the end,
+        // in the last column.
+        assert_eq!(cursor_after("d".repeat(100)), Position { x: 93, y: 20 });
+    }
+
+    #[test]
     fn render_draws_each_open_popup() {
         let setters: [fn(&mut App); 9] = [
             |a| {
