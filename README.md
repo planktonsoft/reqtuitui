@@ -61,6 +61,7 @@ reqtuitui
 #### Global Shortcuts
 - **`Ctrl + C`**: Quit
 - **`F1`**: Show the keys of the pane or popup you are in
+- **`Ctrl + Enter`** or **`F5`**: Send the selected request from any pane, with the URL, headers and body as the editors show them, saved or not. `Ctrl + Enter` works in terminals that support the kitty keyboard protocol (kitty, WezTerm, foot, Ghostty, recent Alacritty), which reqtuitui turns on there; other terminals report it as plain `Enter`, so use `F5`.
 - **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body -> Response)
 - **`Ctrl + N`**: Create a new request
 - **`Ctrl + F`**: Create a new folder

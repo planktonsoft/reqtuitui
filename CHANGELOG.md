@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Send from any pane (#47): **`Ctrl+Enter`** or **`F5`** sends the selected request from the URL bar, the editors or the response pane, with the edits not yet saved. `Ctrl+Enter` needs a terminal with the kitty keyboard protocol, which reqtuitui turns on where it is supported; `F5` works everywhere.
 - Key help (#43): **`F1`** anywhere, or **`?`** in the sidebar and the response pane, lists the keys of the pane or popup you are in. Every key binding now lives in one table, which both handles the keys and writes the help.
 - `reqtuitui export oha <file>#<name> [--env name]` prints the oha command that sends one request of a `.http` file, with its variables, captures, auth and cookies filled in after sending the requests it reads from, for a smoke-load step in CI (#96). The README shows a recipe that fails the step on p95 latency, success rate and 5xx answers.
 - Themes (#41): colours come from a theme, `dark` (the default) or `light`, chosen with `theme = "light"` in `config.toml` in reqtuitui's config folder or `REQTUITUI_THEME` for one run. Your own themes go in `themes/<name>.toml` there, with colour names, `#rrggbb` (the nearest 256-colour shade unless `COLORTERM` is truecolor) or 256-colour numbers. `NO_COLOR` turns colours off, keeping focus in bold and warnings in reverse. A bad theme or setting stops the app at startup with the reason.

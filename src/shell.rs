@@ -14,7 +14,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use ratatui::{Terminal, backend::Backend};
 use tokio::sync::mpsc;
@@ -479,41 +482,80 @@ pub fn user_input(event: Event) -> Option<UserInput> {
     }
 }
 
-/// The terminal refused to turn bracketed paste on or off.
+/// The terminal refused to turn one of the app's input modes on or off.
 #[derive(Debug)]
-pub struct PasteModeError {
+pub struct InputModeError {
     /// "turn on" or "turn off".
     action: &'static str,
+    /// Which mode: "bracketed paste" or "kitty key reporting".
+    mode: &'static str,
     source: io::Error,
 }
 
-impl fmt::Display for PasteModeError {
+impl fmt::Display for InputModeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} bracketed paste: {}", self.action, self.source)
+        write!(f, "{} {}: {}", self.action, self.mode, self.source)
     }
 }
 
-impl Error for PasteModeError {
+impl Error for InputModeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(&self.source)
     }
 }
 
-/// Turns on bracketed paste in the terminal `out` writes to, so a paste arrives as one
-/// [`Event::Paste`] instead of as keystrokes.
-pub fn enable_paste(out: &mut impl io::Write) -> Result<(), PasteModeError> {
-    execute!(out, EnableBracketedPaste).map_err(|source| PasteModeError {
-        action: "turn on",
-        source,
-    })
+/// The input modes the app runs the terminal in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputModes {
+    /// Whether to turn on the kitty keyboard protocol, which reports Ctrl+Enter apart from
+    /// Enter; only terminals that support it get it.
+    pub kitty_keys: bool,
 }
 
-/// Turns bracketed paste off, so the shell the app returns to gets pasted text as usual.
-pub fn disable_paste(out: &mut impl io::Write) -> Result<(), PasteModeError> {
-    execute!(out, DisableBracketedPaste).map_err(|source| PasteModeError {
-        action: "turn off",
-        source,
-    })
+const PASTE: &str = "bracketed paste";
+const KITTY_KEYS: &str = "kitty key reporting";
+
+/// The kitty protocol flags the app asks for: only telling modified keys apart. More would
+/// change how plain typing arrives.
+const KEY_FLAGS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+
+/// Turns on `modes` and bracketed paste in the terminal `out` writes to, so a paste arrives
+/// as one [`Event::Paste`] instead of as keystrokes.
+pub fn enable_input_modes(
+    out: &mut impl io::Write,
+    modes: InputModes,
+) -> Result<(), InputModeError> {
+    let on = |mode| {
+        move |source| InputModeError {
+            action: "turn on",
+            mode,
+            source,
+        }
+    };
+    execute!(out, EnableBracketedPaste).map_err(on(PASTE))?;
+    if modes.kitty_keys {
+        execute!(out, PushKeyboardEnhancementFlags(KEY_FLAGS)).map_err(on(KITTY_KEYS))?;
+    }
+    Ok(())
+}
+
+/// Turns the modes [`enable_input_modes`] turned on back off, in reverse order, so the shell
+/// the app returns to gets keys and pasted text as usual.
+pub fn disable_input_modes(
+    out: &mut impl io::Write,
+    modes: InputModes,
+) -> Result<(), InputModeError> {
+    let off = |mode| {
+        move |source| InputModeError {
+            action: "turn off",
+            mode,
+            source,
+        }
+    };
+    if modes.kitty_keys {
+        execute!(out, PopKeyboardEnhancementFlags).map_err(off(KITTY_KEYS))?;
+    }
+    execute!(out, DisableBracketedPaste).map_err(off(PASTE))
 }
 
 /// A future that runs one request.
@@ -1398,12 +1440,36 @@ mod tests {
         assert_eq!(user_input(Event::FocusGained), None);
     }
 
-    /// A terminal that takes no output.
-    struct Closed;
+    #[test]
+    fn input_modes_are_turned_on_and_off_with_the_terminal_codes() {
+        let plain = InputModes { kitty_keys: false };
+        let mut out = Vec::new();
+        enable_input_modes(&mut out, plain).unwrap();
+        disable_input_modes(&mut out, plain).unwrap();
+        assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
+    }
 
-    impl io::Write for Closed {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("terminal closed"))
+    #[test]
+    fn kitty_keys_go_on_after_paste_and_come_off_before_it() {
+        let kitty = InputModes { kitty_keys: true };
+        let mut out = Vec::new();
+        enable_input_modes(&mut out, kitty).unwrap();
+        disable_input_modes(&mut out, kitty).unwrap();
+        assert_eq!(out, b"\x1b[?2004h\x1b[>1u\x1b[<1u\x1b[?2004l");
+    }
+
+    /// A terminal that takes `allowed` bytes and refuses any more.
+    struct Refusing(usize);
+
+    impl io::Write for Refusing {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self.0.checked_sub(buf.len()) {
+                Some(left) => {
+                    self.0 = left;
+                    Ok(buf.len())
+                }
+                None => Err(io::Error::other("terminal closed")),
+            }
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -1411,25 +1477,41 @@ mod tests {
     }
 
     #[test]
-    fn paste_mode_is_turned_on_and_off_with_the_terminal_codes() {
-        let mut out = Vec::new();
-        enable_paste(&mut out).unwrap();
-        disable_paste(&mut out).unwrap();
-        assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
+    fn a_terminal_that_refuses_a_mode_is_an_error_naming_it() {
+        let kitty = InputModes { kitty_keys: true };
+        let paste_on = "\x1b[?2004h".len();
+        let kitty_off = "\x1b[<1u".len();
+        let cases = [
+            (
+                enable_input_modes(&mut Refusing(0), kitty),
+                "turn on bracketed paste",
+            ),
+            (
+                enable_input_modes(&mut Refusing(paste_on), kitty),
+                "turn on kitty key reporting",
+            ),
+            (
+                disable_input_modes(&mut Refusing(0), kitty),
+                "turn off kitty key reporting",
+            ),
+            (
+                disable_input_modes(&mut Refusing(kitty_off), kitty),
+                "turn off bracketed paste",
+            ),
+        ];
+        for (result, want) in cases {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("{want}: terminal closed")
+            );
+        }
     }
 
     #[test]
-    fn a_terminal_that_refuses_paste_mode_is_an_error() {
-        let on = enable_paste(&mut Closed).unwrap_err();
-        assert_eq!(on.to_string(), "turn on bracketed paste: terminal closed");
-        let off = disable_paste(&mut Closed).unwrap_err();
-        assert_eq!(off.to_string(), "turn off bracketed paste: terminal closed");
-    }
-
-    #[test]
-    fn a_paste_mode_error_names_the_change_and_keeps_its_cause() {
-        let e = PasteModeError {
+    fn an_input_mode_error_names_the_change_and_keeps_its_cause() {
+        let e = InputModeError {
             action: "turn on",
+            mode: PASTE,
             source: io::Error::other("not a tty"),
         };
         assert_eq!(e.to_string(), "turn on bracketed paste: not a tty");

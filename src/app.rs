@@ -245,7 +245,7 @@ impl<'a> App<'a> {
             active_response: None,
             is_loading: false,
             status_message: Some(
-                "Ready. Tab moves between panes, Enter sends, F1 lists the keys, Ctrl+C quits."
+                "Ready. Tab moves between panes, F5 sends, F1 lists the keys, Ctrl+C quits."
                     .to_string(),
             ),
             response_viewer: ResponseViewer::new(),

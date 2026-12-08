@@ -117,32 +117,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Panics if the terminal can't be set up; also restores the terminal on any later panic.
     let mut terminal = ratatui::init();
-    let result = run_with_paste(&mut terminal, &mut app, &shell, &mut from_worker).await;
+    let result = run_with_input_modes(&mut terminal, &mut app, &shell, &mut from_worker).await;
     ratatui::restore();
     result
 }
 
-/// Runs the app with bracketed paste on, turning it off again even when the run fails; a
+/// Runs the app with its input modes on, turning them off again even when the run fails; a
 /// run error is the one reported.
-async fn run_with_paste(
+async fn run_with_input_modes(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut app::App<'_>,
     shell: &Shell<'_>,
     from_worker: &mut mpsc::Receiver<UiMessage>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    turn_off_paste_on_panic();
-    shell::enable_paste(&mut io::stdout())?;
+    // The probe asks the terminal and waits for its answer. One that never answers doesn't
+    // speak the kitty protocol either, so that error means "no", and F5 still sends.
+    let kitty_keys = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    let modes = shell::InputModes { kitty_keys };
+    turn_off_input_modes_on_panic(modes);
+    shell::enable_input_modes(&mut io::stdout(), modes)?;
     let ran = shell::run(terminal, app, shell, from_worker, read_input).await;
-    ran.and(shell::disable_paste(&mut io::stdout()).map_err(Into::into))
+    ran.and(shell::disable_input_modes(&mut io::stdout(), modes).map_err(Into::into))
 }
 
-/// Makes a panic turn bracketed paste off before the panic hook already set runs, which is
+/// Makes a panic turn the input modes off before the panic hook already set runs, which is
 /// `ratatui::init`'s: it restores the rest of the terminal.
-fn turn_off_paste_on_panic() {
+fn turn_off_input_modes_on_panic(modes: shell::InputModes) {
     let restore = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Already panicking: if the terminal will not take this, nothing is left to try.
-        shell::disable_paste(&mut io::stdout()).ok();
+        shell::disable_input_modes(&mut io::stdout(), modes).ok();
         restore(info);
     }));
 }

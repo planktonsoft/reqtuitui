@@ -66,6 +66,7 @@ const TITLES: &[(Context, &str)] = &[
 /// What a key does. The input module runs each one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
+    Send,
     Quit,
     ToggleHelp,
     CloseHelp,
@@ -209,6 +210,14 @@ const fn ctrl(c: char) -> Key {
     }
 }
 
+/// `code` with Ctrl held, for keys without a letter; [`ctrl`] is for letters.
+const fn ctrl_key(code: KeyCode) -> Key {
+    Key {
+        code,
+        modifiers: KeyModifiers::CONTROL,
+    }
+}
+
 const fn shift(code: KeyCode) -> Key {
     Key {
         code,
@@ -254,6 +263,14 @@ pub const BINDINGS: &[Binding] = &[
         &[key(KeyCode::F(1))],
         A::ToggleHelp,
         "Show or hide these keys",
+    ),
+    // Most terminals report Ctrl+Enter as Enter, unless the shell turns on the kitty
+    // keyboard protocol, which only some support: F5 sends in all of them.
+    row(
+        C::Panes,
+        &[ctrl_key(KeyCode::Enter), key(KeyCode::F(5))],
+        A::Send,
+        "Send the request, with the edits not yet saved",
     ),
     row(
         C::Panes,
@@ -612,6 +629,28 @@ mod tests {
         let cookies = layers(Context::CookieJar);
         assert_eq!(action(&cookies, ctrl_s), Some(Action::SaveCookies));
         assert_eq!(action(&cookies, press('j')), None, "typed, not a key");
+    }
+
+    #[test]
+    fn ctrl_enter_sends_where_enter_types_or_commits() {
+        let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        for place in [
+            Context::Sidebar,
+            Context::UrlBar,
+            Context::Editor,
+            Context::Response,
+        ] {
+            assert_eq!(
+                action(&layers(place), ctrl_enter),
+                Some(Action::Send),
+                "{place:?}"
+            );
+        }
+        assert_eq!(
+            action(&layers(Context::Editor), KeyEvent::from(KeyCode::Enter)),
+            None
+        );
+        assert_eq!(ctrl_key(KeyCode::Enter).label(), "Ctrl+Enter");
     }
 
     #[test]

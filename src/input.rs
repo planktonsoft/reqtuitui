@@ -360,6 +360,7 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
     (Action::HelpDown, |app| scroll_help(app, 1)),
     (Action::HelpUp, |app| scroll_help(app, -1)),
     (Action::CycleFocus, cycle_focus),
+    (Action::Send, send_selected),
     (Action::NewRequest, new_request),
     (Action::NewFolder, new_folder),
     (Action::Save, save_selected),
@@ -1380,6 +1381,15 @@ fn activate_selected(app: &mut App) -> Vec<Effect> {
         }
         NodeType::Request(req) => send_request(app, *req).into_iter().collect(),
     }
+}
+
+/// Sends the selected request as the editors show it, from whichever pane has the focus.
+fn send_selected(app: &mut App) -> Vec<Effect> {
+    let Some(req) = selected_request(app) else {
+        set_status(app, "❗ Select a request to send it.");
+        return vec![];
+    };
+    send_request(app, req).into_iter().collect()
 }
 
 /// Sends `req` as the editors show it, with globals and request variables filled in, its
@@ -3035,6 +3045,48 @@ mod tests {
         assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
         assert_eq!(app.get_visible_nodes().len(), 2);
         assert!(step(&mut empty_app(), key(KeyCode::Enter)).is_empty());
+    }
+
+    #[test]
+    fn ctrl_enter_and_f5_send_the_unsaved_edits_from_every_pane() {
+        let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        let focuses: [fn() -> Focus; 5] = [
+            || Focus::Sidebar,
+            || Focus::UrlBar,
+            || Focus::HeadersEditor,
+            || Focus::BodyEditor,
+            || Focus::Response,
+        ];
+        for send in [ctrl_enter, key(KeyCode::F(5))] {
+            for focus in focuses {
+                let mut app = app();
+                app.url_input = tui_input::Input::default().with_value("https://x.test/new".into());
+                app.body_input = tui_textarea::TextArea::new(vec!["unsaved".into()]);
+                app.focus = focus();
+                let focus = format!("{:?}", app.focus);
+                let Io::SendRequest(req, _) = only(step(&mut app, send)).io else {
+                    panic!("expected SendRequest from {focus}");
+                };
+                assert_eq!(req.url, "https://x.test/new", "from {focus}");
+                assert_eq!(req.body.content.as_deref(), Some("unsaved"), "from {focus}");
+                assert_eq!(format!("{:?}", app.focus), focus, "sending keeps the focus");
+            }
+        }
+    }
+
+    #[test]
+    fn sending_with_a_folder_selected_says_to_select_a_request() {
+        let mut app = app();
+        step(&mut app, key(KeyCode::Down));
+        assert!(step(&mut app, key(KeyCode::F(5))).is_empty());
+        assert_eq!(status(&app), "❗ Select a request to send it.");
+    }
+
+    #[test]
+    fn a_popup_keeps_the_send_keys_to_itself() {
+        let mut app = app();
+        app.rename_popup_open = true;
+        assert!(step(&mut app, key(KeyCode::F(5))).is_empty());
     }
 
     #[test]
