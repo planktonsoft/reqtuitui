@@ -491,9 +491,11 @@ fn mouse_step(app: &mut App, step: Do) -> Vec<Effect> {
     vec![]
 }
 
-/// Selects row `row` of the sidebar, as moving there with the keys does.
+/// Selects row `row` of the sidebar, as moving there with the keys does; [`beyond_the_list`]
+/// has made sure the row exists. The row already selected is left alone, since showing it
+/// afresh would drop the edits not yet saved.
 fn select_row(app: &mut App, row: usize) {
-    if row != app.selected_node_idx && row < app.get_visible_nodes().len() {
+    if row != app.selected_node_idx {
         app.selected_node_idx = row;
         app.sync_ui_to_selected_node();
     }
@@ -5335,6 +5337,15 @@ mod tests {
             sent.iter().any(|e| matches!(e.io, Io::SendRequest(..))),
             "a double click on a request sends it, as Enter does"
         );
+    }
+
+    #[test]
+    fn a_click_on_the_selected_row_keeps_the_edits_not_yet_saved() {
+        let mut app = app();
+        app.body_input = TextArea::new(vec!["edited".into()]);
+        let (x, y) = sidebar_row(&mut app, 0);
+        click(&mut app, x, y, 1000);
+        assert_eq!(app.body_input.lines(), ["edited"]);
     }
 
     #[test]
