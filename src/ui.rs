@@ -828,6 +828,12 @@ mod tests {
         let x = rows[at].chars().position(|c| c == 'u').unwrap();
         assert_eq!(cursor.x as usize, x + "users".len());
 
+        app.tree_search = Some(TreeSearch {
+            query: tui_input::Input::new("qz".into()),
+            previous: 0,
+        });
+        assert!(draw(&mut app).contains(" Collections: 0 found "));
+
         app.tree_search = Some(TreeSearch::default());
         let screen = draw(&mut app);
         assert!(
