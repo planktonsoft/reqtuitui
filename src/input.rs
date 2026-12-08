@@ -119,6 +119,9 @@ pub enum Then {
     /// Put the text [`Io::EditText`] read back into the text box; on failure keep the text
     /// it had and say why.
     ReplaceText(TextBox),
+    /// After a Vim yank's copy to the system clipboard: say once that it failed. Where
+    /// there is no clipboard, as over SSH, every delete would otherwise say so again.
+    WarnClipboardOnce,
 }
 
 impl Io {
@@ -155,6 +158,21 @@ pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::AddEnvironment(env) => add_environment(app, env, result.map(drop)),
         Then::ShowHistory { title } => show_history(app, title, result),
         Then::ReplaceText(text_box) => replace_text(app, text_box, result),
+        Then::WarnClipboardOnce => warn_clipboard_once(app, result),
+    }
+}
+
+fn warn_clipboard_once(app: &mut App, result: Result<Output, String>) {
+    if let Err(e) = result
+        && !app.vim_clipboard_warned
+    {
+        app.vim_clipboard_warned = true;
+        set_status(
+            app,
+            format!(
+                "❗ Vim's p still pastes what you yank, but the system clipboard is out of reach: {e}"
+            ),
+        );
     }
 }
 
@@ -1679,9 +1697,7 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     outcome.yanked.map_or_else(Vec::new, |text| {
         vec![Effect::new(
             Io::CopyToClipboard(text),
-            Then::ReportFailure {
-                failed: "❌ Yanked, but not copied to the clipboard: ",
-            },
+            Then::WarnClipboardOnce,
         )]
     })
 }
@@ -3289,12 +3305,7 @@ mod tests {
         assert!(step(&mut app, ch('y')).is_empty(), "y waits for its motion");
         let effect = only(step(&mut app, ch('y')));
         assert!(matches!(&effect.io, Io::CopyToClipboard(text) if text == "one"));
-        assert!(matches!(
-            effect.then,
-            Then::ReportFailure {
-                failed: "❌ Yanked, but not copied to the clipboard: "
-            }
-        ));
+        assert!(matches!(effect.then, Then::WarnClipboardOnce));
         step(&mut app, ch('d'));
         let effect = only(step(&mut app, ch('d')));
         assert!(matches!(&effect.io, Io::CopyToClipboard(text) if text == "one"));
@@ -3304,6 +3315,21 @@ mod tests {
             step(&mut app, ch('j')).is_empty(),
             "a motion copies nothing"
         );
+    }
+
+    #[test]
+    fn a_clipboard_out_of_reach_is_reported_once() {
+        let mut app = app();
+        after(&mut app, Then::WarnClipboardOnce, Ok(Output::Nothing));
+        assert_eq!(status(&app), "", "a copy that worked says nothing");
+        after(&mut app, Then::WarnClipboardOnce, Err("no display".into()));
+        assert_eq!(
+            status(&app),
+            "❗ Vim's p still pastes what you yank, but the system clipboard is out of reach: no display"
+        );
+        app.status_message = None;
+        after(&mut app, Then::WarnClipboardOnce, Err("no display".into()));
+        assert_eq!(status(&app), "", "only once");
     }
 
     #[test]

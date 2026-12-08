@@ -78,7 +78,7 @@ reqtuitui
 - **`Ctrl + R`**: Rename selected folder or request
 - **`F2`**: Toggle Zen Mode (zoom/unzoom) for the Params, Headers and Body editors
 - **`F3`**: Format JSON request body (when Body editor is focused)
-- **`F4`**: Toggle Vim mode for the Params, Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
+- **`F4`**: Toggle Vim mode for the Params, Headers and Body editors (starts in Normal mode; `Esc` returns to Normal). See [Vim mode](#vim-mode).
 - **`F6`**: Edit the focused Params, Headers or Body editor in `$VISUAL` or `$EDITOR`
 - **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + K`**: Copy response body to clipboard
@@ -196,6 +196,28 @@ Press **`F6`** in the Params, Headers or Body editor to edit its text in your ow
 - reqtuitui gives the editor the terminal as a shell would (normal screen, normal keys), and redraws itself in full when the editor exits.
 - When the editor exits successfully, what you saved replaces the editor's text; press `Ctrl+S` to save the request.
 - If neither variable is set, the editor can't be started, or it exits with an error, the status line says so and the text is kept as it was.
+
+### Vim mode
+
+**`F4`** turns Vim keys on or off in the Params, Headers and Body editors. The focused editor shows the mode at its bottom right (`NORMAL`, `INSERT`, `VISUAL`, `VISUAL LINE`, or the search being typed). `Esc` goes back to Normal mode, and from Normal mode leaves the editor.
+
+| Keys | What they do |
+|---|---|
+| `h` `j` `k` `l` `w` `b` `e` `0` `$` | Move. |
+| `gg`, `G` | First line, last line; `5G` or `5gg` goes to line 5. |
+| `i` `I` `a` `A` `o` `O` | Insert at the cursor, line start, after the cursor, line end, on a new line below or above. |
+| `d`, `c`, `y` + a motion | Delete, change or yank to where the motion goes: `dw`, `ce`, `y$`, `dG`. `j`, `k`, `gg` and `G` take whole lines. `cw` changes to the end of the word, as in Vim. |
+| `dd`, `cc`, `yy` | Delete, change or yank the line. |
+| `x` | Delete the character under the cursor. |
+| `p`, `P` | Paste after or before the cursor; lines go below or above the cursor's line. |
+| `v`, `V` | Select characters or whole lines; move to extend the selection, then `d`, `x`, `c` or `y`. `v` and `V` switch between the two; the same key again or `Esc` stops. |
+| `/` text `Enter`, `n`, `N` | Search for the text, then the next or the one before. |
+| `u`, `Ctrl + R` | Undo, redo. |
+
+- **Counts:** a number before a motion, operator, `x` or `p` repeats it: `3j`, `2dd`, `d3w`, `2d3w` (six words), `4x`, `3p`. Counts stop at 9999.
+- **Register:** deleting, changing and yanking fill one register, which `p` and `P` paste. The same text is also copied to the system clipboard, so you can paste it elsewhere. `p` pastes the register, not the clipboard: to bring in text from another app, use your terminal's paste. Where there is no system clipboard, as over SSH without a display, the status line says so once and `p` still works.
+- **Search:** the text is matched as written, within a line; `.`, `?` and `{{variables}}` need no escaping. Case is ignored unless the text has a capital letter. The search wraps around the end of the text. An empty search (`/` then `Enter`) repeats the last one.
+- **Per editor:** the mode belongs to the editor you use it in. Moving to another editor, or pressing `F4`, starts again in Normal mode with nothing selected; the register is kept.
 
 ### Headers
 

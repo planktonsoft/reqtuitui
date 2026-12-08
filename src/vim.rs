@@ -38,6 +38,12 @@ pub enum Motion {
     WordEnd,
     LineStart,
     LineEnd,
+    /// `gg`: the first line.
+    FirstLine,
+    /// `G`: the last line.
+    LastLine,
+    /// `gg` or `G` after a count: the line of that number, from 1.
+    Line(usize),
 }
 
 /// What an operator does to the text it covers.
@@ -163,20 +169,43 @@ pub fn transition(mode: Mode, trigger: Trigger) -> Option<Mode> {
         .map(|(_, _, to)| *to)
 }
 
-/// The grammar's state: the mode, and an operator waiting for its motion.
+/// The largest count read. More digits keep it there, so `99999999p` cannot paste text
+/// without end.
+const MAX_COUNT: usize = 9_999;
+
+/// The grammar's state: the mode, and what is pending: a count, an operator waiting for its
+/// motion with the count typed before it, and a `g` waiting for its second key.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 pub struct Keys {
     pub mode: Mode,
     operator: Option<Operator>,
+    count: Option<usize>,
+    operator_count: Option<usize>,
+    g: bool,
 }
 
 impl Keys {
     /// The same mode with nothing pending.
     fn cleared(self) -> Self {
         Keys {
-            operator: None,
-            ..self
+            mode: self.mode,
+            ..Keys::default()
         }
+    }
+
+    fn pending(self) -> bool {
+        self != self.cleared()
+    }
+
+    /// Whether a count was typed, before the operator or after it.
+    fn counted(self) -> bool {
+        self.count.is_some() || self.operator_count.is_some()
+    }
+
+    /// The counts typed before the operator and after it, multiplied, as Vim reads `2d3w`.
+    fn total(self) -> usize {
+        let count = self.count.unwrap_or(1) * self.operator_count.unwrap_or(1);
+        count.min(MAX_COUNT)
     }
 }
 
@@ -201,6 +230,7 @@ const NORMAL_KEYS: &[(char, Meaning)] = &[
     ('e', Meaning::Motion(Motion::WordEnd)),
     ('0', Meaning::Motion(Motion::LineStart)),
     ('$', Meaning::Motion(Motion::LineEnd)),
+    ('G', Meaning::Motion(Motion::LastLine)),
     ('d', Meaning::Operator(Operator::Delete)),
     ('c', Meaning::Operator(Operator::Change)),
     ('y', Meaning::Operator(Operator::Yank)),
@@ -329,10 +359,16 @@ fn search(keys: Keys, key: KeyEvent) -> (Keys, Command) {
 /// A key in Visual mode: motions move the cursor, extending the selection; an operator, or
 /// `x` for `d`, acts on the selection; `v` and `V` switch what is selected or stop selecting.
 fn visual(keys: Keys, key: KeyEvent) -> (Keys, Command) {
+    if let Some(keys) = prefix(keys, key) {
+        return (keys, Command::Wait);
+    }
     let linewise = keys.mode == VisualLine;
-    match (key.code, meaning(key)) {
+    match (key.code, meaning_after(keys, key)) {
         (KeyCode::Esc, _) => (enter(keys, Trigger::Escape), Command::Unselect),
-        (_, Some(Meaning::Motion(motion))) => (keys, Command::Move(motion, 1)),
+        (_, Some(Meaning::Motion(motion))) => {
+            let (motion, count) = counted(keys, motion);
+            (keys.cleared(), Command::Move(motion, count))
+        }
         (_, Some(Meaning::Operator(op))) => on_selection(keys, op, linewise),
         (_, Some(Do(Command::DeleteChars(_), _))) => on_selection(keys, Operator::Delete, linewise),
         (_, Some(Do(Command::Select { .. }, Some(trigger)))) => switch(keys, trigger),
@@ -371,19 +407,71 @@ fn enter(keys: Keys, trigger: Trigger) -> Keys {
     }
 }
 
+/// A count digit, or the first `g` of `gg`, which wait for the keys after them; `None` for
+/// any other key.
+fn prefix(keys: Keys, key: KeyEvent) -> Option<Keys> {
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    if keys.g || key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    // A leading 0 is the motion to the line's start, not a count.
+    match (c, c.to_digit(10), keys.count) {
+        ('g', _, _) => Some(Keys { g: true, ..keys }),
+        ('0', _, None) | (_, None, _) => None,
+        (_, Some(digit), count) => Some(Keys {
+            count: Some((count.unwrap_or(0) * 10 + digit as usize).min(MAX_COUNT)),
+            ..keys
+        }),
+    }
+}
+
+/// What `key` means after any `g` pending: after `g`, only another `g` means anything.
+fn meaning_after(keys: Keys, key: KeyEvent) -> Option<Meaning> {
+    match (keys.g, key.code) {
+        (false, _) => meaning(key),
+        (true, KeyCode::Char('g')) => Some(Meaning::Motion(Motion::FirstLine)),
+        (true, _) => None,
+    }
+}
+
+/// `motion` and how many times to make it, from the count typed: `gg` and `G` go to the
+/// line a count numbers instead of repeating.
+fn counted(keys: Keys, motion: Motion) -> (Motion, usize) {
+    match motion {
+        Motion::FirstLine | Motion::LastLine if keys.counted() => (Motion::Line(keys.total()), 1),
+        Motion::FirstLine | Motion::LastLine => (motion, 1),
+        _ => (motion, keys.total()),
+    }
+}
+
+/// `command` repeated as a count asks; commands not listed here take no count.
+fn repeated(command: Command, count: usize) -> Command {
+    match command {
+        Command::DeleteChars(_) => Command::DeleteChars(count),
+        Command::Paste { before, .. } => Command::Paste { before, count },
+        command => command,
+    }
+}
+
 fn normal(keys: Keys, key: KeyEvent) -> (Keys, Command) {
-    match (key.code, meaning(key)) {
+    if let Some(keys) = prefix(keys, key) {
+        return (keys, Command::Wait);
+    }
+    match (key.code, meaning_after(keys, key)) {
         (KeyCode::Esc, _) => escape(keys),
         (_, Some(meaning)) => read(keys, meaning),
         (_, None) => (keys.cleared(), Command::Wait),
     }
 }
 
-/// Esc cancels a pending operator; with none, it leaves the editor.
+/// Esc cancels whatever is pending; with nothing pending, it leaves the editor.
 fn escape(keys: Keys) -> (Keys, Command) {
-    let command = match keys.operator {
-        Some(_) => Command::Wait,
-        None => Command::Leave,
+    let command = if keys.pending() {
+        Command::Wait
+    } else {
+        Command::Leave
     };
     (keys.cleared(), command)
 }
@@ -392,27 +480,34 @@ fn escape(keys: Keys) -> (Keys, Command) {
 fn read(keys: Keys, meaning: Meaning) -> (Keys, Command) {
     let cleared = keys.cleared();
     match (meaning, keys.operator) {
-        (Meaning::Motion(motion), None) => (cleared, Command::Move(motion, 1)),
-        (Meaning::Motion(motion), Some(op)) => operate(cleared, op, Target::Motion(motion)),
+        (Meaning::Motion(motion), None) => {
+            let (motion, count) = counted(keys, motion);
+            (cleared, Command::Move(motion, count))
+        }
+        (Meaning::Motion(motion), Some(op)) => {
+            let (motion, count) = counted(keys, motion);
+            operate(cleared, op, Target::Motion(motion), count)
+        }
         (Meaning::Operator(op), None) => (
             Keys {
                 operator: Some(op),
-                ..keys
+                operator_count: keys.count,
+                ..cleared
             },
             Command::Wait,
         ),
         (Meaning::Operator(op), Some(pending)) if op == pending => {
-            operate(cleared, op, Target::Lines)
+            operate(cleared, op, Target::Lines, keys.total())
         }
         (Do(command, Some(trigger)), None) => (enter(keys, trigger), command),
-        (Do(command, None), None) => (cleared, command),
+        (Do(command, None), None) => (cleared, repeated(command, keys.total())),
         _ => (cleared, Command::Wait),
     }
 }
 
 /// Applies `op` to `target`. `cw` changes to the end of the word, as `ce` does, the way Vim
 /// reads it.
-fn operate(keys: Keys, op: Operator, target: Target) -> (Keys, Command) {
+fn operate(keys: Keys, op: Operator, target: Target, count: usize) -> (Keys, Command) {
     let target = match (op, target) {
         (Operator::Change, Target::Motion(Motion::WordForward)) => Target::Motion(Motion::WordEnd),
         _ => target,
@@ -421,7 +516,7 @@ fn operate(keys: Keys, op: Operator, target: Target) -> (Keys, Command) {
         Operator::Change => enter(keys, Trigger::Change),
         _ => keys,
     };
-    (keys, Command::Operate(op, target, 1))
+    (keys, Command::Operate(op, target, count))
 }
 
 /// Vim's state in an editor: the grammar's and the editing's.
@@ -720,6 +815,73 @@ mod tests {
         assert_eq!(
             states("nN"),
             [(Normal, again(false)), (Normal, again(true))]
+        );
+    }
+
+    #[test]
+    fn a_count_repeats_a_motion_an_operator_x_or_p() {
+        let last = |typed: &str| *commands(typed).last().unwrap();
+        assert_eq!(last("3j"), Command::Move(Motion::Down, 3));
+        assert_eq!(last("12l"), Command::Move(Motion::Right, 12));
+        assert_eq!(last("10"), Command::Wait, "0 after a digit is a digit");
+        assert_eq!(last("0"), Command::Move(Motion::LineStart, 1));
+        let words = |n| Command::Operate(Operator::Delete, Target::Motion(Motion::WordForward), n);
+        assert_eq!(last("2d3w"), words(6), "the counts multiply");
+        assert_eq!(last("d3w"), words(3));
+        assert_eq!(last("3dw"), words(3));
+        assert_eq!(
+            last("3dd"),
+            Command::Operate(Operator::Delete, Target::Lines, 3)
+        );
+        assert_eq!(last("4x"), Command::DeleteChars(4));
+        assert_eq!(
+            last("2P"),
+            Command::Paste {
+                before: true,
+                count: 2
+            }
+        );
+        assert_eq!(last("3i"), Command::Enter(Entry::Cursor), "no count for i");
+        assert_eq!(last("99999999x"), Command::DeleteChars(MAX_COUNT));
+        assert_eq!(last("99d999w"), words(MAX_COUNT));
+        assert_eq!(commands("3j")[0], Command::Wait);
+    }
+
+    #[test]
+    fn gg_and_shift_g_go_to_the_first_last_or_numbered_line() {
+        let last = |typed: &str| *commands(typed).last().unwrap();
+        assert_eq!(
+            commands("gg"),
+            [Command::Wait, Command::Move(Motion::FirstLine, 1)]
+        );
+        assert_eq!(last("G"), Command::Move(Motion::LastLine, 1));
+        assert_eq!(last("5G"), Command::Move(Motion::Line(5), 1));
+        assert_eq!(last("5gg"), Command::Move(Motion::Line(5), 1));
+        assert_eq!(
+            last("dG"),
+            Command::Operate(Operator::Delete, Target::Motion(Motion::LastLine), 1)
+        );
+        assert_eq!(
+            last("2d3G"),
+            Command::Operate(Operator::Delete, Target::Motion(Motion::Line(6)), 1)
+        );
+        assert_eq!(
+            commands("gxx")[1..],
+            [Command::Wait, Command::DeleteChars(1)]
+        );
+        assert_eq!(
+            states("vgg")[2],
+            (Visual, Command::Move(Motion::FirstLine, 1))
+        );
+        assert_eq!(states("v2l")[2], (Visual, Command::Move(Motion::Right, 2)));
+    }
+
+    #[test]
+    fn esc_drops_a_count_or_g_before_it_leaves() {
+        assert_eq!(states("3\u{1b}")[1], (Normal, Command::Wait));
+        assert_eq!(
+            states("g\u{1b}\u{1b}")[1..],
+            [(Normal, Command::Wait), (Normal, Command::Leave)]
         );
     }
 

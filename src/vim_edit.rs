@@ -70,9 +70,20 @@ const MOTIONS: &[(Motion, CursorMove, Kind)] = &[
     (Motion::WordEnd, CursorMove::WordEnd, Kind::Inclusive),
     (Motion::LineStart, CursorMove::Head, Kind::Exclusive),
     (Motion::LineEnd, CursorMove::End, Kind::Exclusive),
+    (Motion::FirstLine, CursorMove::Jump(0, 0), Kind::Linewise),
+    // Jumping past the last line lands on it.
+    (
+        Motion::LastLine,
+        CursorMove::Jump(u16::MAX, 0),
+        Kind::Linewise,
+    ),
 ];
 
 fn motion(m: Motion) -> (CursorMove, Kind) {
+    if let Motion::Line(number) = m {
+        let row = u16::try_from(number.saturating_sub(1)).unwrap_or(u16::MAX);
+        return (CursorMove::Jump(row, 0), Kind::Linewise);
+    }
     MOTIONS
         .iter()
         .find(|(each, _, _)| *each == m)
@@ -226,7 +237,7 @@ fn on_selection(textarea: &mut TextArea, op: Operator, selection: Selection) -> 
 /// Carries out a command that leaves the register alone.
 fn edit(textarea: &mut TextArea, command: Command) {
     match command {
-        Command::Move(m, count) => (0..count).for_each(|_| textarea.move_cursor(motion(m).0)),
+        Command::Move(m, count) => repeat(textarea, motion(m).0, count),
         Command::Enter(entry) => enter(textarea, entry),
         Command::StepBack => textarea.move_cursor(CursorMove::Back),
         Command::Undo => {
@@ -269,7 +280,7 @@ fn operate(
         Target::Selection { .. } => return None,
         Target::Motion(m) => {
             let (cursor_move, kind) = motion(m);
-            (0..count).for_each(|_| textarea.move_cursor(cursor_move));
+            repeat(textarea, cursor_move, count);
             kind
         }
     };
@@ -279,6 +290,17 @@ fn operate(
         Kind::Linewise => on_lines(textarea, op, from.0, to.0),
         Kind::Inclusive => on_chars(textarea, op, from, next_char(textarea, to)),
         Kind::Exclusive => on_chars(textarea, op, from, exclusive_end(textarea, from, to)),
+    }
+}
+
+/// Moves the cursor `count` times, stopping early where it no longer moves.
+fn repeat(textarea: &mut TextArea, cursor_move: CursorMove, count: usize) {
+    for _ in 0..count {
+        let before = textarea.cursor();
+        textarea.move_cursor(cursor_move);
+        if textarea.cursor() == before {
+            return;
+        }
     }
 }
 
@@ -551,12 +573,8 @@ mod tests {
         assert_eq!(textarea.lines(), ["one", "two", "one"]);
         assert_eq!(textarea.cursor(), (2, 0));
         press(&mut textarea, &mut vim, "ggP");
-        assert_eq!(textarea.lines(), ["one", "two", "one", "one"]);
-        assert_eq!(
-            textarea.cursor(),
-            (2, 0),
-            "gg is not a motion yet: P went above"
-        );
+        assert_eq!(textarea.lines(), ["one", "one", "two", "one"]);
+        assert_eq!(textarea.cursor(), (0, 0));
     }
 
     #[test]
@@ -728,6 +746,40 @@ mod tests {
         assert_eq!(error.as_deref(), Some("Not found: zz"));
     }
 
+    #[test]
+    fn counts_and_line_motions_edit_as_vim_does() {
+        let lines = ["one", "two", "three", "four"];
+        assert_eq!(after(&lines, (0, 1), "2j").1, (2, 1));
+        assert_eq!(
+            after(&lines, (0, 1), "99j").1,
+            (3, 1),
+            "stops at the last line"
+        );
+        assert_eq!(after(&lines, (2, 2), "gg").1, (0, 0));
+        assert_eq!(after(&lines, (0, 2), "G").1, (3, 0));
+        assert_eq!(after(&lines, (0, 2), "2G").1, (1, 0));
+        assert_eq!(after(&lines, (0, 2), "3gg").1, (2, 0));
+        assert_eq!(
+            after(&lines, (0, 2), "99G").1,
+            (3, 0),
+            "past the end is the last"
+        );
+        assert_eq!(after(&lines, (1, 0), "dG").0, strings(&["one"]));
+        assert_eq!(after(&lines, (2, 0), "dgg").0, strings(&["four"]));
+        assert_eq!(after(&lines, (0, 0), "d2G").0, strings(&["three", "four"]));
+        assert_eq!(after(&lines, (1, 0), "2dd").0, strings(&["one", "four"]));
+        assert_eq!(after(&lines, (0, 0), "9dd").0, strings(&[""]));
+        assert_eq!(after(&["abcdef"], (0, 1), "3x").0, strings(&["aef"]));
+        assert_eq!(after(&["abcdef"], (0, 1), "2d2l").0, strings(&["af"]));
+        assert_eq!(after(&["ab"], (0, 0), "yl3p").0, strings(&["aaaab"]));
+        assert_eq!(
+            after(&lines, (0, 0), "yy2p").0,
+            strings(&["one", "one", "one", "two", "three", "four"])
+        );
+        assert_eq!(after(&["abcd"], (0, 0), "v2ld").0, strings(&["d"]));
+        assert_eq!(after(&lines, (3, 0), "Vggd").0, strings(&[""]));
+    }
+
     fn text() -> impl Strategy<Value = Vec<String>> {
         prop::collection::vec("[ab .]{0,6}", 1..5)
     }
@@ -822,6 +874,30 @@ mod tests {
                 press(&mut textarea, &mut vim, "P");
             }
             prop_assert_eq!(textarea.lines(), &text[..]);
+        }
+
+        /// A count makes a motion as many times over, as pressing it that often does.
+        #[test]
+        fn a_counted_motion_is_the_motion_repeated(
+            text in text(),
+            at in cursor(),
+            motion in prop::sample::select(vec!['h', 'j', 'k', 'l', 'w', 'b', 'e']),
+            count in 1usize..6,
+        ) {
+            let counted = after(&lines_of(&text), at, &format!("{count}{motion}"));
+            let repeated = after(&lines_of(&text), at, &motion.to_string().repeat(count));
+            prop_assert_eq!(counted, repeated);
+        }
+
+        /// A count before `dd` deletes as many lines as pressing `dd` that often, while there
+        /// are that many from the cursor down; past the end, Vim's count stops at the last.
+        #[test]
+        fn counted_dd_is_dd_repeated(text in text(), at in cursor(), count in 1usize..6) {
+            let row = usize::from(at.0).min(text.len() - 1);
+            prop_assume!(row + count <= text.len());
+            let counted = after(&lines_of(&text), at, &format!("{count}dd"));
+            let repeated = after(&lines_of(&text), at, &"dd".repeat(count));
+            prop_assert_eq!(counted.0, repeated.0);
         }
 
         /// A yank changes no text and takes what the same delete would.

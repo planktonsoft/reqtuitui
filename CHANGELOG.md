@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Fuller Vim mode (#52): `d`, `c` and `y` with motions or doubled (`dw`, `ce`, `yy`), `p`/`P`, Visual and Visual Line modes (`v`, `V`), `/` search with `n`/`N`, `gg`/`G` and counts (`3j`, `2dd`, `d3w`). Deletes and yanks fill one register and are copied to the system clipboard. The focused editor shows the Vim mode.
 - Query parameters (#49): a **Params** pane beside Headers shows the URL's query as `name=value` lines, decoded, in order and with repeated names kept, and writes edits back into the URL percent-encoded, leaving `{{variables}}` as they are. Editing either side updates the other.
 - Edit in your own editor (#50): **`F6`** in the Params, Headers or Body editor opens its text in `$VISUAL` or `$EDITOR`, as a `.json` file for a JSON body and `.txt` otherwise. The app hands the terminal over while the editor runs and redraws in full after. The saved text replaces the editor's; a missing editor or a failed exit is reported and the text is kept.
 - Your own key bindings (#48): `[keys.<place>]` tables in `config.toml` replace an action's keys in a pane or popup, or unbind it with `[]`. The `F1` help shows the keys in use. An unknown place, action or key, a key that would do two things where it is pressed, or a plain character where text is typed stops the app at startup, naming the table and the problem. `Ctrl+C` always quits and `F1` always opens the help.

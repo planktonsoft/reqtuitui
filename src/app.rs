@@ -231,6 +231,8 @@ pub struct App<'a> {
     pub vim: Vim,
     /// The editor `vim` was last used in.
     pub vim_editor: Option<Focus>,
+    /// Whether the status line has said that Vim's register can't reach the system clipboard.
+    pub vim_clipboard_warned: bool,
 }
 
 impl<'a> App<'a> {
@@ -294,6 +296,7 @@ impl<'a> App<'a> {
             vim_emulation_active: false,
             vim: Vim::default(), // Starts in Normal mode when enabled
             vim_editor: None,
+            vim_clipboard_warned: false,
         };
 
         app.sync_ui_to_selected_node();
