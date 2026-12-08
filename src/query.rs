@@ -158,24 +158,17 @@ fn decode(text: &str) -> String {
 }
 
 fn decode_bytes(piece: &str) -> Vec<u8> {
-    let bytes = piece.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match (bytes[i], escaped(&bytes[i..])) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            (b'+', _) => {
-                out.push(b' ');
-                i += 1;
-            }
-            (byte, _) => {
-                out.push(byte);
-                i += 1;
-            }
-        }
+    let mut out = Vec::with_capacity(piece.len());
+    let mut rest = piece.as_bytes();
+    // Each step takes at least one byte off `rest`, so the loop always ends.
+    while let Some((&first, tail)) = rest.split_first() {
+        let (byte, next) = match (first, escaped(rest)) {
+            (b'%', Some(byte)) => (byte, &rest[3..]),
+            (b'+', _) => (b' ', tail),
+            _ => (first, tail),
+        };
+        out.push(byte);
+        rest = next;
     }
     out
 }
