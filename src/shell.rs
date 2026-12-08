@@ -555,9 +555,10 @@ pub fn disable_input_modes(
     };
     // Each mode is turned off even when the one before was refused, so a refused pop
     // can't leave bracketed paste on in the shell; the first refusal is reported.
-    let keys = match modes.kitty_keys {
-        true => execute!(out, PopKeyboardEnhancementFlags).map_err(off(KITTY_KEYS)),
-        false => Ok(()),
+    let keys = if modes.kitty_keys {
+        execute!(out, PopKeyboardEnhancementFlags).map_err(off(KITTY_KEYS))
+    } else {
+        Ok(())
     };
     let paste = execute!(out, DisableBracketedPaste).map_err(off(PASTE));
     keys.and(paste)
@@ -1481,7 +1482,7 @@ mod tests {
         }
     }
 
-    /// A terminal that refuses the kitty flags' pop and keeps everything else.
+    /// A terminal that refuses only the kitty flags' pop.
     #[derive(Default)]
     struct RefusingPop(Vec<u8>);
 

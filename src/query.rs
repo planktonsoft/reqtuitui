@@ -44,9 +44,10 @@ pub fn with_lines(url: &str, lines: &[String]) -> String {
             None => encode(line),
         })
         .collect();
-    match pairs.is_empty() {
-        true => format!("{}{}", parts.address, parts.fragment),
-        false => format!("{}?{}{}", parts.address, pairs.join("&"), parts.fragment),
+    if pairs.is_empty() {
+        format!("{}{}", parts.address, parts.fragment)
+    } else {
+        format!("{}?{}{}", parts.address, pairs.join("&"), parts.fragment)
     }
 }
 
@@ -120,21 +121,24 @@ fn pieces(text: &str) -> Vec<(&str, bool)> {
 fn encode(text: &str) -> String {
     pieces(text)
         .into_iter()
-        .map(|(piece, variable)| match variable {
-            true => piece.to_string(),
-            false => piece.chars().map(encode_char).collect(),
+        .map(|(piece, variable)| {
+            if variable {
+                piece.to_string()
+            } else {
+                piece.chars().map(encode_char).collect()
+            }
         })
         .collect()
 }
 
 fn encode_char(c: char) -> String {
-    match kept(c) {
-        true => c.to_string(),
-        false => c
-            .encode_utf8(&mut [0; 4])
+    if kept(c) {
+        c.to_string()
+    } else {
+        c.encode_utf8(&mut [0; 4])
             .bytes()
             .map(|byte| format!("%{byte:02X}"))
-            .collect(),
+            .collect()
     }
 }
 
@@ -143,9 +147,12 @@ fn encode_char(c: char) -> String {
 fn decode(text: &str) -> String {
     pieces(text)
         .into_iter()
-        .map(|(piece, variable)| match variable {
-            true => piece.to_string(),
-            false => String::from_utf8(decode_bytes(piece)).unwrap_or_else(|_| piece.to_string()),
+        .map(|(piece, variable)| {
+            if variable {
+                piece.to_string()
+            } else {
+                String::from_utf8(decode_bytes(piece)).unwrap_or_else(|_| piece.to_string())
+            }
         })
         .collect()
 }
