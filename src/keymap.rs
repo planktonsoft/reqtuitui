@@ -146,12 +146,19 @@ pub struct Key {
     pub modifiers: KeyModifiers,
 }
 
+/// The modifiers that make a letter a different key. Shift is left out: it only picks the
+/// letter's case, which the letter itself carries.
+const HELD_WITH_LETTERS: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::ALT);
+
+/// The modifiers that make any other key a different key.
+const HELD_WITH_KEYS: KeyModifiers = HELD_WITH_LETTERS.union(KeyModifiers::SHIFT);
+
 impl Key {
     /// The key `event` presses, in this table's form.
     pub fn of(event: KeyEvent) -> Key {
         let held = match event.code {
-            KeyCode::Char(_) => KeyModifiers::CONTROL | KeyModifiers::ALT,
-            _ => KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+            KeyCode::Char(_) => HELD_WITH_LETTERS,
+            _ => HELD_WITH_KEYS,
         };
         Key {
             code: event.code,

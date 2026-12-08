@@ -565,8 +565,10 @@ fn move_in_history(app: &mut App, rows: isize) -> Vec<Effect> {
     vec![]
 }
 
-/// An arrow key in the auth popup: moves between rows, changes the kind on its row, and
-/// moves the cursor in a field.
+/// Passes an arrow key to the auth form.
+///
+/// Up and Down move between rows; on the kind row Left and Right change the kind, and in a
+/// field they move the cursor.
 fn auth_arrow(app: &mut App, code: KeyCode) -> Vec<Effect> {
     if let Some(form) = app.auth_form.as_mut() {
         edit_auth_form(form, KeyEvent::from(code));
@@ -767,7 +769,9 @@ fn leave_editor(app: &mut App) {
 
 // --- Popups ---
 
-/// Saves the jar as the cookie popup has it, and closes the popup.
+/// Replaces the cookie jar with the cookie popup's text.
+///
+/// The popup closes once the text is read; on a bad line it stays open with the text kept.
 fn save_cookies(app: &mut App) -> Vec<Effect> {
     let lines = app.cookie_input.lines().iter().map(String::as_str);
     match CookieJar::from_lines(lines, app.clock) {
@@ -788,7 +792,9 @@ fn save_cookies(app: &mut App) -> Vec<Effect> {
     }
 }
 
-/// Adds the request of the curl command in the import popup, and closes the popup.
+/// Imports the curl command in the import popup as a new request.
+///
+/// The popup closes whether or not the command could be read.
 fn import_curl(app: &mut App) -> Vec<Effect> {
     app.import_popup_open = false;
     match importer::parse_curl(&app.import_input.lines().join("\n")) {

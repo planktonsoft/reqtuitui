@@ -139,7 +139,7 @@ pub enum UiMessage {
     HandlersRan(String, HandlerOutcome),
 }
 
-/// The help overlay: the keys of the place it was opened from, and how far it is scrolled.
+/// The help overlay for the place it was opened from, with its scroll offset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HelpView {
     pub layers: Vec<crate::keymap::Context>,
