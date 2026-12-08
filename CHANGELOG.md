@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Your own key bindings (#48): `[keys.<place>]` tables in `config.toml` replace an action's keys in a pane or popup, or unbind it with `[]`. The `F1` help shows the keys in use. An unknown place, action or key, a key that would do two things where it is pressed, or a plain character where text is typed stops the app at startup, naming the table and the problem. `Ctrl+C` always quits and `F1` always opens the help.
 - Send from any pane (#47): **`Ctrl+Enter`** or **`F5`** sends the selected request from the URL bar, the editors or the response pane, with the edits not yet saved. `Ctrl+Enter` needs a terminal with the kitty keyboard protocol, which reqtuitui turns on where it is supported; `F5` works everywhere.
 - Key help (#43): **`F1`** anywhere, or **`?`** in the sidebar and the response pane, lists the keys of the pane or popup you are in. Every key binding now lives in one table, which both handles the keys and writes the help.
 - `reqtuitui export oha <file>#<name> [--env name]` prints the oha command that sends one request of a `.http` file, with its variables, captures, auth and cookies filled in after sending the requests it reads from, for a smoke-load step in CI (#96). The README shows a recipe that fails the step on p95 latency, success rate and 5xx answers.

@@ -56,6 +56,8 @@ reqtuitui
 
 **Quitting:** **`Ctrl + C`** quits from anywhere, as in most terminal programs, and `q` quits from the sidebar. Copying the response is **`c`** in the response pane and **`Ctrl + K`** from any pane.
 
+**Your own keys:** any of these can be changed in `config.toml`; see [Key bindings](#key-bindings).
+
 **Pasting:** Text you paste with your terminal's paste shortcut arrives whole, as one edit, in the field that takes typing (the editors in any Vim mode, the URL bar, and the popups' text fields). A multi-line cURL command can be pasted straight into the import popup (`Ctrl + O`). Pasted text never runs as shortcuts; where no field takes text, such as the sidebar, the status line says so. This needs a terminal that supports bracketed paste, as most current terminals and tmux do.
 
 #### Global Shortcuts
@@ -360,6 +362,30 @@ theme = "light"
 To make your own, copy [`themes/dark.toml`](themes/dark.toml) to `themes/<name>.toml` in the config folder, change its colours, and set `theme = "<name>"`. Each colour is one of the terminal's 16 colour names (`yellow`, `light-blue`, `dark-gray`, ...), `"#rrggbb"`, or a 256-colour number. A `#rrggbb` colour is shown as the nearest of the 256 colours unless `COLORTERM` is `truecolor` or `24bit`.
 
 With `NO_COLOR` set, reqtuitui draws no colours; the focused pane shows in bold and the unchecked-certificates warning in reverse. An unknown theme, a broken theme file, or an unknown setting stops the app at startup with the reason.
+
+### Key bindings
+
+Any key in the tables above can be changed in `config.toml` (the same file as the [theme](#themes)), in a `[keys.<place>]` table per pane or popup. Listing an action replaces its keys there; `[]` unbinds it; everything you don't list keeps its built-in keys. The `F1` help always shows the keys in use.
+
+```toml
+[keys.panes]
+send = ["ctrl+enter", "f5", "ctrl+r"]   # Ctrl+R is rename by default, so move it too:
+rename = ["f6"]
+
+[keys.sidebar]
+select_next = ["down", "alt+j"]          # j no longer moves down
+```
+
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor`, `response`, `filter_line`, and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `help`.
+- **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
+- **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
+
+The app stops at startup, naming the table and what is wrong, for:
+- an unknown place, action or key;
+- a key that would do two things where it is pressed (for example a sidebar key that every pane already uses);
+- a plain character in a place where you type text (`always`, `panes`, the URL bar, the editors and the popups' text fields), since it could no longer be typed there; hold `ctrl` or `alt` with it.
+
+**`Ctrl + C`** always quits and **`F1`** always opens the help, whatever the file says, so a bad setting can't lock you out; you can add more keys for both. How Ctrl+Enter and some other keys arrive depends on your terminal (see `F5` above), which is often why a key needs changing.
 
 ### Cookie Jar Management
 

@@ -7,6 +7,8 @@
 //! this table, can't drift from what the keys do, and no two rows a context sees may bind
 //! the same key.
 
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Where a key is pressed: a pane, a popup, or a set of keys several of them share.
@@ -176,6 +178,8 @@ impl Key {
             }
             KeyCode::Char(c) => c.to_string(),
             KeyCode::F(n) => format!("F{n}"),
+            // Shift+Tab, which the label's Shift+ already says.
+            KeyCode::BackTab => "Tab".to_string(),
             other => format!("{other:?}"),
         };
         let held = [
@@ -526,76 +530,218 @@ pub fn layers(place: Context) -> Vec<Context> {
     }
 }
 
-/// What `event` does in `layers` (most specific first), if any row binds it.
-pub fn action(layers: &[Context], event: KeyEvent) -> Option<Action> {
-    let pressed = Key::of(event);
-    layers.iter().find_map(|context| {
-        BINDINGS
-            .iter()
-            .find(|b| b.context == *context && b.keys.contains(&pressed))
-            .map(|b| b.action)
-    })
-}
-
-/// The help's sections for `layers`: each context's title and its rows, as the keys'
-/// labels joined with " / " and the row's help.
-pub fn help(layers: &[Context]) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
-    layers
+/// Every place a key can be pressed: the panes, the popups and the help.
+pub fn places() -> impl Iterator<Item = Context> {
+    TITLES
         .iter()
-        .map(|context| {
-            let rows = BINDINGS
-                .iter()
-                .filter(|b| b.context == *context)
-                .map(|b| {
-                    let keys: Vec<String> = b.keys.iter().map(|k| k.label()).collect();
-                    (keys.join(" / "), b.help)
-                })
-                .collect();
-            (context.title(), rows)
-        })
-        .collect()
+        .map(|(context, _)| *context)
+        .filter(|c| !matches!(c, Context::Always | Context::Panes))
 }
 
-/// How many lines the help for `layers` takes: each section's title and rows, with a blank
-/// line between sections.
-pub fn help_height(layers: &[Context]) -> u16 {
-    let sections = help(layers);
-    let rows: usize = sections.iter().map(|(_, rows)| rows.len() + 1).sum();
-    let gaps = sections.len().saturating_sub(1);
-    u16::try_from(rows + gaps).unwrap_or(u16::MAX)
+/// Every context, in the help's order.
+pub fn contexts() -> impl Iterator<Item = Context> {
+    TITLES.iter().map(|(context, _)| *context)
+}
+
+/// The places with a text field, where a key no row binds is typed. A plain character
+/// bound there, or in the keys those places share, could no longer be typed.
+pub const TYPES_TEXT: &[Context] = &[
+    Context::Always,
+    Context::Panes,
+    Context::UrlBar,
+    Context::Editor,
+    Context::FilterLine,
+    Context::NewEnvironment,
+    Context::Variables,
+    Context::CookieJar,
+    Context::Import,
+    Context::Rename,
+    Context::Auth,
+];
+
+/// Keys that always do what they do, whatever the user's settings, so no setting can leave
+/// the app without a way to quit or to find the keys.
+pub const FIXED: &[(Context, Action, Key)] = &[
+    (Context::Always, Action::Quit, ctrl('c')),
+    (Context::Always, Action::ToggleHelp, key(KeyCode::F(1))),
+];
+
+/// One row of the keymap in use: [`BINDINGS`]' row, with the user's keys if they set them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub context: Context,
+    pub keys: Vec<Key>,
+    pub action: Action,
+    pub help: &'static str,
+}
+
+/// Two rows that bind `key` where both can be pressed, in `place`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conflict {
+    pub key: Key,
+    pub place: Context,
+    pub first: (Context, Action),
+    pub second: (Context, Action),
+}
+
+/// The keymap in use: what each key does, context by context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keymap {
+    rows: Vec<Row>,
+}
+
+impl Default for Keymap {
+    /// The built-in keys, [`BINDINGS`].
+    fn default() -> Self {
+        let rows = BINDINGS
+            .iter()
+            .map(|b| Row {
+                context: b.context,
+                keys: b.keys.to_vec(),
+                action: b.action,
+                help: b.help,
+            })
+            .collect();
+        Keymap { rows }
+    }
+}
+
+impl Keymap {
+    /// What `event` does in `layers` (most specific first), if any row binds it.
+    pub fn action(&self, layers: &[Context], event: KeyEvent) -> Option<Action> {
+        let pressed = Key::of(event);
+        layers.iter().find_map(|context| {
+            self.in_context(*context)
+                .find(|row| row.keys.contains(&pressed))
+                .map(|row| row.action)
+        })
+    }
+
+    /// The help's sections for `layers`: each context's title and its rows, as the keys'
+    /// labels joined with " / " and the row's help. A row left with no keys is left out.
+    pub fn help(&self, layers: &[Context]) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
+        layers
+            .iter()
+            .map(|context| {
+                let rows = self
+                    .in_context(*context)
+                    .filter(|row| !row.keys.is_empty())
+                    .map(|row| {
+                        let keys: Vec<String> = row.keys.iter().map(|k| k.label()).collect();
+                        (keys.join(" / "), row.help)
+                    })
+                    .collect();
+                (context.title(), rows)
+            })
+            .collect()
+    }
+
+    /// How many lines the help for `layers` takes: each section's title and rows, with a
+    /// blank line between sections.
+    pub fn help_height(&self, layers: &[Context]) -> u16 {
+        let sections = self.help(layers);
+        let rows: usize = sections.iter().map(|(_, rows)| rows.len() + 1).sum();
+        let gaps = sections.len().saturating_sub(1);
+        u16::try_from(rows + gaps).unwrap_or(u16::MAX)
+    }
+
+    /// The row of `action` in `context`, if the table has one.
+    pub fn row_mut(&mut self, context: Context, action: Action) -> Option<&mut Row> {
+        self.rows
+            .iter_mut()
+            .find(|row| row.context == context && row.action == action)
+    }
+
+    /// The rows of `context`, in the help's order.
+    pub fn in_context(&self, context: Context) -> impl Iterator<Item = &Row> {
+        self.rows.iter().filter(move |row| row.context == context)
+    }
+
+    /// The first key bound by two rows where both can be pressed, if any.
+    pub fn conflict(&self) -> Option<Conflict> {
+        places().find_map(|place| self.conflict_in(place))
+    }
+
+    /// The first key two rows bind in the layers of `place`, if any.
+    fn conflict_in(&self, place: Context) -> Option<Conflict> {
+        let mut seen: HashMap<Key, (Context, Action)> = HashMap::new();
+        let rows = layers(place).into_iter().flat_map(|c| self.in_context(c));
+        rows.flat_map(|row| row.keys.iter().map(move |key| (*key, row)))
+            .find_map(|(key, row)| {
+                let here = (row.context, row.action);
+                let first = seen.insert(key, here).filter(|first| *first != here)?;
+                Some(Conflict {
+                    key,
+                    place,
+                    first,
+                    second: here,
+                })
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
-    /// Every place a key can be pressed: the panes and the popups.
-    fn places() -> Vec<Context> {
-        TITLES
-            .iter()
-            .map(|(c, _)| *c)
-            .filter(|c| !matches!(c, Context::Always | Context::Panes))
-            .collect()
+    /// What `event` does in `layers` with the built-in keys.
+    fn action(layers: &[Context], event: KeyEvent) -> Option<Action> {
+        Keymap::default().action(layers, event)
     }
 
     #[test]
     fn no_key_is_bound_twice_where_it_can_be_pressed() {
-        for place in places() {
-            let mut seen: HashMap<Key, Action> = HashMap::new();
-            for context in layers(place) {
-                for binding in BINDINGS.iter().filter(|b| b.context == context) {
-                    for key in binding.keys {
-                        if let Some(first) = seen.insert(*key, binding.action) {
-                            panic!(
-                                "{place:?}: {} does both {first:?} and {:?}",
-                                key.label(),
-                                binding.action
-                            );
-                        }
-                    }
-                }
-            }
+        assert_eq!(Keymap::default().conflict(), None);
+    }
+
+    #[test]
+    fn a_conflict_names_the_key_the_place_and_both_rows() {
+        let mut keymap = Keymap::default();
+        keymap
+            .row_mut(Context::Sidebar, Action::EditUrl)
+            .unwrap()
+            .keys = vec![ctrl('s')];
+        assert_eq!(
+            keymap.conflict(),
+            Some(Conflict {
+                key: ctrl('s'),
+                place: Context::Sidebar,
+                first: (Context::Sidebar, Action::EditUrl),
+                second: (Context::Panes, Action::Save),
+            })
+        );
+    }
+
+    #[test]
+    fn a_key_listed_twice_in_one_row_is_no_conflict() {
+        let mut keymap = Keymap::default();
+        keymap
+            .row_mut(Context::Sidebar, Action::EditUrl)
+            .unwrap()
+            .keys = vec![ch('e'), ch('e')];
+        assert_eq!(keymap.conflict(), None);
+    }
+
+    #[test]
+    fn the_places_are_every_context_but_the_shared_ones() {
+        let places: Vec<Context> = places().collect();
+        assert_eq!(places.len(), contexts().count() - 2);
+        assert!(!places.contains(&Context::Always));
+        assert!(!places.contains(&Context::Panes));
+        assert!(places.contains(&Context::Help));
+    }
+
+    #[test]
+    fn every_fixed_key_is_bound_by_default() {
+        for (context, action, key) in FIXED {
+            let mut keymap = Keymap::default();
+            assert!(
+                keymap
+                    .row_mut(*context, *action)
+                    .unwrap()
+                    .keys
+                    .contains(key)
+            );
         }
     }
 
@@ -678,7 +824,7 @@ mod tests {
 
     #[test]
     fn the_help_lists_a_places_keys_by_context_with_readable_labels() {
-        let sections = help(&layers(Context::Response));
+        let sections = Keymap::default().help(&layers(Context::Response));
         let titles: Vec<&str> = sections.iter().map(|(t, _)| *t).collect();
         assert_eq!(titles, ["Response pane", "Every pane", "Everywhere"]);
         assert!(
@@ -696,6 +842,19 @@ mod tests {
             "Scroll the response up"
         )));
         assert_eq!(sections[2].1[0], ("Ctrl+C".to_string(), "Quit"));
+    }
+
+    #[test]
+    fn the_help_leaves_out_a_row_without_keys() {
+        let mut keymap = Keymap::default();
+        let before = keymap.help_height(&layers(Context::Sidebar));
+        keymap
+            .row_mut(Context::Sidebar, Action::EditUrl)
+            .unwrap()
+            .keys = vec![];
+        let rows = &keymap.help(&layers(Context::Sidebar))[0].1;
+        assert!(rows.iter().all(|(_, help)| *help != "Edit the URL"));
+        assert_eq!(keymap.help_height(&layers(Context::Sidebar)), before - 1);
     }
 
     #[test]

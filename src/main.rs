@@ -36,6 +36,7 @@ mod storage;
 mod test_support;
 mod theme;
 mod ui;
+mod user_keys;
 mod variables;
 mod vim;
 mod workspace;
