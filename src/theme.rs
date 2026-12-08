@@ -21,7 +21,7 @@ pub const BUILT_IN: [(&str, &str); 2] = [
 /// The theme used when none is chosen.
 pub const DEFAULT: &str = "dark";
 
-/// A colour for each role the UI draws, and whether colour is on at all.
+/// How the UI draws each of its roles: in a colour, or plain where the terminal has none.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Theme {
@@ -95,8 +95,8 @@ impl Default for Theme {
 }
 
 /// The theme `text` defines, or why it can't be read.
-pub fn parse(text: &str) -> Result<Theme, String> {
-    toml::from_str(text).map_err(|e| e.message().to_string())
+pub fn parse(text: &str) -> Result<Theme, toml::de::Error> {
+    toml::from_str(text)
 }
 
 /// The definition of the built-in theme `name`, if there is one.
@@ -268,6 +268,7 @@ mod tests {
         assert!(
             parse(&with("focus = \"orangeish\""))
                 .unwrap_err()
+                .message()
                 .contains("\"orangeish\" is not a colour")
         );
         let missing: String = built_in("dark")
@@ -276,10 +277,14 @@ mod tests {
             .filter(|l| !l.starts_with("hint "))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(parse(&missing).unwrap_err(), "missing field `hint`");
+        assert_eq!(
+            parse(&missing).unwrap_err().message(),
+            "missing field `hint`"
+        );
         assert!(
             parse(&format!("{}\nborder = \"red\"", built_in("dark").unwrap()))
                 .unwrap_err()
+                .message()
                 .contains("unknown field `border`")
         );
     }

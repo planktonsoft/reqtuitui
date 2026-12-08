@@ -77,6 +77,44 @@ pub fn file_error(operation: &'static str, path: &Path) -> impl FnOnce(io::Error
     }
 }
 
+/// A file whose text could not be read as what it should hold, keeping the parser's error
+/// (with its line and column) as the cause.
+#[derive(Debug)]
+pub struct ParseError<E> {
+    /// What was being read, e.g. "parse settings".
+    operation: &'static str,
+    path: PathBuf,
+    source: E,
+}
+
+impl<E: Error> fmt::Display for ParseError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.operation,
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl<E: Error + 'static> Error for ParseError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Wraps a parser's error from `operation` on the text of `path`.
+pub fn parse_error<E>(operation: &'static str, path: &Path) -> impl FnOnce(E) -> ParseError<E> {
+    let path = path.to_path_buf();
+    move |source| ParseError {
+        operation,
+        path,
+        source,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +197,16 @@ mod tests {
         let e = layer("Asset error", Some(layer("error", None)));
 
         assert_eq!(chain(&e), "Asset error: error");
+    }
+
+    #[test]
+    fn a_parse_error_names_the_operation_and_file_and_keeps_the_parsers_error() {
+        let cause = toml::from_str::<toml::Value>("a = ").unwrap_err();
+        let error = parse_error("parse settings", Path::new("/c/config.toml"))(cause.clone());
+        assert_eq!(
+            error.to_string(),
+            format!("parse settings /c/config.toml: {cause}")
+        );
+        assert_eq!(error.source().unwrap().to_string(), cause.to_string());
     }
 }

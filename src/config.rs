@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::errors::file_error;
+use crate::errors::{file_error, parse_error};
 use crate::theme::{self, Theme};
 
 /// reqtuitui's folder in the OS config folder.
@@ -37,8 +37,8 @@ pub struct Config {
 }
 
 /// The settings `text` holds, or why it can't be read.
-pub fn parse(text: &str) -> Result<Config, String> {
-    toml::from_str(text).map_err(|e| e.message().to_string())
+pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
+    toml::from_str(text)
 }
 
 /// The theme to use: `from_env` if set and not empty, else `config`'s, else the default.
@@ -50,11 +50,16 @@ pub fn theme_name<'a>(from_env: Option<&'a str>, config: &'a Config) -> &'a str 
 }
 
 /// Where the theme `name` is defined: built in, or a file in `dir`, the user's themes
-/// folder. A name that would reach outside that folder is refused.
-pub fn theme_source(name: &str, dir: &Path) -> Result<Source, String> {
+/// folder, if there is one. A name that would reach outside that folder is refused.
+pub fn theme_source(name: &str, dir: Option<&Path>) -> Result<Source, String> {
     if let Some(text) = theme::built_in(name) {
         return Ok(Source::BuiltIn(text));
     }
+    let Some(dir) = dir else {
+        return Err(format!(
+            "no theme {name:?}: it is not built in (dark, light) and there is no config folder for your own"
+        ));
+    };
     let plain = !name.is_empty()
         && name
             .chars()
@@ -83,14 +88,14 @@ pub fn load_theme(
     let config = dir.map_or_else(|| Ok(Config::default()), |d| read_config(&d.join(FILE)))?;
     let from_env = var(THEME_VAR);
     let name = theme_name(from_env.as_deref(), &config);
-    let themes = dir.map_or_else(|| PathBuf::from(THEMES), |d| d.join(THEMES));
-    let theme = named_theme(name, &themes)?;
+    let themes = dir.map(|d| d.join(THEMES));
+    let theme = named_theme(name, themes.as_deref())?;
     let support = theme::color_support(var("NO_COLOR").as_deref(), var("COLORTERM").as_deref());
     Ok(theme.for_terminal(support))
 }
 
 /// The theme `name`, built in or the user's own in `themes`.
-fn named_theme(name: &str, themes: &Path) -> Result<Theme, Box<dyn Error>> {
+fn named_theme(name: &str, themes: Option<&Path>) -> Result<Theme, Box<dyn Error>> {
     match theme_source(name, themes)? {
         Source::BuiltIn(text) => Ok(theme::parse(text)?),
         Source::File(path) => read_theme(name, &path),
@@ -107,13 +112,13 @@ fn read_theme(name: &str, path: &Path) -> Result<Theme, Box<dyn Error>> {
         .into(),
         _ => Box::new(file_error("read theme", path)(e)) as Box<dyn Error>,
     })?;
-    Ok(theme::parse(&text).map_err(|e| format!("theme {}: {e}", path.display()))?)
+    Ok(theme::parse(&text).map_err(parse_error("parse theme", path))?)
 }
 
 /// The settings in `path`; none if it doesn't exist.
 fn read_config(path: &Path) -> Result<Config, Box<dyn Error>> {
     match fs::read_to_string(path) {
-        Ok(text) => parse(&text).map_err(|e| format!("settings {}: {e}", path.display()).into()),
+        Ok(text) => Ok(parse(&text).map_err(parse_error("parse settings", path))?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(Box::new(file_error("read settings", path)(e))),
     }
@@ -138,6 +143,7 @@ mod tests {
         assert!(
             parse("colour = \"x\"")
                 .unwrap_err()
+                .message()
                 .contains("unknown field `colour`")
         );
     }
@@ -155,14 +161,19 @@ mod tests {
 
     #[test]
     fn a_theme_is_built_in_or_a_plain_named_file_in_the_themes_folder() {
-        let dir = Path::new("/c/themes");
+        let dir = Some(Path::new("/c/themes"));
         assert_eq!(
-            theme_source("light", dir),
+            theme_source("light", None),
             Ok(Source::BuiltIn(theme::built_in("light").unwrap()))
         );
         assert_eq!(
             theme_source("my-theme_2", dir),
-            Ok(Source::File(dir.join("my-theme_2.toml")))
+            Ok(Source::File(Path::new("/c/themes/my-theme_2.toml").into()))
+        );
+        assert!(
+            theme_source("mine", None)
+                .unwrap_err()
+                .contains("there is no config folder")
         );
         for name in ["../x", "a/b", "", "x.toml"] {
             assert!(theme_source(name, dir).is_err(), "{name}");
@@ -232,13 +243,17 @@ mod tests {
         fs::write(dir.0.join(THEMES).join("bad.toml"), "focus = 1").unwrap();
         let error = load(&dir, &[(THEME_VAR, "bad")]).unwrap_err();
         assert!(
-            error.starts_with("theme ") && error.contains("bad.toml"),
+            error.starts_with("parse theme ")
+                && error.contains("bad.toml")
+                && error.contains("line 1"),
             "{error}"
         );
         fs::write(dir.0.join(FILE), "them = \"light\"").unwrap();
         let error = load(&dir, &[]).unwrap_err();
         assert!(
-            error.contains("config.toml") && error.contains("unknown field `them`"),
+            error.starts_with("parse settings ")
+                && error.contains("config.toml")
+                && error.contains("unknown field `them`"),
             "{error}"
         );
         fs::remove_file(dir.0.join(FILE)).unwrap();
