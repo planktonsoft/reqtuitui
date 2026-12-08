@@ -33,7 +33,7 @@ use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::save_name;
 use crate::save_response::{self, Event as SaveEvent, SaveForm, Stage};
 use crate::variables;
-use crate::vim::{VimMode, apply_vim_style, handle_vim_key};
+use crate::vim::{self, apply_vim_style};
 
 // -----------------------------------------
 // Effects: I/O the shell performs for the core
@@ -135,6 +135,9 @@ pub enum Then {
     /// Move the save popup on by how [`Io::WriteFile`] went: close it, ask before replacing
     /// a file, or say why the write failed.
     SavedResponse,
+    /// After a Vim yank's copy to the system clipboard: say once that it failed. Where
+    /// there is no clipboard, as over SSH, every delete would otherwise say so again.
+    WarnClipboardOnce,
 }
 
 impl Io {
@@ -168,6 +171,7 @@ pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::ReportFailure { failed } => report_failure(app, failed, result),
         Then::Report { ok, failed } => report(app, &ok, failed, result),
         Then::SavedResponse => saved_response(app, result),
+        Then::WarnClipboardOnce => warn_clipboard_once(app, result),
         then => take_result(app, then, result),
     }
 }
@@ -180,6 +184,20 @@ fn take_result(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::ShowHistory { title } => show_history(app, title, result),
         Then::ReplaceText(text_box) => replace_text(app, text_box, result),
         _ => {}
+    }
+}
+
+fn warn_clipboard_once(app: &mut App, result: Result<Output, String>) {
+    if let Err(e) = result
+        && !app.vim_clipboard_warned
+    {
+        app.vim_clipboard_warned = true;
+        set_status(
+            app,
+            format!(
+                "❗ Vim's p still pastes what you yank, but the system clipboard is out of reach: {e}"
+            ),
+        );
     }
 }
 
@@ -228,7 +246,7 @@ fn report<T>(app: &mut App, ok: &str, failed: &str, result: Result<T, String>) {
     set_status(app, message);
 }
 
-/// Selects the created node `id` if creating it worked, and reports either way.
+/// Reports how creating node `id` went, selecting it when it worked.
 fn select_created(app: &mut App, id: &str, ok: &str, failed: &str, result: Result<Output, String>) {
     if result.is_ok() {
         select_node(app, id);
@@ -1436,7 +1454,11 @@ fn extension(app: &App, text_box: TextBox) -> &'static str {
 
 fn toggle_vim(app: &mut App) -> Vec<Effect> {
     app.vim_emulation_active = !app.vim_emulation_active;
-    app.vim_mode = VimMode::Normal; // Every toggle starts in Normal mode
+    // Every toggle starts in Normal mode with nothing selected; the register is kept.
+    app.vim.reset();
+    for (_, text_box) in EDITORS {
+        text_area(app, *text_box).cancel_selection();
+    }
     let status = if app.vim_emulation_active {
         "🟢 Vim Mode Enabled"
     } else {
@@ -1815,33 +1837,71 @@ fn commit_url(app: &mut App) {
 
 /// The editor the focus is on; the body editor for a pane that isn't one.
 fn focused_editor<'t, 'a>(app: &'t mut App<'a>) -> &'t mut tui_textarea::TextArea<'a> {
-    let text_box = match app.focus {
-        Focus::ParamsEditor => TextBox::Params,
-        Focus::HeadersEditor => TextBox::Headers,
-        _ => TextBox::Body,
-    };
+    let text_box = editor_box(app.focus).unwrap_or(TextBox::Body);
     text_area(app, text_box)
+}
+
+/// The request editors' text boxes, by the focus that edits each.
+const EDITORS: &[(Focus, TextBox)] = &[
+    (Focus::ParamsEditor, TextBox::Params),
+    (Focus::HeadersEditor, TextBox::Headers),
+    (Focus::BodyEditor, TextBox::Body),
+];
+
+fn editor_box(focus: Focus) -> Option<TextBox> {
+    EDITORS
+        .iter()
+        .find(|(each, _)| *each == focus)
+        .map(|(_, text_box)| *text_box)
+}
+
+/// Starts Vim afresh in Normal mode when keys reach another editor, taking down the last
+/// editor's selection: Vim's state belongs to one editor.
+fn follow_editor(app: &mut App) {
+    if app.vim_editor == Some(app.focus) {
+        return;
+    }
+    if let Some(old) = app.vim_editor.and_then(editor_box) {
+        text_area(app, old).cancel_selection();
+    }
+    app.vim.reset();
+    app.vim_editor = Some(app.focus);
 }
 
 /// Routes a key pressed in the params, headers or body editor: Esc leaves for the sidebar
 /// (from vim's Normal mode only, when vim is on); every other key edits the focused editor.
 fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    let vim_on = app.vim_emulation_active;
-    // Read before the key: Esc in Insert mode switches to Normal, and only an Esc pressed
-    // in Normal mode leaves the editor, as in Vim.
-    let mode_before = app.vim_mode;
-    let mut mode = mode_before;
+    let outcome = if app.vim_emulation_active {
+        follow_editor(app);
+        let mut vim = std::mem::take(&mut app.vim);
+        let outcome = vim::handle(focused_editor(app), &mut vim, key);
+        app.vim = vim;
+        outcome
+    } else {
+        vim::Outcome {
+            typed: key.code != KeyCode::Esc,
+            leave: key.code == KeyCode::Esc,
+            ..vim::Outcome::default()
+        }
+    };
+    let (vim_on, mode) = (app.vim_emulation_active, app.vim.mode());
     let editor = focused_editor(app);
-    apply_vim_style(editor, vim_on, mode_before);
-    let vim_took_it = vim_on && handle_vim_key(editor, key, &mut mode);
-    if !vim_took_it && key.code != KeyCode::Esc {
+    apply_vim_style(editor, vim_on, mode);
+    if outcome.typed {
         editor.input(key);
     }
-    app.vim_mode = mode;
-    if key.code == KeyCode::Esc && (!vim_took_it || mode_before == VimMode::Normal) {
+    if outcome.leave {
         leave_editor(app);
     }
-    vec![]
+    if let Some(error) = outcome.error {
+        set_status(app, format!("❗ {error}"));
+    }
+    outcome.yanked.map_or_else(Vec::new, |text| {
+        vec![Effect::new(
+            Io::CopyToClipboard(text),
+            Then::WarnClipboardOnce,
+        )]
+    })
 }
 
 // -----------------------------------------
@@ -2092,6 +2152,7 @@ fn env_vars(lines: &[String], private: bool) -> Result<impl Iterator<Item = EnvV
 mod tests {
     use super::*;
     use crate::models::{Collection, CollectionItem};
+    use crate::vim::Mode;
     use crossterm::event::KeyModifiers;
     use proptest::prelude::*;
     use tui_textarea::TextArea;
@@ -3215,17 +3276,19 @@ mod tests {
 
     #[test]
     fn a_paste_into_an_editor_is_text_in_any_vim_mode() {
-        for mode in [VimMode::Normal, VimMode::Insert] {
+        for mode in [Mode::Normal, Mode::Insert] {
             let mut app = app();
             step(&mut app, key(KeyCode::F(4)));
-            app.vim_mode = mode;
             app.focus = Focus::BodyEditor;
             app.body_input = tui_textarea::TextArea::default();
+            if mode == Mode::Insert {
+                step(&mut app, ch('i'));
+            }
 
             // In Normal mode, typed, `dd` would delete a line and `x` a character.
             paste_text(&mut app, "dd\nx");
             assert_eq!(app.body_input.lines(), ["dd", "x"], "{mode:?}");
-            assert_eq!(app.vim_mode, mode);
+            assert_eq!(app.vim.mode(), mode);
             assert!(app.focus == Focus::BodyEditor);
         }
     }
@@ -3563,11 +3626,111 @@ mod tests {
     }
 
     #[test]
+    fn a_vim_yank_or_delete_is_copied_to_the_clipboard() {
+        let mut app = app();
+        app.focus = Focus::BodyEditor;
+        app.body_input = tui_textarea::TextArea::from(["one", "two"]);
+        step(&mut app, key(KeyCode::F(4)));
+        assert!(step(&mut app, ch('y')).is_empty(), "y waits for its motion");
+        let effect = only(step(&mut app, ch('y')));
+        assert!(matches!(&effect.io, Io::CopyToClipboard(text) if text == "one"));
+        assert!(matches!(effect.then, Then::WarnClipboardOnce));
+        step(&mut app, ch('d'));
+        let effect = only(step(&mut app, ch('d')));
+        assert!(matches!(&effect.io, Io::CopyToClipboard(text) if text == "one"));
+        step(&mut app, ch('p'));
+        assert_eq!(app.body_input.lines(), ["two", "one"]);
+        assert!(
+            step(&mut app, ch('j')).is_empty(),
+            "a motion copies nothing"
+        );
+    }
+
+    #[test]
+    fn a_clipboard_out_of_reach_is_reported_once() {
+        let mut app = app();
+        after(&mut app, Then::WarnClipboardOnce, Ok(Output::Nothing));
+        assert_eq!(status(&app), "", "a copy that worked says nothing");
+        after(&mut app, Then::WarnClipboardOnce, Err("no display".into()));
+        assert_eq!(
+            status(&app),
+            "❗ Vim's p still pastes what you yank, but the system clipboard is out of reach: no display"
+        );
+        app.status_message = None;
+        after(&mut app, Then::WarnClipboardOnce, Err("no display".into()));
+        assert_eq!(status(&app), "", "only once");
+    }
+
+    #[test]
+    fn another_editor_starts_vim_afresh_and_takes_the_old_selection_down() {
+        let mut app = app();
+        app.focus = Focus::HeadersEditor;
+        app.headers_input = tui_textarea::TextArea::from(["A: 1"]);
+        step(&mut app, key(KeyCode::F(4)));
+        step(&mut app, ch('v'));
+        step(&mut app, ch('l'));
+        assert_eq!(app.vim.mode(), Mode::Visual);
+        assert!(app.headers_input.selection_range().is_some());
+
+        app.focus = Focus::BodyEditor; // as Tab would
+        app.body_input = tui_textarea::TextArea::from(["ab"]);
+        step(&mut app, ch('l'));
+        assert_eq!(app.vim.mode(), Mode::Normal);
+        assert_eq!(app.headers_input.selection_range(), None);
+        assert_eq!(app.body_input.selection_range(), None, "l only moved");
+
+        step(&mut app, ch('v'));
+        step(&mut app, key(KeyCode::F(4)));
+        assert_eq!(
+            app.body_input.selection_range(),
+            None,
+            "F4 takes it down too"
+        );
+        assert_eq!(app.vim.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn text_from_the_external_editor_ends_vims_selection() {
+        let mut app = app();
+        app.focus = Focus::HeadersEditor;
+        app.headers_input = tui_textarea::TextArea::from(["A: 1", "B: 2", "C: 3"]);
+        step(&mut app, key(KeyCode::F(4)));
+        for c in "GV".chars() {
+            step(&mut app, ch(c));
+        }
+        f6(&mut app, Focus::HeadersEditor);
+        after(
+            &mut app,
+            Then::ReplaceText(TextBox::Headers),
+            Ok(Output::Text("A: 1".into())),
+        );
+        step(&mut app, ch('d'));
+        assert_eq!(app.vim.mode(), Mode::Normal);
+        assert_eq!(app.headers_input.lines(), ["A: 1"], "d waits for a motion");
+    }
+
+    #[test]
+    fn a_vim_search_that_finds_nothing_says_so_in_the_status_line() {
+        let mut app = app();
+        app.focus = Focus::BodyEditor;
+        app.body_input = tui_textarea::TextArea::from(["one"]);
+        step(&mut app, key(KeyCode::F(4)));
+        type_text(&mut app, "/zz");
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(status(&app), "❗ Not found: zz");
+        assert!(app.focus == Focus::BodyEditor);
+    }
+
+    #[test]
     fn f4_toggles_vim_and_resets_mode() {
         let mut app = app();
-        app.vim_mode = VimMode::Insert;
+        app.focus = Focus::HeadersEditor;
         step(&mut app, key(KeyCode::F(4)));
-        assert!(app.vim_emulation_active && app.vim_mode == VimMode::Normal);
+        step(&mut app, ch('i'));
+        assert_eq!(app.vim.mode(), Mode::Insert);
+        step(&mut app, key(KeyCode::F(4)));
+        step(&mut app, key(KeyCode::F(4)));
+        assert!(app.vim_emulation_active && app.vim.mode() == Mode::Normal);
         assert_eq!(status(&app), "🟢 Vim Mode Enabled");
         step(&mut app, key(KeyCode::F(4)));
         assert!(!app.vim_emulation_active);
@@ -4060,16 +4223,16 @@ mod tests {
         app.body_input = tui_textarea::TextArea::default();
         app.focus = Focus::BodyEditor;
         step(&mut app, key(KeyCode::F(4)));
-        type_text(&mut app, "x"); // Normal mode: delete-char, not typing
+        step(&mut app, ch('x')); // Normal mode: delete-char, not typing
         assert_eq!(app.body_input.lines(), [""]);
         type_text(&mut app, "ihi"); // 'i' enters Insert, then typing passes through
         assert_eq!(app.body_input.lines(), ["hi"]);
 
         // Esc in Insert mode returns to Normal mode and stays in the editor (#58).
         step(&mut app, key(KeyCode::Esc));
-        assert!(app.vim_mode == VimMode::Normal);
+        assert!(app.vim.mode() == Mode::Normal);
         assert!(app.focus == Focus::BodyEditor);
-        type_text(&mut app, "x"); // a Normal-mode command now works on the typed text
+        step(&mut app, ch('x')); // a Normal-mode command now works on the typed text
         assert_eq!(app.body_input.lines(), ["h"]);
 
         // Esc in Normal mode leaves the editor.

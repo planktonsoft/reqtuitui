@@ -8,7 +8,7 @@ use crate::models::{
     ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler,
 };
 use crate::response_viewer::ResponseViewer;
-use crate::vim::VimMode;
+use crate::vim::Vim;
 use tui_input::Input;
 use tui_textarea::TextArea;
 
@@ -101,7 +101,7 @@ pub struct VisibleNode {
     pub node_type: NodeType,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Sidebar,
     UrlBar,
@@ -242,7 +242,11 @@ pub struct App<'a> {
 
     // --- Vim State ---
     pub vim_emulation_active: bool,
-    pub vim_mode: VimMode,
+    pub vim: Vim,
+    /// The editor `vim` was last used in.
+    pub vim_editor: Option<Focus>,
+    /// Whether the status line has said that Vim's register can't reach the system clipboard.
+    pub vim_clipboard_warned: bool,
 }
 
 impl<'a> App<'a> {
@@ -306,7 +310,9 @@ impl<'a> App<'a> {
             handler_results: HashMap::new(),
 
             vim_emulation_active: false,
-            vim_mode: VimMode::Normal, // Start in Normal mode when enabled
+            vim: Vim::default(), // Starts in Normal mode when enabled
+            vim_editor: None,
+            vim_clipboard_warned: false,
         };
 
         app.sync_ui_to_selected_node();

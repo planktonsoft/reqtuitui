@@ -60,12 +60,19 @@ fn add_found(items: &[CollectionItem], query: &str, depth: usize, rows: &mut Vec
 
 /// The ids of the folders holding node `id`, outermost first; `None` if no node has that id.
 pub fn folders_around(items: &[CollectionItem], id: &str) -> Option<Vec<String>> {
+    let mut path = innermost_first(items, id)?;
+    path.reverse();
+    Some(path)
+}
+
+/// The ids of the folders holding node `id`, innermost first, so each level only appends.
+fn innermost_first(items: &[CollectionItem], id: &str) -> Option<Vec<String>> {
     items.iter().find_map(|item| match item {
         CollectionItem::Request(request) => (request.id == id).then(Vec::new),
         CollectionItem::Folder(folder) if folder.id == id => Some(vec![]),
         CollectionItem::Folder(folder) => {
-            let mut path = folders_around(&folder.items, id)?;
-            path.insert(0, folder.id.clone());
+            let mut path = innermost_first(&folder.items, id)?;
+            path.push(folder.id.clone());
             Some(path)
         }
     })
