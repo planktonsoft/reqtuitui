@@ -229,7 +229,7 @@ fn report<T>(app: &mut App, ok: &str, failed: &str, result: Result<T, String>) {
     set_status(app, message);
 }
 
-/// Selects the created node `id` if creating it worked, and reports either way.
+/// Reports how creating node `id` went, selecting it when it worked.
 fn select_created(app: &mut App, id: &str, ok: &str, failed: &str, result: Result<Output, String>) {
     if result.is_ok() {
         select_node(app, id);
