@@ -8,7 +8,7 @@ use crate::models::{
     ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler,
 };
 use crate::response_viewer::ResponseViewer;
-use crate::vim::VimMode;
+use crate::vim::Vim;
 use tui_input::Input;
 use tui_textarea::TextArea;
 
@@ -228,7 +228,7 @@ pub struct App<'a> {
 
     // --- Vim State ---
     pub vim_emulation_active: bool,
-    pub vim_mode: VimMode,
+    pub vim: Vim,
 }
 
 impl<'a> App<'a> {
@@ -290,7 +290,7 @@ impl<'a> App<'a> {
             handler_results: HashMap::new(),
 
             vim_emulation_active: false,
-            vim_mode: VimMode::Normal, // Start in Normal mode when enabled
+            vim: Vim::default(), // Starts in Normal mode when enabled
         };
 
         app.sync_ui_to_selected_node();

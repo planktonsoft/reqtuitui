@@ -41,6 +41,7 @@ mod ui;
 mod user_keys;
 mod variables;
 mod vim;
+mod vim_edit;
 mod workspace;
 mod workspace_dir;
 

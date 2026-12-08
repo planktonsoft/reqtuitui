@@ -1,0 +1,520 @@
+//! Carries out a Vim [`Command`] on an editor's text.
+//!
+//! The grammar in [`crate::vim`] decides what a key does; this module does it with the
+//! text area's own cursor moves, selections and edits, so each edit is one undo step.
+
+use crate::vim::{Command, Entry, Motion, Operator, Target};
+use tui_textarea::{CursorMove, TextArea};
+
+/// The text the last delete, change or yank took, and whether it was whole lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Register {
+    pub text: String,
+    pub linewise: bool,
+}
+
+/// A position in the text: row, then column in characters.
+type Pos = (usize, usize);
+
+/// How much of the text between the cursor and where a motion goes an operator takes.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Kind {
+    /// Up to the motion's end, not including it.
+    Exclusive,
+    /// Up to and including the character at the motion's end.
+    Inclusive,
+    /// The whole lines from the cursor's to the motion's end.
+    Linewise,
+}
+
+/// Each motion's cursor move and the kind of text it covers for an operator, as Vim has them.
+const MOTIONS: &[(Motion, CursorMove, Kind)] = &[
+    (Motion::Left, CursorMove::Back, Kind::Exclusive),
+    (Motion::Right, CursorMove::Forward, Kind::Exclusive),
+    (Motion::Up, CursorMove::Up, Kind::Linewise),
+    (Motion::Down, CursorMove::Down, Kind::Linewise),
+    (
+        Motion::WordForward,
+        CursorMove::WordForward,
+        Kind::Exclusive,
+    ),
+    (Motion::WordBack, CursorMove::WordBack, Kind::Exclusive),
+    (Motion::WordEnd, CursorMove::WordEnd, Kind::Inclusive),
+    (Motion::LineStart, CursorMove::Head, Kind::Exclusive),
+    (Motion::LineEnd, CursorMove::End, Kind::Exclusive),
+];
+
+fn motion(m: Motion) -> (CursorMove, Kind) {
+    MOTIONS
+        .iter()
+        .find(|(each, _, _)| *each == m)
+        .map(|(_, cursor_move, kind)| (*cursor_move, *kind))
+        .expect("every motion is in MOTIONS")
+}
+
+/// Each way into Insert mode as cursor moves and edits, in order.
+const ENTRIES: &[(Entry, &[Step])] = &[
+    (Entry::Cursor, &[]),
+    (Entry::LineStart, &[Step::Move(CursorMove::Head)]),
+    (Entry::After, &[Step::Move(CursorMove::Forward)]),
+    (Entry::LineEnd, &[Step::Move(CursorMove::End)]),
+    (
+        Entry::LineBelow,
+        &[Step::Move(CursorMove::End), Step::Newline],
+    ),
+    (
+        Entry::LineAbove,
+        &[
+            Step::Move(CursorMove::Head),
+            Step::Newline,
+            Step::Move(CursorMove::Up),
+        ],
+    ),
+];
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Move(CursorMove),
+    Newline,
+}
+
+/// Carries out `command` on `textarea`, returning the text it put in `register`, if any.
+pub fn run(textarea: &mut TextArea, register: &mut Register, command: Command) -> Option<String> {
+    let taken = match command {
+        Command::Operate(op, target, count) => operate(textarea, op, target, count),
+        Command::DeleteChars(count) => delete_chars(textarea, count),
+        Command::Paste { before, count } => {
+            paste(textarea, register, before, count);
+            None
+        }
+        command => {
+            edit(textarea, command);
+            None
+        }
+    }?;
+    *register = taken;
+    Some(register.text.clone())
+}
+
+/// Carries out a command that leaves the register alone.
+fn edit(textarea: &mut TextArea, command: Command) {
+    match command {
+        Command::Move(m, count) => (0..count).for_each(|_| textarea.move_cursor(motion(m).0)),
+        Command::Enter(entry) => enter(textarea, entry),
+        Command::StepBack => textarea.move_cursor(CursorMove::Back),
+        Command::Undo => {
+            textarea.undo();
+        }
+        Command::Redo => {
+            textarea.redo();
+        }
+        _ => {}
+    }
+}
+
+fn enter(textarea: &mut TextArea, entry: Entry) {
+    let steps = ENTRIES
+        .iter()
+        .find(|(each, _)| *each == entry)
+        .map_or(&[][..], |(_, steps)| steps);
+    for step in steps {
+        match step {
+            Step::Move(cursor_move) => textarea.move_cursor(*cursor_move),
+            Step::Newline => textarea.insert_newline(),
+        }
+    }
+}
+
+/// Applies `op` to the text `target` covers `count` times over.
+fn operate(
+    textarea: &mut TextArea,
+    op: Operator,
+    target: Target,
+    count: usize,
+) -> Option<Register> {
+    let start = textarea.cursor();
+    let kind = match target {
+        Target::Lines => {
+            let last = textarea.lines().len() - 1;
+            let end = (start.0 + count - 1).min(last);
+            return on_lines(textarea, op, start.0, end);
+        }
+        Target::Motion(m) => {
+            let (cursor_move, kind) = motion(m);
+            (0..count).for_each(|_| textarea.move_cursor(cursor_move));
+            kind
+        }
+    };
+    let end = textarea.cursor();
+    let (from, to) = (start.min(end), start.max(end));
+    match kind {
+        Kind::Linewise => on_lines(textarea, op, from.0, to.0),
+        Kind::Inclusive => on_chars(textarea, op, from, next_char(textarea, to)),
+        Kind::Exclusive => on_chars(textarea, op, from, exclusive_end(textarea, from, to)),
+    }
+}
+
+/// One past `pos`, kept within its line.
+fn next_char(textarea: &TextArea, pos: Pos) -> Pos {
+    (pos.0, (pos.1 + 1).min(line_len(textarea, pos.0)))
+}
+
+/// Where an exclusive motion's text ends: Vim's rule is that one ending at the start of a
+/// later line ends at the end of the line before, so `dw` on a line's last word keeps the
+/// line break.
+fn exclusive_end(textarea: &TextArea, from: Pos, to: Pos) -> Pos {
+    if to.0 > from.0 && to.1 == 0 {
+        (to.0 - 1, line_len(textarea, to.0 - 1))
+    } else {
+        to
+    }
+}
+
+fn line_len(textarea: &TextArea, row: usize) -> usize {
+    textarea.lines()[row].chars().count()
+}
+
+/// Deletes `count` characters from the cursor on, never past the end of its line.
+fn delete_chars(textarea: &mut TextArea, count: usize) -> Option<Register> {
+    let (row, col) = textarea.cursor();
+    let to = (row, (col + count).min(line_len(textarea, row)));
+    on_chars(textarea, Operator::Delete, (row, col), to)
+}
+
+/// Applies `op` to the characters from `from` up to `to`; `None` when there are none.
+fn on_chars(textarea: &mut TextArea, op: Operator, from: Pos, to: Pos) -> Option<Register> {
+    jump(textarea, from);
+    if from == to {
+        return None;
+    }
+    select(textarea, from, to);
+    match op {
+        Operator::Yank => {
+            textarea.copy();
+            jump(textarea, from);
+        }
+        Operator::Delete | Operator::Change => {
+            textarea.cut();
+        }
+    }
+    Some(Register {
+        text: textarea.yank_text(),
+        linewise: false,
+    })
+}
+
+/// Applies `op` to the whole lines `first` to `last`.
+fn on_lines(textarea: &mut TextArea, op: Operator, first: usize, last: usize) -> Option<Register> {
+    let text = textarea.lines()[first..=last].join("\n");
+    match op {
+        Operator::Yank => jump(textarea, (first, 0)),
+        Operator::Change => {
+            // The lines' text goes; one empty line stays to type in.
+            select(textarea, (first, 0), (last, line_len(textarea, last)));
+            textarea.cut();
+        }
+        Operator::Delete => delete_lines(textarea, first, last),
+    }
+    Some(Register {
+        text,
+        linewise: true,
+    })
+}
+
+/// Deletes the lines `first` to `last` with their line breaks, leaving the cursor at the
+/// start of the line that takes their place.
+fn delete_lines(textarea: &mut TextArea, first: usize, last: usize) {
+    let lines = textarea.lines().len();
+    let (from, to, cursor) = if last + 1 < lines {
+        ((first, 0), (last + 1, 0), first)
+    } else if first > 0 {
+        let above = first - 1;
+        (
+            (above, line_len(textarea, above)),
+            (last, line_len(textarea, last)),
+            above,
+        )
+    } else {
+        ((0, 0), (last, line_len(textarea, last)), 0)
+    };
+    select(textarea, from, to);
+    textarea.cut();
+    jump(textarea, (cursor, 0));
+}
+
+/// Pastes the register `count` times, after the cursor or before it; whole lines go below
+/// or above the cursor's line.
+fn paste(textarea: &mut TextArea, register: &Register, before: bool, count: usize) {
+    let text = vec![register.text.as_str(); count].join(if register.linewise { "\n" } else { "" });
+    match (register.linewise, before) {
+        (true, false) => paste_lines_below(textarea, &text),
+        (true, true) => paste_lines_above(textarea, &text),
+        (false, _) => paste_chars(textarea, &text, before),
+    }
+}
+
+fn paste_lines_below(textarea: &mut TextArea, lines: &str) {
+    let row = textarea.cursor().0;
+    textarea.move_cursor(CursorMove::End);
+    textarea.insert_str(format!("\n{lines}"));
+    jump(textarea, (row + 1, 0));
+}
+
+fn paste_lines_above(textarea: &mut TextArea, lines: &str) {
+    let row = textarea.cursor().0;
+    textarea.move_cursor(CursorMove::Head);
+    textarea.insert_str(format!("{lines}\n"));
+    jump(textarea, (row, 0));
+}
+
+fn paste_chars(textarea: &mut TextArea, text: &str, before: bool) {
+    if text.is_empty() {
+        return;
+    }
+    let (row, col) = textarea.cursor();
+    if !before && col < line_len(textarea, row) {
+        textarea.move_cursor(CursorMove::Forward);
+    }
+    textarea.insert_str(text);
+    // Vim leaves the cursor on the last character pasted.
+    textarea.move_cursor(CursorMove::Back);
+}
+
+/// Selects from `from` up to `to`, leaving the cursor at `to`.
+fn select(textarea: &mut TextArea, from: Pos, to: Pos) {
+    textarea.cancel_selection();
+    jump(textarea, from);
+    textarea.start_selection();
+    jump(textarea, to);
+}
+
+fn jump(textarea: &mut TextArea, (row, col): Pos) {
+    let row = u16::try_from(row).unwrap_or(u16::MAX);
+    let col = u16::try_from(col).unwrap_or(u16::MAX);
+    textarea.move_cursor(CursorMove::Jump(row, col));
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vim::{Mode, Outcome, Vim, handle};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use proptest::prelude::*;
+    use tui_textarea::{CursorMove, TextArea};
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn esc() -> KeyEvent {
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+    }
+
+    /// An editor holding `lines` with the cursor at `cursor`.
+    fn editor(lines: &[&str], cursor: (u16, u16)) -> TextArea<'static> {
+        let mut textarea = TextArea::new(lines.iter().map(|s| s.to_string()).collect());
+        textarea.move_cursor(CursorMove::Jump(cursor.0, cursor.1));
+        textarea
+    }
+
+    /// Presses `keys` in Normal mode, typing what Insert mode passes on; returns the last
+    /// text yanked.
+    fn press(textarea: &mut TextArea, vim: &mut Vim, keys: &str) -> Option<String> {
+        let mut yanked = None;
+        for c in keys.chars() {
+            let event = if c == '\u{1b}' { esc() } else { key(c) };
+            let outcome: Outcome = handle(textarea, vim, event);
+            if outcome.typed {
+                textarea.input(event);
+            }
+            yanked = outcome.yanked.or(yanked);
+        }
+        yanked
+    }
+
+    /// The lines and cursor after `keys` on `lines` from `cursor`.
+    fn after(lines: &[&str], cursor: (u16, u16), keys: &str) -> (Vec<String>, (usize, usize)) {
+        let mut textarea = editor(lines, cursor);
+        press(&mut textarea, &mut Vim::default(), keys);
+        (textarea.lines().to_vec(), textarea.cursor())
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn operators_take_the_text_their_motion_covers() {
+        let line = ["foo bar baz"];
+        for (keys, cursor, want, at) in [
+            ("dw", (0, 4), "foo baz", 4),
+            ("de", (0, 4), "foo  baz", 4),
+            ("db", (0, 4), "bar baz", 0),
+            ("d$", (0, 4), "foo ", 4),
+            ("d0", (0, 4), "bar baz", 0),
+            ("dl", (0, 0), "oo bar baz", 0),
+            ("dh", (0, 4), "foobar baz", 3),
+            ("x", (0, 0), "oo bar baz", 0),
+        ] {
+            assert_eq!(
+                after(&line, cursor, keys),
+                (strings(&[want]), (0, at)),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exclusive_motion_that_ends_on_the_next_line_keeps_the_line_break() {
+        assert_eq!(
+            after(&["foo bar", "baz"], (0, 4), "dw").0,
+            strings(&["foo ", "baz"])
+        );
+        assert_eq!(after(&["ab", "cd"], (1, 0), "dh").0, strings(&["ab", "cd"]));
+        assert_eq!(after(&["ab", "cd"], (0, 2), "x").0, strings(&["ab", "cd"]));
+    }
+
+    #[test]
+    fn dd_deletes_whole_lines_wherever_they_are() {
+        let lines = ["one", "two", "three"];
+        assert_eq!(
+            after(&lines, (1, 1), "dd"),
+            (strings(&["one", "three"]), (1, 0))
+        );
+        assert_eq!(
+            after(&lines, (2, 1), "dd"),
+            (strings(&["one", "two"]), (1, 0))
+        );
+        assert_eq!(after(&["only"], (0, 1), "dd"), (strings(&[""]), (0, 0)));
+        assert_eq!(after(&lines, (0, 0), "dj").0, strings(&["three"]));
+        assert_eq!(after(&lines, (2, 0), "dk").0, strings(&["one"]));
+    }
+
+    #[test]
+    fn change_leaves_insert_mode_where_the_text_was() {
+        let mut textarea = editor(&["foo bar", "baz"], (0, 0));
+        let mut vim = Vim::default();
+        press(&mut textarea, &mut vim, "cwnew");
+        assert_eq!(textarea.lines(), ["new bar", "baz"]);
+        assert_eq!(vim.mode(), Mode::Insert);
+        press(&mut textarea, &mut vim, "\u{1b}jccx");
+        assert_eq!(textarea.lines(), ["new bar", "x"]);
+    }
+
+    #[test]
+    fn a_yank_copies_without_changing_the_text_and_hands_it_out() {
+        let mut textarea = editor(&["foo bar"], (0, 4));
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut textarea, &mut vim, "yw"), Some("bar".into()));
+        assert_eq!(textarea.lines(), ["foo bar"]);
+        assert_eq!(textarea.cursor(), (0, 4));
+        assert_eq!(press(&mut textarea, &mut vim, "0P"), None);
+        assert_eq!(textarea.lines(), ["barfoo bar"]);
+        assert_eq!(textarea.cursor(), (0, 2), "on the last character pasted");
+        assert_eq!(press(&mut textarea, &mut vim, "$p"), None);
+        assert_eq!(textarea.lines(), ["barfoo barbar"]);
+    }
+
+    #[test]
+    fn whole_lines_paste_below_or_above() {
+        let mut textarea = editor(&["one", "two"], (0, 1));
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut textarea, &mut vim, "yy"), Some("one".into()));
+        press(&mut textarea, &mut vim, "jp");
+        assert_eq!(textarea.lines(), ["one", "two", "one"]);
+        assert_eq!(textarea.cursor(), (2, 0));
+        press(&mut textarea, &mut vim, "ggP");
+        assert_eq!(textarea.lines(), ["one", "two", "one", "one"]);
+        assert_eq!(
+            textarea.cursor(),
+            (2, 0),
+            "gg is not a motion yet: P went above"
+        );
+    }
+
+    #[test]
+    fn nothing_to_take_leaves_the_register_as_it_was() {
+        let mut textarea = editor(&["ab", ""], (0, 0));
+        let mut vim = Vim::default();
+        assert_eq!(press(&mut textarea, &mut vim, "yl"), Some("a".into()));
+        assert_eq!(press(&mut textarea, &mut vim, "jx"), None);
+        press(&mut textarea, &mut vim, "p");
+        assert_eq!(textarea.lines(), ["ab", "a"]);
+        let mut empty = editor(&["ab"], (0, 0));
+        press(&mut empty, &mut Vim::default(), "p");
+        assert_eq!(empty.lines(), ["ab"], "an empty register pastes nothing");
+    }
+
+    fn text() -> impl Strategy<Value = Vec<String>> {
+        prop::collection::vec("[ab .]{0,6}", 1..5)
+    }
+
+    fn cursor() -> impl Strategy<Value = (u16, u16)> {
+        (0u16..5, 0u16..7)
+    }
+
+    /// An operator's target: a motion key, or `=` for the operator doubled.
+    fn target() -> impl Strategy<Value = char> {
+        prop::sample::select(vec!['h', 'j', 'k', 'l', 'w', 'b', 'e', '0', '$', '='])
+    }
+
+    /// The keys that apply `op` to `target`.
+    fn operation(op: char, target: char) -> String {
+        match target {
+            '=' => format!("{op}{op}"),
+            motion => format!("{op}{motion}"),
+        }
+    }
+
+    fn lines_of(text: &[String]) -> Vec<&str> {
+        text.iter().map(String::as_str).collect()
+    }
+
+    proptest! {
+        /// Undo takes back any delete or change whole.
+        #[test]
+        fn undo_takes_back_any_operation(
+            text in text(),
+            at in cursor(),
+            op in prop::sample::select(vec!['d', 'c', 'y']),
+            target in target(),
+        ) {
+            let op = operation(op, target);
+            let mut textarea = editor(&lines_of(&text), at);
+            let mut vim = Vim::default();
+            press(&mut textarea, &mut vim, &op);
+            if vim.mode() == Mode::Insert {
+                press(&mut textarea, &mut vim, "\u{1b}");
+            }
+            if !op.starts_with('y') {
+                press(&mut textarea, &mut vim, "u");
+            }
+            prop_assert_eq!(textarea.lines(), &text[..]);
+        }
+
+        /// Deleting characters, then pasting them before the cursor, gives the text back.
+        #[test]
+        fn a_charwise_delete_pasted_back_restores_the_text(
+            text in text(),
+            at in cursor(),
+            motion in prop::sample::select(vec!['h', 'l', 'w', 'b', 'e', '0', '$']),
+        ) {
+            let mut textarea = editor(&lines_of(&text), at);
+            let mut vim = Vim::default();
+            if press(&mut textarea, &mut vim, &format!("d{motion}")).is_some() {
+                press(&mut textarea, &mut vim, "P");
+            }
+            prop_assert_eq!(textarea.lines(), &text[..]);
+        }
+
+        /// A yank changes no text and takes what the same delete would.
+        #[test]
+        fn a_yank_takes_what_a_delete_would(text in text(), at in cursor(), target in target()) {
+            let mut yanking = editor(&lines_of(&text), at);
+            let yanked = press(&mut yanking, &mut Vim::default(), &operation('y', target));
+            prop_assert_eq!(yanking.lines(), &text[..]);
+            let mut deleting = editor(&lines_of(&text), at);
+            let deleted = press(&mut deleting, &mut Vim::default(), &operation('d', target));
+            prop_assert_eq!(yanked, deleted);
+        }
+    }
+}

@@ -142,6 +142,15 @@ fn zen_mode_block(title: &'static str, theme: &Theme) -> Block<'static> {
         .border_style(theme.fg(theme.editor))
 }
 
+/// `block` with Vim's mode at its bottom right, on the focused editor while Vim is on.
+fn vim_label<'b>(block: Block<'b>, app: &App, editor: Focus) -> Block<'b> {
+    if app.vim_emulation_active && app.focus == editor {
+        block.title_bottom(Line::from(format!(" {} ", app.vim.label())).right_aligned())
+    } else {
+        block
+    }
+}
+
 fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
     // Take up 80% of the screen
     let area = centered_rect(80, 80, f.area());
@@ -150,7 +159,8 @@ fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
     match app.focus {
         Focus::ParamsEditor => {
             let block = zen_mode_block(" 📝 Params [ZEN MODE] (F2 to shrink) ", &app.theme);
-            app.params_input.set_block(block);
+            app.params_input
+                .set_block(vim_label(block, app, Focus::ParamsEditor));
             f.render_widget(&app.params_input, area);
         }
         Focus::HeadersEditor => {
@@ -158,7 +168,8 @@ fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
                 " 📝 Headers [ZEN MODE] (F2 to shrink, F3 to Format JSON) ",
                 &app.theme,
             );
-            app.headers_input.set_block(block);
+            app.headers_input
+                .set_block(vim_label(block, app, Focus::HeadersEditor));
             f.render_widget(&app.headers_input, area);
         }
         Focus::BodyEditor => {
@@ -166,7 +177,8 @@ fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
                 " 📝 Body [ZEN MODE] (F2 to shrink, F3 to Format JSON) ",
                 &app.theme,
             );
-            app.body_input.set_block(block);
+            app.body_input
+                .set_block(vim_label(block, app, Focus::BodyEditor));
             f.render_widget(&app.body_input, area);
         }
         _ => {
@@ -653,35 +665,35 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
         .split(chunks[1]);
 
     let params_style = focus_style(app, Focus::ParamsEditor);
-    app.params_input.set_block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(params_style)
-            .title(" Params (Format: `name=value`) "),
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(params_style)
+        .title(" Params (Format: `name=value`) ");
+    app.params_input
+        .set_block(vim_label(block, app, Focus::ParamsEditor));
     f.render_widget(&app.params_input, editors[0]);
 
     let headers_style = focus_style(app, Focus::HeadersEditor);
 
-    app.headers_input.set_block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(headers_style)
-            .title(" Headers (Format: `Key: Value`) "),
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(headers_style)
+        .title(" Headers (Format: `Key: Value`) ");
+    app.headers_input
+        .set_block(vim_label(block, app, Focus::HeadersEditor));
     f.render_widget(&app.headers_input, editors[1]);
 
     let body_style = focus_style(app, Focus::BodyEditor);
 
-    app.body_input.set_block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(body_style)
-            .title(format!(
-                " Body ({:?}) - Press 'Tab' to switch focus ",
-                req.body.body_type
-            )),
-    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(body_style)
+        .title(format!(
+            " Body ({:?}) - Press 'Tab' to switch focus ",
+            req.body.body_type
+        ));
+    app.body_input
+        .set_block(vim_label(block, app, Focus::BodyEditor));
 
     f.render_widget(&app.body_input, chunks[2]);
 
@@ -778,6 +790,21 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_focused_editor_shows_vims_mode_while_vim_is_on() {
+        let mut app = sample_app();
+        app.focus = Focus::BodyEditor;
+        assert!(!draw(&mut app).contains(" NORMAL "));
+        app.vim_emulation_active = true;
+        let screen = draw(&mut app);
+        assert_eq!(screen.matches(" NORMAL ").count(), 1, "{screen}");
+        app.zoom_editor_open = true;
+        assert_eq!(draw(&mut app).matches(" NORMAL ").count(), 2, "zoomed too");
+        app.zoom_editor_open = false;
+        app.focus = Focus::Sidebar;
+        assert!(!draw(&mut app).contains(" NORMAL "));
     }
 
     #[test]
