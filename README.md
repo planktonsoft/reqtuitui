@@ -7,6 +7,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Interactive TUI:** Fast, keyboard-driven interface for crafting and sending HTTP requests.
 - **cURL Support:** Import and parse cURL commands directly into the UI, and copy any request back out as a cURL command.
 - **JSON Support:** Built-in JSON formatting and request bodies.
+- **Themes:** Dark and light built in, your own as TOML files, and `NO_COLOR` respected. See [Themes](#themes).
 - **Zen Mode:** Full-screen zoom for Headers and Body editors to focus on editing.
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
@@ -314,6 +315,20 @@ Run it in the directory you start reqtuitui in. It writes into `./http`:
 - Nothing is overwritten: if the folder or an environment name is already taken, or two environment exports share a name, nothing is written. Collection v2.1 only (in Postman: *Export* → *Collection v2.1*).
 
 It then prints what it imported and every item it left out or changed, so nothing goes missing without a word: scripts (`pm.*` can't run here), form-data and file bodies, other auth types (OAuth 2, AWS, Digest...), methods a `.http` file can't send, disabled headers, parameters and variables, saved example responses, dynamic variables like `{{$guid}}`, and a literal password or token now written in a `.http` file (move it to a private env variable).
+
+### Themes
+
+Colours come from a theme. `dark` (the default) and `light` are built in; choose one in `config.toml` in reqtuitui's config folder (`~/.config/reqtuitui/` on Linux, `~/Library/Application Support/reqtuitui/` on macOS):
+
+```toml
+theme = "light"
+```
+
+`REQTUITUI_THEME=light reqtuitui` picks a theme for one run, over the file.
+
+To make your own, copy [`themes/dark.toml`](themes/dark.toml) to `themes/<name>.toml` in the config folder, change its colours, and set `theme = "<name>"`. Each colour is one of the terminal's 16 colour names (`yellow`, `light-blue`, `dark-gray`, ...), `"#rrggbb"`, or a 256-colour number. A `#rrggbb` colour is shown as the nearest of the 256 colours unless `COLORTERM` is `truecolor` or `24bit`.
+
+With `NO_COLOR` set, reqtuitui draws no colours; the focused pane shows in bold and the unchecked-certificates warning in reverse. An unknown theme, a broken theme file, or an unknown setting stops the app at startup with the reason.
 
 ### Cookie Jar Management
 

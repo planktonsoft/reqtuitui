@@ -4,7 +4,7 @@ use std::rc::Rc;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
 };
@@ -15,6 +15,7 @@ use crate::formatter::format_json_response;
 use crate::json_filter::{Filter, FilterError};
 use crate::json_tree::JsonTree;
 use crate::models::ApiResponse;
+use crate::theme::Theme;
 
 pub struct ResponseViewer {
     /// The first wrapped row shown. Key handlers move it freely; `render` clamps it to the
@@ -36,6 +37,8 @@ pub struct ResponseViewer {
     filter_line: Option<Input>,
     /// What the response handlers reported for the response shown, one row each.
     handler_report: Vec<String>,
+    /// The colours it is drawn in.
+    theme: Theme,
 }
 
 /// A filter's matches in one body; `matches` is `None` if the body is not JSON.
@@ -107,18 +110,18 @@ struct TreeBody {
 
 impl TreeBody {
     /// `body` as a tree, or `None` if it is not JSON.
-    fn parse(body: &str) -> Option<Self> {
+    fn parse(body: &str, theme: &Theme) -> Option<Self> {
         let value = serde_json::from_str(body).ok()?;
         let tree = JsonTree::new(value);
         Some(Self {
-            text: Text::from(tree.lines()),
+            text: Text::from(tree.lines(theme)),
             tree,
             rows: None,
         })
     }
 
-    fn refold(&mut self) {
-        self.text = Text::from(self.tree.lines());
+    fn refold(&mut self, theme: &Theme) {
+        self.text = Text::from(self.tree.lines(theme));
         self.rows = None;
     }
 
@@ -202,12 +205,13 @@ fn highlight_cached<'c>(
     cache: &'c mut Option<Highlighted>,
     body: &str,
     width: u16,
+    theme: &Theme,
 ) -> (&'c Text<'static>, &'c RowIndex) {
     if cache.as_ref().is_some_and(|cached| cached.body != body) {
         *cache = None;
     }
     let cached = cache.get_or_insert_with(|| {
-        let text = format_json_response(body);
+        let text = format_json_response(body, theme);
         let rows = RowIndex::new(&text, width);
         Highlighted {
             body: body.to_string(),
@@ -242,6 +246,7 @@ fn head_lines(
     is_loading: bool,
     response: Option<&ApiResponse>,
     report: &[String],
+    theme: &Theme,
 ) -> Vec<Line<'static>> {
     match (is_loading, response) {
         (true, _) => vec![Line::raw("Sending request...")],
@@ -259,7 +264,7 @@ fn head_lines(
             lines.extend(
                 resp.headers
                     .iter()
-                    .map(|(name, value)| header_line(name, value)),
+                    .map(|(name, value)| header_line(name, value, theme)),
             );
             lines.push(Line::raw(""));
             lines
@@ -294,9 +299,9 @@ fn size_label(bytes: usize) -> String {
 }
 
 /// One response header, its name highlighted so names and values are easy to tell apart.
-fn header_line(name: &str, value: &str) -> Line<'static> {
+fn header_line(name: &str, value: &str, theme: &Theme) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{name}:"), Style::new().fg(Color::LightBlue)),
+        Span::styled(format!("{name}:"), theme.fg(theme.json_key)),
         Span::raw(format!(" {value}")),
     ])
 }
@@ -367,10 +372,10 @@ fn follow(
     scroll_to_show(scroll, top, bottom, height)
 }
 
-/// Yellow for the pane that takes keys, as for the other panes.
-fn border_style(focused: bool) -> Style {
+/// The focus style for the pane that takes keys, as for the other panes.
+fn border_style(focused: bool, theme: &Theme) -> Style {
     match focused {
-        true => Style::default().fg(Color::Yellow),
+        true => theme.focused(),
         false => Style::default(),
     }
 }
@@ -458,7 +463,15 @@ impl ResponseViewer {
             filtered: None,
             filter_line: None,
             handler_report: vec![],
+            theme: Theme::default(),
         }
+    }
+
+    /// Draws from now on in `theme`'s colours, dropping what was coloured in the old ones.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.highlighted = None;
+        self.tree = None;
     }
 
     /// Shows `rows`, the response handlers' report, under the response's time line, until
@@ -497,12 +510,13 @@ impl ResponseViewer {
     /// Folds or unfolds the selected container in the tree; returns whether anything changed.
     pub fn toggle_fold(&mut self) -> bool {
         let in_tree_view = self.view == View::Tree;
+        let theme = self.theme.clone();
         let Some(tree) = self.parsed_tree().filter(|_| in_tree_view) else {
             return false;
         };
         let changed = tree.tree.toggle_fold();
         if changed {
-            tree.refold();
+            tree.refold(&theme);
             self.follow_selection = true;
         }
         changed
@@ -594,7 +608,7 @@ impl ResponseViewer {
         if self.tree.as_ref().is_none_or(|parsed| parsed.body != body) {
             self.tree = Some(Parsed {
                 body: body.to_string(),
-                tree: TreeBody::parse(body),
+                tree: TreeBody::parse(body, &self.theme),
             });
         }
         self.parsed_tree()
@@ -659,12 +673,17 @@ impl ResponseViewer {
         let block = Block::default()
             .title(title(view, focused, note))
             .borders(Borders::ALL)
-            .border_style(border_style(focused));
+            .border_style(border_style(focused, &self.theme));
         let inner = block.inner(area);
         f.render_widget(block, area);
         let inner = self.render_filter_line(f, inner, focused);
 
-        let head = head_lines(is_loading, active_response, &self.handler_report);
+        let head = head_lines(
+            is_loading,
+            active_response,
+            &self.handler_report,
+            &self.theme,
+        );
         let head_rows: usize = head
             .iter()
             .map(|l| wrapped_rows(l.clone(), inner.width))
@@ -676,7 +695,12 @@ impl ResponseViewer {
                 (Some(tree.at_width(inner.width)), Some(selected))
             }
             (_, _, Some(body)) => (
-                Some(highlight_cached(&mut self.highlighted, body, inner.width)),
+                Some(highlight_cached(
+                    &mut self.highlighted,
+                    body,
+                    inner.width,
+                    &self.theme,
+                )),
                 None,
             ),
             _ => (None, None),
@@ -717,6 +741,7 @@ impl ResponseViewer {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use ratatui::style::Color;
 
     #[test]
     fn the_handlers_report_follows_the_time_line() {
@@ -728,7 +753,7 @@ mod tests {
             url: String::new(),
         };
         let rows = |report: &[String]| -> Vec<String> {
-            head_lines(false, Some(&resp), report)
+            head_lines(false, Some(&resp), report, &Theme::default())
                 .iter()
                 .map(ToString::to_string)
                 .collect()
@@ -1560,8 +1585,8 @@ mod tests {
         ) {
             let mut cache = None;
             for body in &bodies {
-                let cached = highlight_cached(&mut cache, body, 40).0.clone();
-                prop_assert_eq!(cached, format_json_response(body));
+                let cached = highlight_cached(&mut cache, body, 40, &Theme::default()).0.clone();
+                prop_assert_eq!(cached, format_json_response(body, &Theme::default()));
             }
         }
     }
@@ -1637,11 +1662,11 @@ mod tests {
                 Text::raw("Sending request...")
             } else if let Some(resp) = active_response {
                 // Run the body through our syntax highlighter
-                let mut text = format_json_response(&resp.body);
+                let mut text = format_json_response(&resp.body, &Theme::default());
 
                 // What goes above the body is `head_lines`' choice, not drawing; only the
                 // drawing is under test here, so the spec takes the same lines.
-                let meta = head_lines(false, Some(resp), &[]);
+                let meta = head_lines(false, Some(resp), &[], &Theme::default());
                 text.lines.splice(0..0, meta);
 
                 text

@@ -174,6 +174,8 @@ pub struct App<'a> {
 
     /// The auth popup, when open.
     pub auth_form: Option<AuthForm>,
+    /// The colours the UI is drawn in, chosen at startup.
+    pub theme: crate::theme::Theme,
 
     // --- Tree State ---
     pub root_collection: Collection,
@@ -214,6 +216,12 @@ pub struct App<'a> {
 }
 
 impl<'a> App<'a> {
+    /// Draws the UI in `theme`'s colours.
+    pub fn set_theme(&mut self, theme: crate::theme::Theme) {
+        self.response_viewer.set_theme(theme.clone());
+        self.theme = theme;
+    }
+
     pub fn new(root_collection: Collection, initial_envs: Vec<Environment>) -> Self {
         let mut app = Self {
             root_collection,
@@ -239,6 +247,7 @@ impl<'a> App<'a> {
             pending_delete: None,
             history_list: None,
             auth_form: None,
+            theme: crate::theme::Theme::default(),
             new_env_popup_open: false,
             new_env_input: Input::default(),
             env_var_popup_open: false,
