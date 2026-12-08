@@ -94,7 +94,7 @@ Rough size: comparable to `reqtuitui send` (#40). Most of the request side alrea
 
 ## 4. Next steps
 
-1. Issue: `reqtuitui export oha`, with the README CI recipe below and a test that the exported flags round-trip through the curl import's word splitter.
+1. [#96](https://github.com/planktonsoft/reqtuitui/issues/96): `reqtuitui export oha`, with the README CI recipe below and a test that the exported flags round-trip through the curl import's word splitter.
 2. After it ships, ask the team whether the recipe was enough. Open the `reqtuitui load` issue only if it was not.
 
 ```bash
