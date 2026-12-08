@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Query parameters (#49): a **Params** pane beside Headers shows the URL's query as `name=value` lines, decoded, in order and with repeated names kept, and writes edits back into the URL percent-encoded, leaving `{{variables}}` as they are. Editing either side updates the other.
 - Send from any pane (#47): **`Ctrl+Enter`** or **`F5`** sends the selected request from the URL bar, the editors or the response pane, with the edits not yet saved. `Ctrl+Enter` needs a terminal with the kitty keyboard protocol, which reqtuitui turns on where it is supported; `F5` works everywhere.
 - Key help (#43): **`F1`** anywhere, or **`?`** in the sidebar and the response pane, lists the keys of the pane or popup you are in. Every key binding now lives in one table, which both handles the keys and writes the help.
 - `reqtuitui export oha <file>#<name> [--env name]` prints the oha command that sends one request of a `.http` file, with its variables, captures, auth and cookies filled in after sending the requests it reads from, for a smoke-load step in CI (#96). The README shows a recipe that fails the step on p95 latency, success rate and 5xx answers.
@@ -31,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A header the editor could not read, or a second copy of a header, was dropped without a word, so the request went out without it (#33).
 - Two spellings of one header (`Accept`, `accept`) are both sent; before, one replaced the other at random.
 - A `Set-Cookie` the cookie rules refuse is reported in the status line instead of disappearing.
+
+### Removed
+- The `query_params` field of a request, which was never filled or sent; the URL holds the query (#49). Requests saved with it still load.
 
 ## [0.5.0] - 2026-12-04
 

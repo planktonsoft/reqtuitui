@@ -149,6 +149,11 @@ fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
     f.render_widget(Clear, area);
 
     match app.focus {
+        Focus::ParamsEditor => {
+            let block = zen_mode_block(" 📝 Params [ZEN MODE] (F2 to shrink) ", &app.theme);
+            app.params_input.set_block(block);
+            f.render_widget(&app.params_input, area);
+        }
         Focus::HeadersEditor => {
             let block = zen_mode_block(
                 " 📝 Headers [ZEN MODE] (F2 to shrink, F3 to Format JSON) ",
@@ -604,14 +609,14 @@ fn focus_style(app: &App, pane: Focus) -> Style {
     }
 }
 
-/// The URL bar, headers and body editors, and the response of the selected request.
+/// The URL bar, params, headers and body editors, and the response of the selected request.
 fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &str, area: Rect) {
     // --- RENDER REQUEST UI ---
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),      // URL Bar
-            Constraint::Length(6),      // Headers Editor (Fixed height)
+            Constraint::Length(6),      // Params and Headers Editors (Fixed height)
             Constraint::Min(6),         // Body Editor (takes at least 10 lines)
             Constraint::Percentage(45), // Response (takes remaining bottom half)
         ])
@@ -642,6 +647,21 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
         });
     }
 
+    // Params beside headers, so the query editor takes no height from the body or response.
+    let editors = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[1]);
+
+    let params_style = focus_style(app, Focus::ParamsEditor);
+    app.params_input.set_block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(params_style)
+            .title(" Params (Format: `name=value`) "),
+    );
+    f.render_widget(&app.params_input, editors[0]);
+
     let headers_style = focus_style(app, Focus::HeadersEditor);
 
     app.headers_input.set_block(
@@ -650,7 +670,7 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
             .border_style(headers_style)
             .title(" Headers (Format: `Key: Value`) "),
     );
-    f.render_widget(&app.headers_input, chunks[1]);
+    f.render_widget(&app.headers_input, editors[1]);
 
     let body_style = focus_style(app, Focus::BodyEditor);
 
@@ -723,7 +743,6 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
             response_handlers: vec![],
-            query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::RawJson,
                 content: Some("{}".to_string()),
@@ -834,6 +853,7 @@ mod tests {
         app.status_message = Some("ready".to_string());
         for focus in [
             Focus::UrlBar,
+            Focus::ParamsEditor,
             Focus::HeadersEditor,
             Focus::BodyEditor,
             Focus::Sidebar,
@@ -841,6 +861,7 @@ mod tests {
             app.focus = focus;
             let screen = draw(&mut app);
             assert!(screen.contains("[GET] List users"), "{screen}");
+            assert!(screen.contains("Params (Format"), "{screen}");
             assert!(screen.contains("Headers (Format"), "{screen}");
             assert!(screen.contains("Body (RawJson)"), "{screen}");
             assert!(screen.contains("ready"), "{screen}");
@@ -1001,6 +1022,31 @@ mod tests {
             open(&mut app);
             assert_ne!(draw(&mut app), base, "a popup should change the screen");
         }
+    }
+
+    #[test]
+    fn the_zoomed_params_editor_shows_its_lines() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = sample_app();
+        app.focus = Focus::ParamsEditor;
+        app.params_input = tui_textarea::TextArea::from(["page=2"]);
+        app.zoom_editor_open = true;
+
+        terminal
+            .draw(|f| render_zoomed_editor(f, &mut app))
+            .unwrap();
+
+        assert!(app.zoom_editor_open);
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Params [ZEN MODE]"), "{screen}");
+        assert!(screen.contains("page=2"), "{screen}");
     }
 
     #[test]

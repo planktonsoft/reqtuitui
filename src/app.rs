@@ -105,6 +105,8 @@ pub struct VisibleNode {
 pub enum Focus {
     Sidebar,
     UrlBar,
+    /// The query parameters, one `name=value` line each, kept in step with the URL.
+    ParamsEditor,
     HeadersEditor,
     BodyEditor,
     /// The response pane, where keys move and fold the JSON tree.
@@ -150,6 +152,7 @@ pub struct App<'a> {
     pub current_screen: CurrentScreen,
     pub focus: Focus,
     pub url_input: Input,
+    pub params_input: TextArea<'a>,
     pub headers_input: TextArea<'a>,
     pub body_input: TextArea<'a>,
     pub active_response: Option<ApiResponse>,
@@ -240,6 +243,7 @@ impl<'a> App<'a> {
             current_screen: CurrentScreen::Sidebar,
             focus: Focus::Sidebar,
             url_input: Input::default(),
+            params_input: tui_textarea::TextArea::default(),
             headers_input: tui_textarea::TextArea::default(),
             body_input: tui_textarea::TextArea::default(),
             active_response: None,
@@ -303,6 +307,7 @@ impl<'a> App<'a> {
             // We only update text areas if the user is highlighting a Request
             if let NodeType::Request(req) = &active_node.node_type {
                 self.url_input = tui_input::Input::default().with_value(req.url.clone());
+                self.params_input = tui_textarea::TextArea::new(crate::query::lines(&req.url));
 
                 let header_lines: Vec<String> = req
                     .headers
@@ -317,6 +322,7 @@ impl<'a> App<'a> {
             } else {
                 // If they highligh a folder, we can clear the inputs to avoid confusion
                 self.url_input = tui_input::Input::default();
+                self.params_input = tui_textarea::TextArea::default();
                 self.headers_input = tui_textarea::TextArea::default();
                 self.body_input = tui_textarea::TextArea::default();
             }
@@ -648,7 +654,6 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::new(),
             response_handlers: vec![],
-            query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,

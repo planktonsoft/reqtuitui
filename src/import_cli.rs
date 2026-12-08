@@ -468,7 +468,6 @@ mod tests {
                         url: "http://old/".into(),
                         method: crate::models::HttpMethod::GET,
                         headers: Default::default(),
-                        query_params: Default::default(),
                         body: RequestBody {
                             body_type: BodyType::None,
                             content: None,
