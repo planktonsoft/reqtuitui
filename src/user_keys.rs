@@ -419,6 +419,10 @@ mod tests {
                     KeyModifiers::CONTROL | KeyModifiers::ALT,
                 ),
             ),
+            (
+                "ctrl+ctrl+s",
+                key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            ),
             ("space", key(KeyCode::Char(' '), none)),
             ("Enter", key(KeyCode::Enter, none)),
             ("ctrl+enter", key(KeyCode::Enter, KeyModifiers::CONTROL)),
