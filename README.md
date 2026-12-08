@@ -87,6 +87,7 @@ When the sidebar is focused:
 - **`Down` / `j`**: Move selection down
 - **`Enter`**: Toggle folder expansion or execute the selected request
 - **`e`**: Edit the URL of the selected request
+- **`/`**: Search the requests by method, name and URL. Each word you type keeps the requests that have its letters in order, ignoring case (`gusr` finds `GET /users`); the found requests show under their folders, opened, and the first is selected. **`Up`/`Down`** move, **`Enter`** goes to the selected request in the whole tree with its folders opened, and **`Esc`** brings back the tree and the row as they were.
 - **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
 - **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, and **`Esc`** closes it. See [Request history](#request-history).
 - **`a`**: Set the auth of the selected request, or of every request in the selected folder: none, a Bearer token, Basic (user and password) or OAuth2 client credentials. **`Up`/`Down`** move between the type and its fields, **`Left`/`Right`** change the type, **`Enter`** sets it, **`Esc`** cancels. See [Auth](#auth).
@@ -376,7 +377,7 @@ rename = ["f6"]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor`, `response`, `filter_line`, and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor`, `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 

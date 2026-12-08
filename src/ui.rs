@@ -505,14 +505,50 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
         Style::default()
     };
 
+    let title = match app.search_query() {
+        Some(_) => format!(" Collections: {} found ", found_requests(&visible_nodes)),
+        None => " Collections ".to_string(),
+    };
     let list = List::new(items).block(
         Block::default()
-            .title(" Collections ")
+            .title(title)
             .borders(Borders::ALL)
             .border_style(style),
     );
 
-    f.render_widget(list, area);
+    match &app.tree_search {
+        Some(search) => {
+            // The search line sits under the list, inside the sidebar's width.
+            let [list_area, line_area] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(area);
+            f.render_widget(list, list_area);
+            render_search_line(f, app, &search.query, line_area);
+        }
+        None => f.render_widget(list, area),
+    }
+}
+
+/// How many of `nodes` are requests.
+fn found_requests(nodes: &[crate::app::VisibleNode]) -> usize {
+    nodes
+        .iter()
+        .filter(|node| matches!(node.node_type, NodeType::Request(_)))
+        .count()
+}
+
+/// The sidebar's search line, with the cursor in it.
+fn render_search_line(f: &mut Frame, app: &App, query: &tui_input::Input, area: Rect) {
+    let line = Paragraph::new(query.value()).block(
+        Block::default()
+            .title(" Search: Enter go, Esc back ")
+            .borders(Borders::ALL)
+            .border_style(app.theme.focused()),
+    );
+    f.render_widget(line, area);
+    f.set_cursor_position(Position {
+        x: area.x + 1 + query.visual_cursor() as u16,
+        y: area.y + 1,
+    });
 }
 
 fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
@@ -759,6 +795,46 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_sidebar_search_shows_its_query_the_found_count_and_the_cursor() {
+        use crate::app::TreeSearch;
+        let mut app = sample_app();
+        let screen = draw(&mut app);
+        assert!(screen.contains(" Collections "));
+        assert!(!screen.contains("Search"));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        app.tree_search = Some(TreeSearch {
+            query: tui_input::Input::new("users".into()),
+            previous: 0,
+        });
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen = draw(&mut app);
+        assert!(screen.contains(" Collections: 1 found "), "{screen}");
+        assert!(screen.contains(" Search: Enter go, Esc back "), "{screen}");
+        let rows: Vec<&str> = screen.lines().collect();
+        let at = rows
+            .iter()
+            .position(|row| row.contains("│users"))
+            .expect("the query is drawn");
+        assert!(
+            rows[at - 1].contains(" Search: "),
+            "the line has its own box"
+        );
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!(cursor.y as usize, at);
+        let x = rows[at].chars().position(|c| c == 'u').unwrap();
+        assert_eq!(cursor.x as usize, x + "users".len());
+
+        app.tree_search = Some(TreeSearch::default());
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains(" Collections "),
+            "a blank query finds nothing yet"
+        );
+        assert!(screen.contains("Admin"));
     }
 
     #[test]

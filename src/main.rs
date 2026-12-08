@@ -35,6 +35,7 @@ mod storage;
 #[cfg(test)]
 mod test_support;
 mod theme;
+mod tree_search;
 mod ui;
 mod user_keys;
 mod variables;
