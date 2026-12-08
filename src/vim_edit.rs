@@ -7,14 +7,14 @@ use crate::line_search::Pos;
 use crate::vim::{Command, Entry, Motion, Operator, Target};
 use tui_textarea::{CursorMove, TextArea};
 
-/// The text the last delete, change or yank took, and whether it was whole lines.
+/// The text the last delete, change or yank took, as characters or whole lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Register {
     pub text: String,
     pub linewise: bool,
 }
 
-/// What editing keeps between keys: the register, and what Visual mode is selecting.
+/// What editing keeps between keys: the register, the Visual selection, the search.
 #[derive(Debug, Clone, Default)]
 pub struct Buffer {
     register: Register,

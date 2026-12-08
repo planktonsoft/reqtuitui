@@ -173,8 +173,8 @@ pub fn transition(mode: Mode, trigger: Trigger) -> Option<Mode> {
 /// without end.
 const MAX_COUNT: usize = 9_999;
 
-/// The grammar's state: the mode, and what is pending: a count, an operator waiting for its
-/// motion with the count typed before it, and a `g` waiting for its second key.
+/// The grammar's state: the mode with whatever is pending (a count, an operator waiting for
+/// its motion, a `g` waiting for its second key).
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 pub struct Keys {
     pub mode: Mode,
@@ -518,7 +518,7 @@ fn operate(keys: Keys, op: Operator, target: Target, count: usize) -> (Keys, Com
     (keys, Command::Operate(op, target, count))
 }
 
-/// Vim's state in an editor: the grammar's and the editing's.
+/// Vim's state in an editor.
 #[derive(Debug, Clone, Default)]
 pub struct Vim {
     pub keys: Keys,
