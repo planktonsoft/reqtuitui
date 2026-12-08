@@ -214,6 +214,7 @@ mod tests {
             body: r#"{"token":"t-1","user":{"id":7,"roles":["a","b"]}}"#.into(),
             duration_ms: 1,
             url: "http://h/login".into(),
+            raw: None,
         }
     }
 

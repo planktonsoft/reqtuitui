@@ -440,7 +440,7 @@ impl HttpManager {
 
         // An unreadable body is an error, not a placeholder body that would look
         // like the server sent it.
-        let body_text = response.text().await.map_err(|e| {
+        let bytes = response.bytes().await.map_err(|e| {
             error(
                 RequestStage::ReadBody {
                     status: status_code,
@@ -448,13 +448,16 @@ impl HttpManager {
                 e.into(),
             )
         })?;
+        let content_type = crate::models::content_type(&headers);
+        let (body, raw) = crate::body_text::decode(bytes.to_vec(), content_type);
 
         Ok(ApiResponse {
             status_code,
             headers,
-            body: body_text,
+            body,
             duration_ms,
             url: final_url,
+            raw,
         })
     }
 }
@@ -1048,6 +1051,64 @@ mod tests {
             err.to_string()
                 .starts_with(&format!("read body of GET {url} (status 200): "))
         );
+    }
+
+    /// A server that answers one request with `head` and then `body`'s bytes.
+    async fn answering(head: &'static str, body: &'static [u8]) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let request_bytes = socket.read(&mut buf).await.unwrap();
+            assert!(request_bytes > 0, "client sent no request");
+            let head = format!("{head}\r\nContent-Length: {}\r\n\r\n", body.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_binary_body_keeps_its_bytes_and_a_charset_decodes_the_text() {
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x00, 0xFF];
+        // The head, the body sent, the text shown, and the bytes kept beside it.
+        type Case = (
+            &'static str,
+            &'static [u8],
+            &'static str,
+            Option<&'static [u8]>,
+        );
+        let cases: [Case; 3] = [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png",
+                png,
+                "\u{FFFD}PNG\u{0}\u{FFFD}",
+                Some(png),
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=iso-8859-1",
+                b"caf\xE9",
+                "café",
+                Some(b"caf\xE9"),
+            ),
+            ("HTTP/1.1 200 OK", "café".as_bytes(), "café", None),
+        ];
+        for (head, body, text, raw) in cases {
+            let addr = answering(head, body).await;
+            let response = HttpManager::new()
+                .unwrap()
+                .execute(
+                    get_request(format!("http://{addr}/")),
+                    None,
+                    &CookieJar::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.body, text, "{head}");
+            assert_eq!(response.raw.as_deref(), raw, "{head}");
+            assert_eq!(response.bytes(), body, "{head}");
+        }
     }
 
     /// A server for OAuth2 tests: `POST /token` answers `token_status` with

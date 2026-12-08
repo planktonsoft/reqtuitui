@@ -463,6 +463,7 @@ mod tests {
                     body: r#"{"token":"t-1"}"#.into(),
                     duration_ms: 1,
                     url: "http://h/".into(),
+                    raw: None,
                 })
             })
         }

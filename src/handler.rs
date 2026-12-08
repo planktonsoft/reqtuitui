@@ -311,6 +311,7 @@ mod tests {
             body: body.into(),
             duration_ms: 1,
             url: "http://h/".into(),
+            raw: None,
         }
     }
 

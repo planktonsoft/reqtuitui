@@ -235,6 +235,7 @@ mod tests {
                     body: r#"{"token":"t-1"}"#.into(),
                     duration_ms: 3,
                     url: req.url.clone(),
+                    raw: None,
                 })
             })
         }

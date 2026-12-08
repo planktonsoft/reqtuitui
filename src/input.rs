@@ -5,6 +5,7 @@
 //! (`shell.rs`) carries those out and hands each result back to [`after`], which records it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use tui_input::backend::crossterm::EventHandler;
@@ -29,6 +30,8 @@ use crate::models::{
 };
 use crate::query;
 use crate::response_viewer::{FilterChange, ViewSwitch};
+use crate::save_name;
+use crate::save_response::{self, Event as SaveEvent, SaveForm, Stage};
 use crate::variables;
 use crate::vim::{self, apply_vim_style};
 
@@ -79,6 +82,14 @@ pub enum Io {
         response: Box<ApiResponse>,
         globals: BTreeMap<String, String>,
     },
+    /// Write `bytes` to the file at `path` (a leading `~/` is the home folder; a relative
+    /// path is from the folder reqtuitui started in). A file already there is replaced only
+    /// when `replace` is set; otherwise it is left alone and the result is [`Output::Exists`].
+    WriteFile {
+        path: String,
+        bytes: Arc<[u8]>,
+        replace: bool,
+    },
 }
 
 /// What an [`Io`] read, for the [`Then`] that uses it; most read nothing.
@@ -87,6 +98,8 @@ pub enum Output {
     Nothing,
     History(Vec<HistoryEntry>),
     Text(String),
+    /// [`Io::WriteFile`] found a file at its path and left it alone.
+    Exists,
 }
 
 impl From<()> for Output {
@@ -119,6 +132,9 @@ pub enum Then {
     /// Put the text [`Io::EditText`] read back into the text box; on failure keep the text
     /// it had and say why.
     ReplaceText(TextBox),
+    /// Move the save popup on by how [`Io::WriteFile`] went: close it, ask before replacing
+    /// a file, or say why the write failed.
+    SavedResponse,
     /// After a Vim yank's copy to the system clipboard: say once that it failed. Where
     /// there is no clipboard, as over SSH, every delete would otherwise say so again.
     WarnClipboardOnce,
@@ -154,6 +170,7 @@ pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::Nothing => {}
         Then::ReportFailure { failed } => report_failure(app, failed, result),
         Then::Report { ok, failed } => report(app, &ok, failed, result),
+        Then::SavedResponse => saved_response(app, result),
         Then::WarnClipboardOnce => warn_clipboard_once(app, result),
         then => take_result(app, then, result),
     }
@@ -356,7 +373,24 @@ const POPUPS: &[Popup] = &[
         Context::ConfirmDelete,
         None,
     ),
+    (
+        |app| saving(app, Stage::Naming),
+        Context::SaveResponse,
+        Some(PasteInto::Line(TextLine::SavePath)),
+    ),
+    (
+        |app| saving(app, Stage::ConfirmingOverwrite),
+        Context::ConfirmOverwrite,
+        None,
+    ),
 ];
+
+/// Whether the save popup is open at `stage`.
+fn saving(app: &App, stage: Stage) -> bool {
+    app.save_form
+        .as_ref()
+        .is_some_and(|form| form.stage == stage)
+}
 
 /// The keymap context of the focused pane.
 const PANES: &[(Focus, Context)] = &[
@@ -445,6 +479,12 @@ const TYPING: &[(Context, KeyHandler)] = &[
         }
         vec![]
     }),
+    (Context::SaveResponse, |app, key| {
+        if let Some(form) = app.save_form.as_mut() {
+            form.path.handle_event(&Event::Key(key));
+        }
+        vec![]
+    }),
 ];
 
 /// What each action of the keymap does.
@@ -472,6 +512,13 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
     (Action::CycleBodyType, cycle_body_type),
     (Action::Rename, open_rename),
     (Action::CopyResponse, copy_response),
+    (Action::OpenSaveResponse, open_save_response),
+    (Action::WriteResponse, write_response),
+    (Action::Overwrite, write_response),
+    (Action::KeepFile, |app| move_save(app, SaveEvent::Keep)),
+    (Action::CloseSaveResponse, |app| {
+        move_save(app, SaveEvent::Cancel)
+    }),
     (Action::ToggleZoom, toggle_zoom),
     (Action::FormatBody, format_body),
     (Action::ToggleVim, toggle_vim),
@@ -758,6 +805,7 @@ enum TextLine {
     Filter,
     Url,
     TreeSearch,
+    SavePath,
 }
 
 /// Pastes `text` where typing would go, as one edit: an open popup's field, else the
@@ -810,15 +858,24 @@ fn text_area<'t, 'a>(
     }
 }
 
-/// The one-line field; `None` for the filter line once it has closed.
+/// The one-line field; `None` for one whose popup or line has closed.
 fn text_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_input::Input> {
     match line {
-        TextLine::AuthField => app.auth_form.as_mut()?.field_mut(),
         TextLine::NewEnvironment => Some(&mut app.new_env_input),
         TextLine::Rename => Some(&mut app.rename_input),
         TextLine::Url => Some(&mut app.url_input),
+        line => passing_line(app, line),
+    }
+}
+
+/// The one-line field of a popup or line that is open only for a while, if it is open.
+fn passing_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_input::Input> {
+    match line {
+        TextLine::AuthField => app.auth_form.as_mut()?.field_mut(),
         TextLine::Filter => app.response_viewer.filter_line(),
         TextLine::TreeSearch => app.tree_search.as_mut().map(|search| &mut search.query),
+        TextLine::SavePath => app.save_form.as_mut().map(|form| &mut form.path),
+        _ => None,
     }
 }
 
@@ -1056,6 +1113,69 @@ fn copy_response(app: &mut App) -> Vec<Effect> {
         "Response body copied to clipboard!",
         "Copy failed: ",
     )]
+}
+
+/// Opens the save popup on the shown response's body, offering a name from its URL and type.
+fn open_save_response(app: &mut App) -> Vec<Effect> {
+    let Some(response) = &app.active_response else {
+        set_status(app, "No response to save.");
+        return vec![];
+    };
+    let name = save_name::suggest(&response.url, response.content_type());
+    app.save_form = Some(SaveForm::new(response.bytes(), name));
+    vec![]
+}
+
+/// Writes the body to the typed path, replacing a file there only once the user said yes.
+fn write_response(app: &mut App) -> Vec<Effect> {
+    let Some(form) = &app.save_form else {
+        return vec![];
+    };
+    if form.path().is_empty() {
+        set_status(app, "❗ Type the path to save the response to.");
+        return vec![];
+    }
+    vec![Effect::new(
+        Io::WriteFile {
+            path: form.path().to_string(),
+            bytes: form.bytes.clone(),
+            replace: form.replaces(),
+        },
+        Then::SavedResponse,
+    )]
+}
+
+/// Moves the save popup on by `event`, closing it when the table says so.
+fn move_save(app: &mut App, event: SaveEvent) -> Vec<Effect> {
+    let Some(form) = app.save_form.as_mut() else {
+        return vec![];
+    };
+    match save_response::step(form.stage, event) {
+        Ok(Some(stage)) => form.stage = stage,
+        Ok(None) => app.save_form = None,
+        Err(e) => set_status(app, format!("❗ {e}")),
+    }
+    vec![]
+}
+
+/// Records how writing the response went: saved, a file in the way, or why it failed.
+fn saved_response(app: &mut App, result: Result<Output, String>) {
+    let Some(form) = &app.save_form else {
+        return;
+    };
+    let (path, size) = (form.path().to_string(), form.bytes.len());
+    let event = match result {
+        Ok(Output::Exists) => SaveEvent::Exists,
+        Ok(_) => {
+            set_status(app, format!("💾 Saved {size} bytes to {path}"));
+            SaveEvent::Written
+        }
+        Err(e) => {
+            set_status(app, format!("❌ Not saved to {path}: {e}"));
+            SaveEvent::Failed
+        }
+    };
+    move_save(app, event);
 }
 
 /// The response body, pretty-printed when it is JSON and as received otherwise.
@@ -2155,6 +2275,7 @@ mod tests {
             body: body.to_string(),
             duration_ms: 1,
             url: "http://localhost/".to_string(),
+            raw: None,
         }
     }
 
@@ -2733,6 +2854,132 @@ mod tests {
         app.url_input = tui_input::Input::default();
         assert!(step(&mut app, ch('c')).is_empty());
         assert_eq!(app.url_input.value(), "c");
+    }
+
+    /// The write an effect asks for: its path, bytes and whether it may replace a file.
+    fn write(effect: Effect) -> (String, Vec<u8>, bool) {
+        match (effect.io, effect.then) {
+            (
+                Io::WriteFile {
+                    path,
+                    bytes,
+                    replace,
+                },
+                Then::SavedResponse,
+            ) => (path, bytes.to_vec(), replace),
+            other => panic!("expected a write, got {other:?}"),
+        }
+    }
+
+    /// A PNG response from `url`, its body not valid UTF-8.
+    fn png(url: &str) -> ApiResponse {
+        ApiResponse {
+            headers: vec![("Content-Type".into(), "image/png".into())],
+            url: url.into(),
+            body: "\u{FFFD}PNG".into(),
+            raw: Some(vec![0x89, b'P', b'N', b'G']),
+            ..response("", &[])
+        }
+    }
+
+    #[test]
+    fn s_in_the_response_pane_and_f7_anywhere_open_the_save_with_a_name_from_the_url() {
+        let mut app = app();
+        app.focus = Focus::Response;
+        assert!(step(&mut app, ch('s')).is_empty());
+        assert_eq!(status(&app), "No response to save.");
+        assert!(app.save_form.is_none());
+
+        app.active_response = Some(png("https://x.io/img/logo"));
+        step(&mut app, ch('s'));
+        let form = app.save_form.take().expect("the save popup is open");
+        assert_eq!(form.path(), "logo.png");
+        assert_eq!(
+            &*form.bytes,
+            &[0x89, b'P', b'N', b'G'],
+            "the bytes as received"
+        );
+
+        app.focus = Focus::UrlBar;
+        app.url_input = tui_input::Input::default();
+        step(&mut app, ch('s'));
+        assert!(app.save_form.is_none(), "s types in the URL bar");
+        assert_eq!(app.url_input.value(), "s");
+        step(&mut app, key(KeyCode::F(7)));
+        assert!(app.save_form.is_some());
+    }
+
+    #[test]
+    fn enter_writes_a_new_file_and_a_file_in_the_way_is_replaced_only_after_yes() {
+        let mut app = app();
+        app.focus = Focus::Response;
+        app.active_response = Some(png("https://x.io/a"));
+        step(&mut app, ch('s'));
+        step(&mut app, ch('2'));
+        assert_eq!(
+            write(only(step(&mut app, key(KeyCode::Enter)))),
+            ("a.png2".into(), vec![0x89, b'P', b'N', b'G'], false)
+        );
+
+        after(&mut app, Then::SavedResponse, Ok(Output::Exists));
+        assert!(app.save_form.as_ref().is_some_and(SaveForm::replaces));
+        assert!(
+            step(&mut app, ch('x')).is_empty(),
+            "the question takes no typing"
+        );
+        step(&mut app, ch('n'));
+        assert!(app.save_form.as_ref().is_some_and(|f| !f.replaces()));
+        assert_eq!(
+            app.save_form.as_ref().unwrap().path(),
+            "a.png2",
+            "the path is kept"
+        );
+
+        step(&mut app, key(KeyCode::Enter));
+        after(&mut app, Then::SavedResponse, Ok(Output::Exists));
+        assert!(write(only(step(&mut app, ch('y')))).2, "y replaces");
+        after(&mut app, Then::SavedResponse, Ok(Output::Nothing));
+        assert!(app.save_form.is_none());
+        assert_eq!(status(&app), "💾 Saved 4 bytes to a.png2");
+    }
+
+    #[test]
+    fn a_failed_write_says_where_and_why_and_keeps_the_path_to_change() {
+        let mut app = app();
+        app.active_response = Some(response("{}", &[]));
+        step(&mut app, key(KeyCode::F(7)));
+        after(
+            &mut app,
+            Then::SavedResponse,
+            Err("Permission denied (os error 13)".into()),
+        );
+        assert_eq!(
+            status(&app),
+            "❌ Not saved to localhost: Permission denied (os error 13)"
+        );
+        assert!(app.save_form.as_ref().is_some_and(|f| !f.replaces()));
+
+        let form = app.save_form.as_mut().unwrap();
+        form.path = tui_input::Input::default();
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(status(&app), "❗ Type the path to save the response to.");
+        step(&mut app, key(KeyCode::Esc));
+        assert!(app.save_form.is_none());
+        after(&mut app, Then::SavedResponse, Ok(Output::Nothing));
+        assert!(
+            app.save_form.is_none(),
+            "a late result after Esc changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_pasted_path_goes_into_the_save_field() {
+        let mut app = app();
+        app.active_response = Some(response("{}", &[]));
+        step(&mut app, key(KeyCode::F(7)));
+        app.save_form.as_mut().unwrap().path = tui_input::Input::default();
+        paste_text(&mut app, "~/out/x.json");
+        assert_eq!(app.save_form.as_ref().unwrap().path(), "~/out/x.json");
     }
 
     #[test]

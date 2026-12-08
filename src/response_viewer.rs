@@ -257,7 +257,7 @@ fn head_lines(
                 Line::from(format!(
                     "Time: {}ms · Size: {}",
                     resp.duration_ms,
-                    size_label(resp.body.len())
+                    size_label(resp.bytes().len())
                 )),
             ];
             lines.extend(report.iter().map(|row| Line::raw(row.clone())));
@@ -283,8 +283,8 @@ fn status_label(code: u16) -> String {
     }
 }
 
-/// The body's size in bytes of UTF-8 text, in B, KiB or MiB. reqwest has already decoded
-/// the body to text, so this is the size of that text, not of the bytes on the wire.
+/// The body's size in B, KiB or MiB: the bytes received, which a binary body or another
+/// charset makes differ from the length of the text shown.
 fn size_label(bytes: usize) -> String {
     const KIB: usize = 1024;
     const MIB: usize = 1024 * KIB;
@@ -751,6 +751,7 @@ mod tests {
             body: String::new(),
             duration_ms: 3,
             url: String::new(),
+            raw: None,
         };
         let rows = |report: &[String]| -> Vec<String> {
             head_lines(false, Some(&resp), report, &Theme::default())
@@ -882,6 +883,7 @@ mod tests {
             body: r#"{"foo": "bar"}"#.to_string(),
             duration_ms: 42,
             url: "http://localhost/".to_string(),
+            raw: None,
         };
 
         terminal
@@ -922,6 +924,7 @@ mod tests {
             body: body.to_string(),
             duration_ms: 1,
             url: "http://localhost/".to_string(),
+            raw: None,
         }
     }
 
@@ -1494,6 +1497,19 @@ mod tests {
 
         assert!(rows[1].contains("Status: 200 OK"), "{rows:#?}");
         assert!(rows[2].contains("Time: 1ms · Size: 11 B"), "{rows:#?}");
+
+        resp.body = "\u{FFFD}PNG".into();
+        resp.raw = Some(vec![0x89, b'P', b'N', b'G']);
+        terminal
+            .draw(|f| viewer.render(f, f.area(), false, Some(&resp), false))
+            .unwrap();
+        let size_row: String = (0..60)
+            .map(|x| terminal.backend().buffer()[(x, 2)].symbol().to_string())
+            .collect();
+        assert!(
+            size_row.contains("Size: 4 B"),
+            "the bytes, not the text: {size_row}"
+        );
         assert_eq!(row_of("set-cookie: a=1"), 3);
         assert_eq!(row_of("set-cookie: b=2"), 4);
         assert_eq!(row_of("content-type: application/json"), 5);
