@@ -608,6 +608,16 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_or_alt_with_a_key_without_a_case_is_a_different_key() {
+        let sidebar = layers(Context::Sidebar);
+        for held in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let pressed = KeyEvent::new(KeyCode::Down, held);
+            assert_eq!(Key::of(pressed).modifiers, held);
+            assert_eq!(action(&sidebar, pressed), None);
+        }
+    }
+
+    #[test]
     fn shift_counts_only_for_keys_without_a_case() {
         let upper = KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT);
         let shift_up = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);

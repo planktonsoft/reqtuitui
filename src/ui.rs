@@ -789,6 +789,16 @@ mod tests {
     }
 
     #[test]
+    fn help_height_is_the_number_of_lines_the_help_draws() {
+        use crate::keymap::{Context, help, help_height, layers};
+        for place in [Context::Sidebar, Context::Environments, Context::Help] {
+            let layers = layers(place);
+            let drawn = help_lines(&help(&layers), Style::default()).len();
+            assert_eq!(usize::from(help_height(&layers)), drawn, "{place:?}");
+        }
+    }
+
+    #[test]
     fn help_shows_the_keys_of_its_place_over_the_popup_and_scrolls() {
         use crate::keymap::Context;
         let mut app = sample_app();
