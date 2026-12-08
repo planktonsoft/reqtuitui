@@ -309,7 +309,7 @@ impl HttpManager {
 
     /// `req` with each `{{$auth.token("id")}}` filled with an access token for the config
     /// `id` of `env`, fetched or reused.
-    async fn with_tokens(
+    pub async fn with_tokens(
         &self,
         req: ApiRequest,
         env: Option<&Environment>,

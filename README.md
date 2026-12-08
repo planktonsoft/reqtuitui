@@ -302,6 +302,27 @@ With `--json`, every request sent prints one JSON object on its own line, as it 
 
 (shown wrapped). `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
 
+### Smoke load in CI
+
+`reqtuitui export oha` prints the [oha](https://github.com/hatoo/oha) command that sends one request of a `.http` file, so a CI job can put that endpoint under a modest load and fail when it slows down or errors:
+
+```sh
+reqtuitui export oha api/users.http#me --env ci
+# oha -m GET -H 'Authorization: Bearer eyJ...' -r 10 https://api.example.com/me
+```
+
+As with [`send`](#sending-one-request-from-the-command-line), the requests it reads a response from (such as a login) are sent first, and nothing else. Its variables, captures, Basic auth, OAuth2 token and the cookies those requests set are filled in. The command carries the method, headers, body, `-r 10` (the app follows redirects; oha does not by default) and `--insecure` when the environment turns certificate checks off. It says nothing about load; add oha's options after it.
+
+The command holds the values filled in, tokens included, so don't print it in a public CI log. Run it straight away:
+
+```sh
+eval "$(reqtuitui export oha api/users.http#me --env ci) -q 50 -z 30s --latency-correction --no-tui --output-format json" \
+  | jq -e '.latencyPercentiles.p95 < 0.3 and .summary.successRate > 0.99
+           and ([.statusCodeDistribution | to_entries[] | select(.key | startswith("5")) | .value] | add // 0) == 0'
+```
+
+This fails the step when p95 is 300 ms or more, fewer than 99% of requests succeed, or any answer is a 5xx (oha's JSON times are in seconds). `--latency-correction` times each request from when it was due, so a slow server can't hide behind a queue. `export` exits 1 if a request it reads from fails and 2 if the request can't be filled in (no such file, request, environment or variable); the oha command is printed only on success.
+
 ### Importing from Postman
 
 ```bash

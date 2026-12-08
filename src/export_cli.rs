@@ -1,0 +1,398 @@
+//! The shell of `reqtuitui export`: reads the file, sends the requests the named one reads
+//! from as `reqtuitui send` does, fills the named one in as the engine would send it, and
+//! prints it as an oha command.
+
+use std::error::Error;
+use std::fs;
+use std::future::Future;
+use std::io::{self, Write};
+use std::pin::Pin;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use crate::cookies::{CookieJar, unix_now};
+use crate::curl_export;
+use crate::engine::HttpManager;
+use crate::errors;
+use crate::export::{self, Command};
+use crate::models::{ApiRequest, Environment};
+use crate::oha_export;
+use crate::run::{self, RequestRun};
+use crate::run_cli::{self, EnvFiles, File, State};
+use crate::send::{self, Options};
+use crate::shell::{self, Execution};
+
+/// Exit status when nothing could be exported: bad arguments, an unreadable file, no such
+/// request, an unknown environment or variable. 1 means a request it reads from failed.
+const CANNOT_EXPORT: u8 = 2;
+
+/// Filling a request's `{{$auth.token(..)}}` placeholders, which may fetch a token.
+pub type Tokens = Pin<Box<dyn Future<Output = Result<ApiRequest, String>> + Send>>;
+
+/// Runs `reqtuitui export` with `args`, the words after `export`.
+pub async fn main(args: &[String]) -> ExitCode {
+    let options = match export::parse_args(args) {
+        Ok(Command::Help) => {
+            println!("{}", export::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Ok(Command::Oha(options)) => options,
+        Err(e) => {
+            eprintln!("reqtuitui export: {e}\n\n{}", export::USAGE);
+            return ExitCode::from(CANNOT_EXPORT);
+        }
+    };
+    exit_code(export_over_network(&options).await)
+}
+
+/// Exports what `options` asks for, sending what it needs over the network.
+async fn export_over_network(options: &Options) -> Result<u8, Box<dyn Error>> {
+    let http = Arc::new(HttpManager::new()?);
+    let execute = shell::http_executor(Arc::clone(&http));
+    let tokens = move |req: ApiRequest, env: Option<Environment>| -> Tokens {
+        let http = Arc::clone(&http);
+        Box::pin(async move {
+            http.with_tokens(req, env.as_ref())
+                .await
+                .map_err(|e| errors::chain(&e))
+        })
+    };
+    let mut err = io::stderr().lock();
+    start(
+        options,
+        &execute,
+        &tokens,
+        &mut io::stdout().lock(),
+        &mut err,
+    )
+    .await
+}
+
+/// The exit status for what came of exporting, reporting why when nothing could be.
+fn exit_code(exported: Result<u8, Box<dyn Error>>) -> ExitCode {
+    match exported {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("reqtuitui export: {}", errors::chain(e.as_ref()));
+            ExitCode::from(CANNOT_EXPORT)
+        }
+    }
+}
+
+/// Exports the request `options` names, sending what it reads from with `execute` and its
+/// tokens with `tokens`: prints its oha command to `out` and returns 0, or reports to `err`
+/// what failed and returns 1.
+async fn start(
+    options: &Options,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    tokens: &impl Fn(ApiRequest, Option<Environment>) -> Tokens,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, Box<dyn Error>> {
+    let plan = plan(options)?;
+    let Some((ready, jar)) = ready(&plan, execute, err).await? else {
+        return Ok(1);
+    };
+    let ready = ready.map_err(|why| format!("{}#{}: {why}", plan.name, asked_name(options)))?;
+    let env = plan.env;
+    let filled = curl_export::filled(ready, env.as_ref(), &jar, unix_now());
+    match tokens(filled, env.clone()).await {
+        Ok(filled) => {
+            let insecure = env.is_some_and(|e| e.accept_invalid_certs);
+            writeln!(out, "{}", oha_export::command(&filled, insecure))?;
+            Ok(0)
+        }
+        Err(why) => {
+            writeln!(err, "reqtuitui export: {why}")?;
+            Ok(1)
+        }
+    }
+}
+
+/// What exporting a request takes: its file's name and requests, the requests it reads
+/// from, its index, and the environment.
+struct Plan {
+    name: String,
+    planned: Vec<(String, Result<ApiRequest, String>)>,
+    before: Vec<usize>,
+    target: usize,
+    env: Option<Environment>,
+}
+
+/// The plan for exporting the request `options` names, or why there can't be one.
+fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
+    let name = options.file.display().to_string();
+    let text =
+        fs::read_to_string(&options.file).map_err(|e| run_cli::read_error(&options.file, e))?;
+    let planned = run::requests(&name, &text);
+    let chosen =
+        send::chosen(&planned, options.name.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+    let (asked, before): (Vec<&send::Chosen>, Vec<_>) = chosen.iter().partition(|c| c.asked);
+    let files = EnvFiles {
+        shared: options.env_file.as_deref(),
+        private: options.private_env_file.as_deref(),
+    };
+    let env = run_cli::named_environment(options.env.as_deref(), files, &options.file)?;
+    Ok(Plan {
+        before: before.iter().map(|c| c.index).collect(),
+        target: asked[0].index,
+        name,
+        planned,
+        env,
+    })
+}
+
+/// Sends what `plan`'s request reads from with `execute`, then fills it in: the request
+/// ready for its environment, or why it can't be, and the cookies set on the way; `None`,
+/// after reporting to `err`, when a request it reads from failed.
+async fn ready(
+    plan: &Plan,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    err: &mut impl Write,
+) -> io::Result<Option<(Result<ApiRequest, String>, CookieJar)>> {
+    let file = File {
+        name: &plan.name,
+        planned: plan.planned.clone(),
+        env: plan.env.as_ref(),
+    };
+    let mut state = State::default();
+    let (runs, ready) = state
+        .prepare_after(file, &plan.before, plan.target, execute)
+        .await?;
+    match report_failures(&runs, err)? {
+        true => Ok(None),
+        false => Ok(Some((ready, state.jar().clone()))),
+    }
+}
+
+/// The name of the request asked for; parsing makes sure there is one.
+fn asked_name(options: &Options) -> &str {
+    options.name.as_deref().unwrap_or_default()
+}
+
+/// Writes to `err` each of `runs` that failed, as `reqtuitui run` prints it: whether any did.
+fn report_failures(runs: &[RequestRun], err: &mut impl Write) -> io::Result<bool> {
+    let failed: Vec<&RequestRun> = runs.iter().filter(|r| !r.passed()).collect();
+    for line in failed.iter().flat_map(|r| run::request_lines(r)) {
+        writeln!(err, "{line}")?;
+    }
+    Ok(!failed.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ApiResponse;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// A directory under the system temp dir, deleted when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("reqtuitui-export-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn put(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type Sent = Arc<Mutex<Vec<String>>>;
+
+    /// Answers every request with a token and a session cookie, except URLs holding "fail".
+    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution {
+        move |req, _env, _jar| {
+            sent.lock().unwrap().push(req.url.clone());
+            Box::pin(async move {
+                if req.url.contains("fail") {
+                    return Err("send POST: refused".to_string());
+                }
+                Ok(ApiResponse {
+                    status_code: 200,
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("set-cookie".into(), "sid=s1; Path=/".into()),
+                    ],
+                    body: r#"{"token":"t-1"}"#.into(),
+                    duration_ms: 3,
+                    url: req.url.clone(),
+                })
+            })
+        }
+    }
+
+    /// Fills every `{{$auth.token("api")}}` with "oauth-1", or fails when `fail` is set.
+    fn tokens(fail: bool) -> impl Fn(ApiRequest, Option<Environment>) -> Tokens {
+        move |mut req, _env| {
+            Box::pin(async move {
+                if fail {
+                    return Err("auth token \"api\": refused".to_string());
+                }
+                for value in req.headers.values_mut() {
+                    *value = value.replace("{{$auth.token(\"api\")}}", "oauth-1");
+                }
+                Ok(req)
+            })
+        }
+    }
+
+    const API: &str = r#"### login
+POST http://h/login
+
+### me
+GET {{base}}/me
+Authorization: Bearer {{login.response.body.$.token}}
+
+### other
+DELETE http://h/all
+
+### oauth
+GET http://h/oauth
+Authorization: Bearer {{$auth.token("api")}}
+
+### broken
+POST http://h/fail
+
+### after broken
+GET http://h/x/{{broken.response.body.$.token}}
+"#;
+
+    struct Exported {
+        code: Result<u8, String>,
+        sent: Vec<String>,
+        out: String,
+        err: String,
+    }
+
+    async fn export(options: &Options, failing_tokens: bool) -> Exported {
+        let sent = Sent::default();
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = start(
+            options,
+            &fake(sent.clone()),
+            &tokens(failing_tokens),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .map_err(|e| errors::chain(e.as_ref()));
+        let sent = sent.lock().unwrap().clone();
+        Exported {
+            code,
+            sent,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    fn options(file: PathBuf, name: &str, env: Option<&str>) -> Options {
+        Options {
+            file,
+            name: Some(name.into()),
+            env: env.map(String::from),
+            ..Options::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_request_is_filled_from_what_it_reads_and_printed_unsent() {
+        let dir = TempDir::new();
+        let file = dir.put("api.http", API);
+        dir.put(
+            "http-client.env.json",
+            r#"{"ci": {"base": "https://h", "SSLConfiguration": {"verifyHostCertificate": false}}}"#,
+        );
+        let done = export(&options(file, "me", Some("ci")), false).await;
+        assert_eq!(done.code, Ok(0), "{}", done.err);
+        assert_eq!(
+            done.sent,
+            ["http://h/login"],
+            "only what it reads from is sent"
+        );
+        assert_eq!(
+            done.out,
+            "oha -m GET -H 'Authorization: Bearer t-1' -H 'Cookie: sid=s1' -r 10 --insecure https://h/me\n"
+        );
+        assert_eq!(done.err, "");
+    }
+
+    #[tokio::test]
+    async fn an_auth_token_is_filled_in_or_its_failure_exits_1() {
+        let dir = TempDir::new();
+        let file = dir.put("api.http", API);
+        let done = export(&options(file.clone(), "oauth", None), false).await;
+        assert_eq!(done.code, Ok(0));
+        assert!(
+            done.out.contains("'Authorization: Bearer oauth-1'"),
+            "{}",
+            done.out
+        );
+        let done = export(&options(file, "oauth", None), true).await;
+        assert_eq!(done.code, Ok(1));
+        assert_eq!(done.out, "");
+        assert!(
+            done.err.contains("auth token \"api\": refused"),
+            "{}",
+            done.err
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_it_reads_from_is_reported_and_exits_1() {
+        let dir = TempDir::new();
+        let file = dir.put("api.http", API);
+        let done = export(&options(file, "after broken", None), false).await;
+        assert_eq!(done.code, Ok(1));
+        assert_eq!(done.out, "");
+        assert!(done.err.contains("broken"), "{}", done.err);
+        assert!(done.err.contains("refused"), "{}", done.err);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_exported_when_the_file_request_or_variables_are_wrong() {
+        let dir = TempDir::new();
+        let file = dir.put("api.http", API);
+        let cases = [
+            (options(dir.0.join("none.http"), "me", None), "read"),
+            (
+                options(file.clone(), "nope", None),
+                "no request named \"nope\"",
+            ),
+            (
+                options(file.clone(), "me", None),
+                "#me: {{base}} is not defined; choose an environment with --env",
+            ),
+            (options(file, "me", Some("prod")), "no environment 'prod'"),
+        ];
+        for (options, expected) in cases {
+            let done = export(&options, false).await;
+            let error = done.code.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(done.out, "");
+        }
+    }
+
+    #[tokio::test]
+    async fn main_exits_0_for_help_and_2_when_nothing_can_be_exported() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(main(&words(&["--help"])).await, ExitCode::SUCCESS);
+        assert_eq!(main(&words(&["oha"])).await, ExitCode::from(CANNOT_EXPORT));
+        assert_eq!(
+            main(&words(&["oha", "/no/such/file.http#x"])).await,
+            ExitCode::from(CANNOT_EXPORT)
+        );
+    }
+}
