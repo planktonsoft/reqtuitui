@@ -143,6 +143,7 @@ fn edit_in_editor(modes: shell::InputModes, text: &str, extension: &str) -> Resu
     })
 }
 
+/// Turns the terminal's raw mode on or off.
 fn set_raw_mode(on: bool) -> io::Result<()> {
     if on {
         crossterm::terminal::enable_raw_mode()

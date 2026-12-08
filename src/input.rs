@@ -162,7 +162,11 @@ pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
 fn replace_text(app: &mut App, text_box: TextBox, result: Result<Output, String>) {
     match result {
         Ok(Output::Text(text)) => {
+            let url = app.url_input.value().to_string();
+            let params = app.params_input.lines().to_vec();
             *text_area(app, text_box) = tui_textarea::TextArea::from(text.lines());
+            // Edited params rewrite the URL, as typing in the pane does.
+            sync_query(app, &url, &params);
             set_status(app, "📝 Edited in your editor. (Ctrl+S to save)");
         }
         Ok(_) => {}
@@ -1244,7 +1248,7 @@ fn edit_externally(app: &mut App) -> Vec<Effect> {
     else {
         set_status(
             app,
-            "❗ F6 edits the Headers or Body editor: focus one first.",
+            "❗ F6 edits the Params, Headers or Body editor: focus one first.",
         );
         return vec![];
     };
@@ -1258,6 +1262,7 @@ fn edit_externally(app: &mut App) -> Vec<Effect> {
 
 /// The panes whose text opens in the user's editor.
 const EXTERNAL_EDITORS: &[(Focus, TextBox)] = &[
+    (Focus::ParamsEditor, TextBox::Params),
     (Focus::HeadersEditor, TextBox::Headers),
     (Focus::BodyEditor, TextBox::Body),
 ];
@@ -1616,8 +1621,8 @@ fn focused_editor<'t, 'a>(app: &'t mut App<'a>) -> &'t mut tui_textarea::TextAre
     text_area(app, text_box)
 }
 
-/// A key in the params, headers or body editor: typing (or vim keys, when enabled) goes to the
-/// focused editor, and Esc returns to the sidebar, from vim's Normal mode only.
+/// Routes a key pressed in the params, headers or body editor: Esc leaves for the sidebar
+/// (from vim's Normal mode only, when vim is on); every other key edits the focused editor.
 fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     let vim_on = app.vim_emulation_active;
     // Read before the key: Esc in Insert mode switches to Normal, and only an Esc pressed
@@ -2075,7 +2080,7 @@ mod tests {
             assert!(step(&mut app, key(KeyCode::F(6))).is_empty());
             assert_eq!(
                 status(&app),
-                "❗ F6 edits the Headers or Body editor: focus one first."
+                "❗ F6 edits the Params, Headers or Body editor: focus one first."
             );
         }
         assert!(!Io::SaveCollection.takes_the_terminal());
@@ -2114,6 +2119,24 @@ mod tests {
             [""],
             "an emptied file empties the editor"
         );
+    }
+
+    #[test]
+    fn f6_edits_the_params_and_the_url_follows() {
+        let mut app = app();
+        app.url_input = tui_input::Input::new("http://h/r1?a=1&b=x%20y".into());
+        app.params_input = tui_textarea::TextArea::new(query::lines(app.url_input.value()));
+        assert_eq!(
+            f6(&mut app, Focus::ParamsEditor),
+            ("a=1\nb=x y".into(), "txt", TextBox::Params)
+        );
+        after(
+            &mut app,
+            Then::ReplaceText(TextBox::Params),
+            Ok(Output::Text("a=2\nq=hello world\n".into())),
+        );
+        assert_eq!(app.params_input.lines(), ["a=2", "q=hello world"]);
+        assert_eq!(app.url_input.value(), "http://h/r1?a=2&q=hello%20world");
     }
 
     fn only(mut effects: Vec<Effect>) -> Effect {

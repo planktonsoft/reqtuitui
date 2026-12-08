@@ -85,6 +85,7 @@ struct Parts<'u> {
     fragment: &'u str,
 }
 
+/// `url` cut at its query; the `#` is looked for first, as a `?` after it is the fragment's.
 fn parts(url: &str) -> Parts<'_> {
     let (rest, fragment) = url.find('#').map_or((url, ""), |at| url.split_at(at));
     match rest.split_once('?') {
@@ -131,6 +132,7 @@ fn encode(text: &str) -> String {
         .collect()
 }
 
+/// `c` as a query writes it: kept as it is, or as the `%XX` escapes of its UTF-8 bytes.
 fn encode_char(c: char) -> String {
     if kept(c) {
         c.to_string()
@@ -157,6 +159,7 @@ fn decode(text: &str) -> String {
         .collect()
 }
 
+/// The bytes `piece` stands for, with `%XX` escapes and `+` read; a bad escape stays as written.
 fn decode_bytes(piece: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(piece.len());
     let mut rest = piece.as_bytes();

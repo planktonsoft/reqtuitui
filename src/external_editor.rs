@@ -5,7 +5,7 @@
 //! only if the editor exits successfully; otherwise the caller keeps what it had.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 /// The variables naming the editor, in the order they are tried.
@@ -52,12 +52,18 @@ pub fn edit(
 }
 
 /// Writes `text` to `path`, which must not exist yet, so no other file is ever overwritten.
+/// Only its owner may read it: headers often hold tokens, and the temp directory is shared.
 fn write_new(path: &Path, text: &str) -> io::Result<()> {
     use io::Write;
-    std::fs::File::create_new(path)?.write_all(text.as_bytes())
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
-fn read(path: &PathBuf) -> Result<String, String> {
+/// The text of the file at `path`, as the editor left it.
+fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
@@ -82,6 +88,7 @@ fn run_editor(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::path::PathBuf;
 
     /// A directory under the system temp dir, deleted when dropped.
     struct TempDir(PathBuf);
@@ -124,6 +131,26 @@ mod tests {
     /// Runs `script` as the editor: `sh -c script sh <file>`, so `$1` is the file.
     fn shell(script: &str) -> Vec<String> {
         words(&["sh", "-c", script, "sh"])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_may_read_the_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let edited = edit(
+            "Authorization: Bearer t",
+            "txt",
+            &words(&["true"]),
+            &dir.path(),
+            |c| {
+                let file = c.get_args().last().unwrap().to_owned();
+                let mode = std::fs::metadata(&file)?.permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+                c.status()
+            },
+        );
+        assert_eq!(edited, Ok("Authorization: Bearer t".into()));
     }
 
     #[test]

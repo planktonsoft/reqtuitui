@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::cursor::Hide;
+use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -621,7 +621,8 @@ fn give_terminal(
 ) -> Result<(), String> {
     const DOING: &str = "hand the terminal over";
     disable_input_modes(out, modes).map_err(failed(DOING))?;
-    execute!(out, LeaveAlternateScreen).map_err(failed(DOING))?;
+    // Shown, since the app hides it and not every program shows it again.
+    execute!(out, LeaveAlternateScreen, Show).map_err(failed(DOING))?;
     raw_mode(false).map_err(failed(DOING))
 }
 
@@ -1672,7 +1673,7 @@ mod tests {
             [
                 "\x1b[<1u",
                 "\x1b[?2004l",
-                "\x1b[?1049l",
+                "\x1b[?1049l\x1b[?25h",
                 "raw false",
                 "editor",
                 "raw true",

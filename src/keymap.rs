@@ -331,7 +331,7 @@ pub const BINDINGS: &[Binding] = &[
         C::Panes,
         &[key(KeyCode::F(6))],
         A::EditExternally,
-        "Edit the headers or body in $VISUAL or $EDITOR",
+        "Edit the params, headers or body in $VISUAL or $EDITOR",
     ),
     row(
         C::Panes,
