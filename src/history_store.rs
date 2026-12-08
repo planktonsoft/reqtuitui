@@ -166,6 +166,7 @@ mod tests {
             body: body.into(),
             duration_ms: 3,
             url: "http://h/".into(),
+            raw: None,
         };
         history::entry(HttpMethod::GET, &response, 7)
     }

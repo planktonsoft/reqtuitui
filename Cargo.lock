@@ -2380,6 +2380,7 @@ dependencies = [
  "cookie",
  "crossterm",
  "dirs",
+ "encoding_rs",
  "proptest",
  "ratatui",
  "rcgen",

@@ -34,6 +34,10 @@ pub enum Context {
     History,
     Auth,
     ConfirmDelete,
+    /// The path a response is saved to.
+    SaveResponse,
+    /// Whether to replace the file already at that path.
+    ConfirmOverwrite,
     Help,
 }
 
@@ -65,6 +69,8 @@ const TITLES: &[(Context, &str)] = &[
     (Context::History, "History"),
     (Context::Auth, "Auth"),
     (Context::ConfirmDelete, "Delete?"),
+    (Context::SaveResponse, "Save response"),
+    (Context::ConfirmOverwrite, "Replace file?"),
     (Context::Help, "Help"),
 ];
 
@@ -147,6 +153,11 @@ pub enum Action {
     CloseAuth,
     Delete,
     KeepNode,
+    OpenSaveResponse,
+    WriteResponse,
+    CloseSaveResponse,
+    Overwrite,
+    KeepFile,
 }
 
 /// A key and the modifiers held with it. A letter's case is in its character, so Shift is
@@ -317,6 +328,12 @@ pub const BINDINGS: &[Binding] = &[
     ),
     row(
         C::Panes,
+        &[key(KeyCode::F(7))],
+        A::OpenSaveResponse,
+        "Save the response body to a file",
+    ),
+    row(
+        C::Panes,
         &[key(KeyCode::F(2))],
         A::ToggleZoom,
         "Zoom the params, headers or body editor",
@@ -446,6 +463,12 @@ pub const BINDINGS: &[Binding] = &[
         A::CopyResponse,
         "Copy the response body",
     ),
+    row(
+        C::Response,
+        &[ch('s')],
+        A::OpenSaveResponse,
+        "Save the response body to a file",
+    ),
     row(C::Response, &[ch('?')], A::ToggleHelp, "These keys"),
     row(C::Response, &[ESC], A::BackToSidebar, "Back to the sidebar"),
     row(
@@ -544,6 +567,20 @@ pub const BINDINGS: &[Binding] = &[
         A::KeepNode,
         "Keep it",
     ),
+    row(C::SaveResponse, &[ENTER], A::WriteResponse, "Save"),
+    row(C::SaveResponse, &[ESC], A::CloseSaveResponse, "Cancel"),
+    row(
+        C::ConfirmOverwrite,
+        &[ch('y'), ch('Y'), ENTER],
+        A::Overwrite,
+        "Replace the file",
+    ),
+    row(
+        C::ConfirmOverwrite,
+        &[ch('n'), ch('N'), ESC],
+        A::KeepFile,
+        "Keep it; back to the path",
+    ),
     row(C::Help, &[DOWN, ch('j')], A::HelpDown, "Scroll down"),
     row(C::Help, &[UP, ch('k')], A::HelpUp, "Scroll up"),
     row(C::Help, &[ESC, ch('q'), ch('?')], A::CloseHelp, "Close"),
@@ -592,6 +629,7 @@ pub const TYPES_TEXT: &[Context] = &[
     Context::Import,
     Context::Rename,
     Context::Auth,
+    Context::SaveResponse,
 ];
 
 /// Keys that always do what they do, whatever the user's settings, so no setting can leave

@@ -80,6 +80,7 @@ reqtuitui
 - **`F3`**: Format JSON request body (when Body editor is focused)
 - **`F4`**: Toggle Vim mode for the Params, Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
 - **`F6`**: Edit the focused Params, Headers or Body editor in `$VISUAL` or `$EDITOR`
+- **`F7`**: Save the response body to a file (see [Saving a response](#saving-a-response))
 - **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + K`**: Copy response body to clipboard
 - **`Esc`**: Close popups or cancel actions
@@ -106,6 +107,7 @@ When the response pane is focused (`Tab` to it):
 - **`/`**: Filter a JSON response with a [JSONPath](https://www.rfc-editor.org/rfc/rfc9535) query, typed on a line at the bottom of the pane. `Enter` applies it; the pane then shows every match, in order, as one JSON array (in the raw or the tree view), and the title shows the query and how many matches it found. The filter stays on for the next responses until you clear it: press `/` again, empty the line, and press `Enter` or `Esc`. `Esc` with text on the line closes it and keeps the filter as it was. A query that is not valid JSONPath leaves the line open and the status line says where it broke. A response that is not JSON is shown unfiltered. `c` still copies the whole response.
   - Examples: `$.items[*].name`, `$..id`, `$.items[?@.price > 10]`
 - **`c`**: Copy the response body to the clipboard (JSON pretty-printed)
+- **`s`**: Save the response body to a file (see [Saving a response](#saving-a-response))
 - **`?`**: Show the response pane's keys
 - **`Esc`**: Return to the sidebar
 
@@ -197,6 +199,15 @@ Press **`F6`** in the Params, Headers or Body editor to edit its text in your ow
 - reqtuitui gives the editor the terminal as a shell would (normal screen, normal keys), and redraws itself in full when the editor exits.
 - When the editor exits successfully, what you saved replaces the editor's text; press `Ctrl+S` to save the request.
 - If neither variable is set, the editor can't be started, or it exits with an error, the status line says so and the text is kept as it was.
+
+### Saving a response
+
+Press **`s`** in the response pane, or **`F7`** from any pane, to save the response body to a file. A popup offers a name from the URL and the `Content-Type`, such as `posts-1.json` for `GET /posts/1` answered with JSON, in the folder you started reqtuitui in; edit the path (a leading `~/` is your home folder) and press **`Enter`**, or **`Esc`** to cancel.
+
+- The file holds the body exactly as the server sent it, byte for byte, for images, archives and other binary bodies as well as text. JSON is not pretty-printed (copy with `c` for that).
+- A file already at the path is not touched until you answer **`y`** (or `Enter`) to replace it; **`n`** or **`Esc`** goes back to the path.
+- If the write fails, the status line shows the path and the reason, and the popup stays open to change the path.
+- A response reopened from the history has only its text, so a binary body from the history saves as that text.
 
 ### Headers
 
@@ -398,7 +409,7 @@ rename = ["f8"]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 

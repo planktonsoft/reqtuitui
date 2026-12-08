@@ -201,6 +201,7 @@ mod tests {
             body: body.into(),
             duration_ms: 12,
             url: "https://api.test/x".into(),
+            raw: None,
         }
     }
 

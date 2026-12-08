@@ -751,6 +751,7 @@ mod tests {
             body: String::new(),
             duration_ms: 3,
             url: String::new(),
+            raw: None,
         };
         let rows = |report: &[String]| -> Vec<String> {
             head_lines(false, Some(&resp), report, &Theme::default())
@@ -882,6 +883,7 @@ mod tests {
             body: r#"{"foo": "bar"}"#.to_string(),
             duration_ms: 42,
             url: "http://localhost/".to_string(),
+            raw: None,
         };
 
         terminal
@@ -922,6 +924,7 @@ mod tests {
             body: body.to_string(),
             duration_ms: 1,
             url: "http://localhost/".to_string(),
+            raw: None,
         }
     }
 
