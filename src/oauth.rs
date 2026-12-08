@@ -186,7 +186,7 @@ pub fn token(status: u16, body: &str, now: i64) -> Result<Token, String> {
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
     Ok(Token {
         access_token: access_token.to_string(),
-        expires_at: expires_in.map(|seconds| now + seconds),
+        expires_at: expires_in.map(|seconds| now.saturating_add(seconds)),
     })
 }
 
@@ -194,11 +194,11 @@ pub fn token(status: u16, body: &str, now: i64) -> Result<Token, String> {
 pub fn usable(token: &Token, now: i64) -> bool {
     token
         .expires_at
-        .is_none_or(|expires_at| now < expires_at - EXPIRY_MARGIN)
+        .is_none_or(|expires_at| now < expires_at.saturating_sub(EXPIRY_MARGIN))
 }
 
 /// The config ids `request` uses as `{{$auth.token("id")}}` in its URL, headers or body,
-/// each once, in order.
+/// each once; headers come in no fixed order.
 pub fn token_ids(request: &ApiRequest) -> Vec<String> {
     let mut ids: Vec<String> = vec![];
     for text in texts(request) {
@@ -486,6 +486,24 @@ mod tests {
             expires_at: None,
         };
         assert!(usable(&forever, i64::MAX));
+    }
+
+    #[test]
+    fn an_extreme_expires_in_does_not_overflow() {
+        let far = token(
+            200,
+            r#"{"access_token": "t", "expires_in": 9223372036854775807}"#,
+            10,
+        );
+        assert_eq!(far.unwrap().expires_at, Some(i64::MAX));
+        let past = token(
+            200,
+            r#"{"access_token": "t", "expires_in": -9223372036854775808}"#,
+            -10,
+        );
+        let past = past.unwrap();
+        assert_eq!(past.expires_at, Some(i64::MIN));
+        assert!(!usable(&past, i64::MIN));
     }
 
     fn request(url: &str, headers: &[(&str, &str)], body: Option<&str>) -> ApiRequest {

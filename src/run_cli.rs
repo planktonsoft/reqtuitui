@@ -87,7 +87,8 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Box<dyn Error>
     Ok(files)
 }
 
-fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
+/// The error for failing to read `path`, naming it and keeping `source`.
+pub fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
     Box::new(file_error("read", path)(source))
 }
 
@@ -95,14 +96,34 @@ fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
 /// the first file (or in the first folder), as JetBrains' `ijhttp` finds them. No `--env`
 /// is no environment.
 fn environment(options: &Options) -> Result<Option<Environment>, Box<dyn Error>> {
-    let Some(name) = &options.env else {
+    let files = EnvFiles {
+        shared: options.env_file.as_deref(),
+        private: options.private_env_file.as_deref(),
+    };
+    named_environment(options.env.as_deref(), files, &options.paths[0])
+}
+
+/// The env files given on the command line, if any.
+pub struct EnvFiles<'a> {
+    pub shared: Option<&'a Path>,
+    pub private: Option<&'a Path>,
+}
+
+/// The environment `name`, from `files`, else the env files next to `first` (a file or
+/// folder). No name is no environment.
+pub fn named_environment(
+    name: Option<&str>,
+    files: EnvFiles,
+    first: &Path,
+) -> Result<Option<Environment>, Box<dyn Error>> {
+    let Some(name) = name else {
         return Ok(None);
     };
-    let dir = env_dir(&options.paths[0]);
-    let shared = env_text(options.env_file.as_deref(), &dir.join(SHARED_FILE))?;
-    let private = env_text(options.private_env_file.as_deref(), &dir.join(PRIVATE_FILE))?;
+    let dir = env_dir(first);
+    let shared = env_text(files.shared, &dir.join(SHARED_FILE))?;
+    let private = env_text(files.private, &dir.join(PRIVATE_FILE))?;
     let envs = env_file::parse(shared.as_deref(), private.as_deref())?.environments();
-    match envs.iter().find(|env| env.name == *name) {
+    match envs.iter().find(|env| env.name == name) {
         Some(env) => Ok(Some(env.clone())),
         None => Err(unknown_env(name, &dir, &envs).into()),
     }
@@ -159,33 +180,27 @@ async fn run_files(
     for (file, text) in files {
         writeln!(out, "{}", run::file_heading(file))?;
         let planned = run::requests(file, text);
-        let readable: Vec<ApiRequest> = planned
-            .iter()
-            .filter_map(|(_, r)| r.as_ref().ok().cloned())
-            .collect();
-        let mut responses = HashMap::new();
-        for (name, request) in planned {
-            let outcome = match request {
-                Err(why) => Outcome::Unreadable(why),
-                Ok(request) => {
-                    let sent = Sent {
-                        file_requests: &readable,
-                        responses: &mut responses,
-                        env,
-                    };
-                    state.outcome(request, sent, execute).await
-                }
-            };
-            let done = RequestRun {
-                file: file.clone(),
-                name,
-                outcome,
-            };
-            print(out, &done)?;
-            runs.push(done);
-        }
+        let all: Vec<usize> = (0..planned.len()).collect();
+        let file_runs = File {
+            name: file,
+            planned,
+            env,
+        };
+        runs.extend(
+            state
+                .run_file(file_runs, &all, execute, &mut |done| print(out, done))
+                .await?,
+        );
     }
     Ok(runs)
+}
+
+/// One `.http` file to run: its name, its requests as [`run::requests`] reads them, and the
+/// environment.
+pub struct File<'a> {
+    pub name: &'a str,
+    pub planned: Vec<(String, Result<ApiRequest, String>)>,
+    pub env: Option<&'a Environment>,
 }
 
 /// Prints `done`'s lines and flushes, so a slow run shows each request as it finishes.
@@ -206,13 +221,54 @@ struct Sent<'a> {
 
 /// What one request leaves for the next.
 #[derive(Default)]
-struct State {
+pub struct State {
     globals: BTreeMap<String, String>,
     /// A fresh jar per run, so a run does not depend on cookies left from the TUI.
     jar: CookieJar,
 }
 
 impl State {
+    /// Runs the requests of `file` at the indexes `chosen`, in that order, with `execute`,
+    /// handing each to `done` as it finishes. Request variables can read any request of the
+    /// file that has been sent.
+    pub async fn run_file(
+        &mut self,
+        file: File<'_>,
+        chosen: &[usize],
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
+    ) -> io::Result<Vec<RequestRun>> {
+        let readable: Vec<ApiRequest> = file
+            .planned
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().ok().cloned())
+            .collect();
+        let mut responses = HashMap::new();
+        let mut runs = vec![];
+        for &i in chosen {
+            let (name, request) = file.planned[i].clone();
+            let outcome = match request {
+                Err(why) => Outcome::Unreadable(why),
+                Ok(request) => {
+                    let sent = Sent {
+                        file_requests: &readable,
+                        responses: &mut responses,
+                        env: file.env,
+                    };
+                    self.outcome(request, sent, execute).await
+                }
+            };
+            let run = RequestRun {
+                file: file.name.to_string(),
+                name,
+                outcome,
+            };
+            done(&run)?;
+            runs.push(run);
+        }
+        Ok(runs)
+    }
+
     /// Fills in `request`, sends it, and runs its handlers: what came of it.
     async fn outcome(
         &mut self,
@@ -261,6 +317,8 @@ impl State {
             target: String::new(),
             status: response.status_code,
             duration_ms: response.duration_ms,
+            headers: response.headers.clone(),
+            body: response.body.clone(),
             cookie_notes,
             handlers,
         };

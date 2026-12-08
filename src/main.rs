@@ -23,6 +23,8 @@ mod postman;
 mod response_viewer;
 mod run;
 mod run_cli;
+mod send;
+mod send_cli;
 mod shell;
 mod storage;
 #[cfg(test)]
@@ -63,7 +65,8 @@ async fn main() -> ExitCode {
 }
 
 /// The exit status of the command `args` name, if it is one that runs without the terminal
-/// UI: `run` sends requests for CI, `import` imports a Postman collection into ./http.
+/// UI: `run` sends requests for CI, `send` sends one and prints its response, `import`
+/// imports a Postman collection into ./http.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
     let places = import_cli::Places {
         root: Path::new(WORKSPACE_ROOT),
@@ -71,6 +74,7 @@ async fn subcommand(args: &[String]) -> Option<ExitCode> {
     };
     match args.split_first() {
         Some((first, rest)) if first == "run" => Some(run_cli::main(rest).await),
+        Some((first, rest)) if first == "send" => Some(send_cli::main(rest).await),
         Some((first, rest)) if first == "import" => Some(import_cli::main(rest, &places)),
         _ => None,
     }
@@ -158,9 +162,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_and_import_are_commands_and_anything_else_starts_the_app() {
+    async fn run_send_and_import_are_commands_and_anything_else_starts_the_app() {
         assert_eq!(
             subcommand(&words(&["run", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["send", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(
