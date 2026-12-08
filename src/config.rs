@@ -42,7 +42,7 @@ pub struct Config {
     pub keys: UserKeys,
 }
 
-/// What the app takes from the settings: how to draw, and what each key does.
+/// The settings the app runs with.
 #[derive(Debug)]
 pub struct Settings {
     pub theme: Theme,

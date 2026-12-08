@@ -373,7 +373,6 @@ fn api_request(
         url,
         method,
         headers: crate::headers::merge(headers),
-        query_params: Default::default(),
         body,
         response_handlers: vec![],
     }

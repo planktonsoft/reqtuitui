@@ -27,6 +27,7 @@ use crate::keymap::{self, Action, Context};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
+use crate::query;
 use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::variables;
 use crate::vim::{VimMode, apply_vim_style, handle_vim_key};
@@ -204,9 +205,24 @@ pub enum UserInput {
 
 /// Applies one key press or paste.
 pub fn handle(app: &mut App, input: UserInput) -> Vec<Effect> {
-    match input {
+    let url = app.url_input.value().to_string();
+    let params = app.params_input.lines().to_vec();
+    let effects = match input {
         UserInput::Key(key) => step(app, key),
         UserInput::Paste(text) => paste(app, &text),
+    };
+    sync_query(app, &url, &params);
+    effects
+}
+
+/// Brings the URL and the Params pane back in step after an edit to either, given both as
+/// they were before it.
+fn sync_query(app: &mut App, url: &str, params: &[String]) {
+    let now = app.url_input.value().to_string();
+    match query::sync((url, &now), (params, app.params_input.lines())) {
+        query::Sync::Url(url) => app.url_input = tui_input::Input::new(url),
+        query::Sync::Params(lines) => app.params_input = tui_textarea::TextArea::new(lines),
+        query::Sync::None => {}
     }
 }
 
@@ -268,6 +284,7 @@ const POPUPS: &[Popup] = &[
 const PANES: &[(Focus, Context)] = &[
     (Focus::Sidebar, Context::Sidebar),
     (Focus::UrlBar, Context::UrlBar),
+    (Focus::ParamsEditor, Context::Editor),
     (Focus::HeadersEditor, Context::Editor),
     (Focus::BodyEditor, Context::Editor),
     (Focus::Response, Context::Response),
@@ -638,6 +655,7 @@ enum TextBox {
     CookieJar,
     Import,
     Variables,
+    Params,
     Headers,
     Body,
 }
@@ -681,6 +699,7 @@ fn paste_target(app: &App) -> Option<PasteInto> {
     }
     match app.focus {
         Focus::UrlBar => Some(PasteInto::Line(TextLine::Url)),
+        Focus::ParamsEditor => Some(PasteInto::Lines(TextBox::Params)),
         Focus::HeadersEditor => Some(PasteInto::Lines(TextBox::Headers)),
         Focus::BodyEditor => Some(PasteInto::Lines(TextBox::Body)),
         Focus::Sidebar | Focus::Response => None,
@@ -696,6 +715,7 @@ fn text_area<'t, 'a>(
         TextBox::CookieJar => &mut app.cookie_input,
         TextBox::Import => &mut app.import_input,
         TextBox::Variables => &mut app.env_var_input,
+        TextBox::Params => &mut app.params_input,
         TextBox::Headers => &mut app.headers_input,
         TextBox::Body => &mut app.body_input,
     }
@@ -960,7 +980,8 @@ fn pretty_body(response: &ApiResponse) -> String {
 fn next_focus(focus: &Focus) -> Focus {
     match focus {
         Focus::Sidebar => Focus::UrlBar,
-        Focus::UrlBar => Focus::HeadersEditor,
+        Focus::UrlBar => Focus::ParamsEditor,
+        Focus::ParamsEditor => Focus::HeadersEditor,
         Focus::HeadersEditor => Focus::BodyEditor,
         Focus::BodyEditor => Focus::Response,
         Focus::Response => Focus::Sidebar,
@@ -1004,7 +1025,6 @@ fn new_request(app: &mut App) -> Vec<Effect> {
         method: HttpMethod::GET,
         headers: HashMap::new(),
         response_handlers: vec![],
-        query_params: HashMap::new(),
         body: RequestBody {
             body_type: BodyType::None,
             content: None,
@@ -1148,10 +1168,16 @@ fn open_cookies(app: &mut App) -> Vec<Effect> {
 }
 
 fn toggle_zoom(app: &mut App) -> Vec<Effect> {
-    if matches!(app.focus, Focus::HeadersEditor | Focus::BodyEditor) {
+    if matches!(
+        app.focus,
+        Focus::ParamsEditor | Focus::HeadersEditor | Focus::BodyEditor
+    ) {
         app.zoom_editor_open = !app.zoom_editor_open;
     } else {
-        set_status(app, "❗ You can only zoom the Headers or Body editors.");
+        set_status(
+            app,
+            "❗ You can only zoom the Params, Headers or Body editors.",
+        );
     }
     vec![]
 }
@@ -1503,27 +1529,33 @@ fn commit_url(app: &mut App) {
     }
 }
 
-/// A key in the headers or body editor: typing (or vim keys, when enabled) goes to the
+/// The editor the focus is on; the body editor for a pane that isn't one.
+fn focused_editor<'t, 'a>(app: &'t mut App<'a>) -> &'t mut tui_textarea::TextArea<'a> {
+    let text_box = match app.focus {
+        Focus::ParamsEditor => TextBox::Params,
+        Focus::HeadersEditor => TextBox::Headers,
+        _ => TextBox::Body,
+    };
+    text_area(app, text_box)
+}
+
+/// A key in the params, headers or body editor: typing (or vim keys, when enabled) goes to the
 /// focused editor, and Esc returns to the sidebar, from vim's Normal mode only.
 fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    let editor = match app.focus {
-        Focus::HeadersEditor => &mut app.headers_input,
-        _ => &mut app.body_input,
-    };
-    apply_vim_style(editor, app.vim_emulation_active, app.vim_mode);
+    let vim_on = app.vim_emulation_active;
     // Read before the key: Esc in Insert mode switches to Normal, and only an Esc pressed
     // in Normal mode leaves the editor, as in Vim.
-    let was_normal = app.vim_mode == VimMode::Normal;
-    if app.vim_emulation_active && handle_vim_key(editor, key, &mut app.vim_mode) {
-        if key.code == KeyCode::Esc && was_normal {
-            leave_editor(app);
-        }
-        return vec![];
-    }
-    if key.code == KeyCode::Esc {
-        leave_editor(app);
-    } else {
+    let mode_before = app.vim_mode;
+    let mut mode = mode_before;
+    let editor = focused_editor(app);
+    apply_vim_style(editor, vim_on, mode_before);
+    let vim_took_it = vim_on && handle_vim_key(editor, key, &mut mode);
+    if !vim_took_it && key.code != KeyCode::Esc {
         editor.input(key);
+    }
+    app.vim_mode = mode;
+    if key.code == KeyCode::Esc && (!vim_took_it || mode_before == VimMode::Normal) {
+        leave_editor(app);
     }
     vec![]
 }
@@ -1790,7 +1822,6 @@ mod tests {
             method,
             headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
             response_handlers: vec![],
-            query_params: HashMap::new(),
             body: RequestBody {
                 body_type,
                 content: Some("{}".to_string()),
@@ -2474,7 +2505,7 @@ mod tests {
         let mut app = app();
         app.zoom_editor_open = true;
         let mut seen = vec![];
-        for _ in 0..5 {
+        for _ in 0..6 {
             step(&mut app, key(KeyCode::Tab));
             seen.push(format!("{:?}", app.focus));
             assert!(!app.zoom_editor_open);
@@ -2483,6 +2514,7 @@ mod tests {
             seen,
             [
                 "UrlBar",
+                "ParamsEditor",
                 "HeadersEditor",
                 "BodyEditor",
                 "Response",
@@ -2680,7 +2712,15 @@ mod tests {
     fn a_paste_goes_to_the_field_that_takes_typing() {
         /// A field: its name, how to open it empty, and how to read it back.
         type Case = (&'static str, fn(&mut App), fn(&mut App) -> String);
-        let cases: [Case; 7] = [
+        let cases: [Case; 8] = [
+            (
+                "params",
+                |app| {
+                    app.focus = Focus::ParamsEditor;
+                    app.params_input = tui_textarea::TextArea::default();
+                },
+                |app| app.params_input.lines().join("|"),
+            ),
             (
                 "headers",
                 |app| {
@@ -2968,9 +3008,9 @@ mod tests {
         assert!(!app.zoom_editor_open);
         assert_eq!(
             status(&app),
-            "❗ You can only zoom the Headers or Body editors."
+            "❗ You can only zoom the Params, Headers or Body editors."
         );
-        for focus in [Focus::HeadersEditor, Focus::BodyEditor] {
+        for focus in [Focus::ParamsEditor, Focus::HeadersEditor, Focus::BodyEditor] {
             app.focus = focus;
             step(&mut app, key(KeyCode::F(2)));
             assert!(app.zoom_editor_open);
@@ -3397,6 +3437,84 @@ mod tests {
             HashMap::from([("X-Id".into(), "7".into())])
         );
         assert_eq!(tree_request(&app, "r1").body.content.as_deref(), Some("{}"));
+    }
+
+    /// Types `text` the way the terminal delivers it, through [`handle`], which keeps the URL
+    /// and the Params pane in step.
+    fn handle_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            assert!(handle(app, UserInput::Key(ch(c))).is_empty());
+        }
+    }
+
+    #[test]
+    fn params_typed_in_the_params_pane_become_the_urls_query_and_are_saved() {
+        let mut app = app();
+        app.url_input = tui_input::Input::new("http://h/r1?old=1#top".into());
+        app.params_input = tui_textarea::TextArea::default();
+        app.focus = Focus::ParamsEditor;
+        handle_text(&mut app, "q=a b");
+        assert_eq!(app.url_input.value(), "http://h/r1?q=a%20b#top");
+        handle(&mut app, UserInput::Key(key(KeyCode::Enter)));
+        handle_text(&mut app, "tag={{t}}");
+        handle(&mut app, UserInput::Paste("\ntag=2".into()));
+        assert_eq!(
+            app.url_input.value(),
+            "http://h/r1?q=a%20b&tag={{t}}&tag=2#top"
+        );
+        only(step(&mut app, ctrl('s')));
+        assert_eq!(
+            tree_request(&app, "r1").url,
+            "http://h/r1?q=a%20b&tag={{t}}&tag=2#top"
+        );
+    }
+
+    #[test]
+    fn a_url_typed_in_the_url_bar_shows_its_params() {
+        let mut app = app();
+        app.url_input = tui_input::Input::new("http://h?a=1".into());
+        app.focus = Focus::UrlBar;
+        handle_text(&mut app, "&b=x%20y");
+        assert_eq!(app.params_input.lines(), ["a=1", "b=x y"]);
+        handle(&mut app, UserInput::Paste("&c".into()));
+        assert_eq!(app.params_input.lines(), ["a=1", "b=x y", "c"]);
+    }
+
+    #[test]
+    fn selecting_a_request_shows_its_params() {
+        let mut app = app();
+        let mut req = tree_request(&app, "r1");
+        req.url = "http://h?id=7&id=8".into();
+        app.update_request_in_tree(&req);
+        app.sync_ui_to_selected_node();
+        assert_eq!(app.params_input.lines(), ["id=7", "id=8"]);
+        app.selected_node_idx = 1;
+        app.sync_ui_to_selected_node();
+        assert_eq!(app.params_input.lines(), [""], "a folder has no params");
+    }
+
+    #[test]
+    fn selecting_another_request_keeps_its_url_as_written() {
+        let mut app = app();
+        let mut req = tree_request(&app, "r1");
+        req.url = "http://h?a=b+c".into();
+        app.update_request_in_tree(&req);
+        app.selected_node_idx = 1;
+        app.sync_ui_to_selected_node();
+        app.focus = Focus::Sidebar;
+        handle(&mut app, UserInput::Key(key(KeyCode::Up)));
+        assert_eq!(app.url_input.value(), "http://h?a=b+c");
+        assert_eq!(app.params_input.lines(), ["a=b c"]);
+    }
+
+    #[test]
+    fn moving_through_the_params_leaves_a_hand_typed_url_as_it_is() {
+        let mut app = app();
+        app.url_input = tui_input::Input::new("http://h?a=%41".into());
+        app.params_input = tui_textarea::TextArea::new(query::lines("http://h?a=%41"));
+        app.focus = Focus::ParamsEditor;
+        handle(&mut app, UserInput::Key(key(KeyCode::Left)));
+        assert_eq!(app.url_input.value(), "http://h?a=%41");
     }
 
     #[test]
