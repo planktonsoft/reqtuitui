@@ -205,13 +205,14 @@ mod tests {
     #[test]
     fn the_screen_ticks_the_keys_that_arrived_in_columns() {
         let mut check = Check::new(Keymap::default().keys());
+        check.record(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
         check.record(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         let rows = screen(&check, 82);
         assert!(rows[0].contains(" reqtuitui keys: press each key; Ctrl+C twice stops "));
         let total = Keymap::default().keys().len();
         assert!(
             rows[1].contains(&format!(
-                "tmux: 1 of {total} keys arrived. Last key: Ctrl+S"
+                "tmux: 2 of {total} keys arrived. Last key: Ctrl+S"
             )),
             "{rows:#?}"
         );
