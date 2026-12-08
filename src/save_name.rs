@@ -70,8 +70,8 @@ fn extension(content_type: &str) -> Option<&'static str> {
         .map(|(_, ext)| *ext)
 }
 
-/// `name` with every character outside letters, digits, `.`, `-` and `_` made `_`, and
-/// without leading dots, so it cannot name a hidden file or step out of the folder.
+/// `name` made a plain file name in the folder: unsafe characters become `_`, leading dots
+/// go (no hidden file, no `..`); an empty result is `response`.
 fn safe(name: &str) -> String {
     let name: String = name
         .chars()

@@ -424,8 +424,8 @@ impl Shell<'_> {
                 bytes,
                 replace,
             } => {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                let path = save_response::resolve(&path, home.as_deref());
+                // dirs knows the home folder on every platform; Windows sets no HOME.
+                let path = save_response::resolve(&path, dirs::home_dir().as_deref());
                 Ok(write_file(&path, &bytes, replace))
             }
         }

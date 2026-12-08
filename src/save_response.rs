@@ -43,8 +43,10 @@ const TRANSITIONS: &[(Stage, Event, Option<Stage>)] = &[
     (ConfirmingOverwrite, Keep, Some(Naming)),
 ];
 
-/// The stage `event` moves a save in `stage` to, `None` when it closes; an error for a
-/// move the table does not have.
+/// Where a save goes next. A typed path is written unless a file is already there; that
+/// file is replaced only after the user says yes; a no, or a failed write, goes back to the
+/// path; Esc closes. The next stage is `None` once the popup closes, and a move the table
+/// does not have is an error.
 pub fn step(stage: Stage, event: Event) -> Result<Option<Stage>, String> {
     TRANSITIONS
         .iter()
@@ -102,8 +104,7 @@ mod tests {
 
     #[test]
     fn the_table_is_the_issues_list_of_moves() {
-        // A typed path is written unless a file is there; that file is replaced only after
-        // a yes; a no, or a failed write, goes back to the path; Esc closes.
+        // The rule as `step` states it, move by move.
         let allowed = [
             (Naming, Exists, Some(ConfirmingOverwrite)),
             (Naming, Written, None),
