@@ -80,6 +80,7 @@ pub enum Action {
     Send,
     Quit,
     ToggleHelp,
+    ToggleMouse,
     CloseHelp,
     HelpDown,
     HelpUp,
@@ -286,6 +287,14 @@ pub const BINDINGS: &[Binding] = &[
         &[key(KeyCode::F(1))],
         A::ToggleHelp,
         "Show or hide these keys",
+    ),
+    // While the app takes the mouse, the terminal's own drag-to-select stops; most
+    // terminals still select with Shift held, and turning the mouse off brings it back.
+    row(
+        C::Always,
+        &[key(KeyCode::F(9))],
+        A::ToggleMouse,
+        "Mouse on or off (Shift+drag selects text either way)",
     ),
     // Most terminals report Ctrl+Enter as Enter, unless the shell turns on the kitty
     // keyboard protocol, which only some support: F5 sends in all of them.

@@ -1,12 +1,21 @@
 //! Checking which of the app's keys a terminal can send, for `reqtuitui keys`.
 //!
-//! The user presses every key the keymap binds; each one that arrives as itself is ticked.
-//! What never arrives is what that terminal can't send, and needs the fallback the docs give.
+//! The user presses every key the keymap binds, clicks and turns the wheel; each one that
+//! arrives as itself is ticked. What never arrives is what that terminal can't send, and
+//! needs the fallback the docs give.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::key_events;
 use crate::keymap::Key;
+use crate::mouse::Gesture;
+
+/// The mouse gestures the app acts on, as the check and its report name them.
+pub const GESTURES: &[(Gesture, &str)] = &[
+    (Gesture::Click, "click"),
+    (Gesture::ScrollUp, "wheel up"),
+    (Gesture::ScrollDown, "wheel down"),
+];
 
 /// Environment variables that name the terminal (or multiplexer) they are set in. The first
 /// set wins, so a multiplexer is named before the terminal it runs in.
@@ -46,6 +55,8 @@ pub struct Check {
     others: Vec<Key>,
     releases: usize,
     last: Option<Key>,
+    /// The mouse gestures that have arrived.
+    gestures: Vec<Gesture>,
 }
 
 /// Ctrl+C, the key that stops the check when pressed twice in a row: once is a key to check.
@@ -63,11 +74,40 @@ impl Check {
             others: vec![],
             releases: 0,
             last: None,
+            gestures: vec![],
         }
     }
 
-    /// Records one key event; returns whether the check is over: every key has arrived, or
-    /// Ctrl+C came twice in a row.
+    /// Records one mouse gesture; returns whether the check is over, as [`Check::record`].
+    pub fn record_gesture(&mut self, gesture: Gesture) -> bool {
+        if !self.gestures.contains(&gesture) {
+            self.gestures.push(gesture);
+        }
+        self.complete()
+    }
+
+    /// Whether every key and every mouse gesture has arrived.
+    pub fn complete(&self) -> bool {
+        self.missing().is_empty() && self.missing_gestures().is_empty()
+    }
+
+    /// Each mouse gesture, as named, and whether it has arrived.
+    pub fn gestures(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
+        GESTURES
+            .iter()
+            .map(|(gesture, name)| (*name, self.gestures.contains(gesture)))
+    }
+
+    /// The names of the mouse gestures that have not arrived.
+    fn missing_gestures(&self) -> Vec<&'static str> {
+        self.gestures()
+            .filter(|(_, seen)| !seen)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Records one key event; returns whether the check is over: every key and mouse
+    /// gesture has arrived, or Ctrl+C came twice in a row.
     pub fn record(&mut self, event: KeyEvent) -> bool {
         if !key_events::acts_on(event.kind) {
             self.releases += 1;
@@ -83,7 +123,7 @@ impl Check {
         if !list.contains(&key) {
             list.push(key);
         }
-        stop || self.missing().is_empty()
+        stop || self.complete()
     }
 
     /// Each wanted key, what it does, and whether it has arrived, in the keymap's order.
@@ -126,13 +166,20 @@ impl Check {
             ));
         }
         out.push_str(&format!("Key releases dropped: {}\n", self.releases));
+        let gestures = GESTURES.len();
+        let lost = self.missing_gestures();
+        let mouse = format!("{} of {gestures}", gestures - lost.len());
+        out.push_str(&format!("Mouse that arrived: {mouse}\n"));
+        if !lost.is_empty() {
+            out.push_str(&format!("Mouse never arrived: {}\n", lost.join(", ")));
+        }
         let names: Vec<Key> = missing.iter().map(|(key, _)| *key).collect();
         let never = match names.is_empty() {
             true => "none".to_string(),
             false => labels(&names),
         };
         out.push_str(&format!(
-            "\nRow for the docs:\n| {terminal} | {arrived} of {total} | {never} |\n"
+            "\nRow for the docs:\n| {terminal} | {arrived} of {total} | {never} | {mouse} |\n"
         ));
         out
     }
@@ -221,8 +268,32 @@ mod tests {
             check.last(),
             Some(key(KeyCode::Char('j'), KeyModifiers::CONTROL))
         );
-        assert!(check.record(press(key(KeyCode::Enter, KeyModifiers::CONTROL))));
+        assert!(
+            !check.record(press(key(KeyCode::Enter, KeyModifiers::CONTROL))),
+            "the mouse is still to come"
+        );
         assert!(check.missing().is_empty());
+        assert!(!check.record_gesture(Gesture::Click));
+        assert!(
+            !check.record_gesture(Gesture::Click),
+            "a gesture counts once"
+        );
+        assert!(!check.record_gesture(Gesture::ScrollDown));
+        assert_eq!(
+            check.gestures().collect::<Vec<_>>(),
+            [("click", true), ("wheel up", false), ("wheel down", true)]
+        );
+        assert!(check.record_gesture(Gesture::ScrollUp));
+        assert!(check.complete());
+    }
+
+    #[test]
+    fn the_last_key_can_end_the_check_after_the_mouse() {
+        let mut check = Check::new(vec![(STOP, "Quit")]);
+        for (gesture, _) in GESTURES {
+            assert!(!check.record_gesture(*gesture));
+        }
+        assert!(check.record(press(STOP)));
     }
 
     #[test]
@@ -245,6 +316,7 @@ mod tests {
             KeyModifiers::NONE,
             KeyEventKind::Release,
         ));
+        check.record_gesture(Gesture::ScrollUp);
         assert_eq!(
             check.report("tmux"),
             "Terminal: tmux\n\
@@ -252,13 +324,23 @@ mod tests {
              Never arrived:\n  Ctrl+Enter  (Send)\n  F5  (Send)\n\
              Other keys that arrived: Ctrl+J\n\
              Key releases dropped: 1\n\
-             \nRow for the docs:\n| tmux | 1 of 3 | Ctrl+Enter, F5 |\n"
+             Mouse that arrived: 1 of 3\n\
+             Mouse never arrived: click, wheel down\n\
+             \nRow for the docs:\n| tmux | 1 of 3 | Ctrl+Enter, F5 | 1 of 3 |\n"
         );
         let mut all = sample();
         for (k, _, _) in sample().keys() {
             all.record(press(k));
         }
-        assert!(all.report("x").ends_with("| x | 3 of 3 | none |\n"));
+        for (gesture, _) in GESTURES {
+            all.record_gesture(*gesture);
+        }
+        let report = all.report("x");
+        assert!(
+            report.ends_with("| x | 3 of 3 | none | 3 of 3 |\n"),
+            "{report}"
+        );
+        assert!(!report.contains("Mouse never arrived"), "{report}");
     }
 
     fn any_key() -> impl Strategy<Value = Key> {

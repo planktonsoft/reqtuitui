@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use tui_input::backend::crossterm::EventHandler;
+use tui_textarea::CursorMove;
 use uuid::Uuid;
 
 use crate::app::{
@@ -29,6 +30,7 @@ use crate::keymap::{self, Action, Context};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
+use crate::mouse::{self, Do, Gesture, Mouse, Target};
 use crate::query;
 use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::save_name;
@@ -91,6 +93,9 @@ pub enum Io {
         bytes: Arc<[u8]>,
         replace: bool,
     },
+    /// Have the terminal report the mouse to the app (`true`), or keep it for selecting
+    /// text (`false`).
+    CaptureMouse(bool),
 }
 
 /// What an [`Io`] read, for the [`Then`] that uses it; most read nothing.
@@ -283,6 +288,8 @@ pub enum UserInput {
     /// Text pasted into the terminal, whole: bracketed paste delivers it as one event
     /// instead of as keystrokes.
     Paste(String),
+    /// A click or a turn of the wheel.
+    Mouse(Mouse),
 }
 
 /// Applies one key press or paste.
@@ -293,6 +300,7 @@ pub fn handle(app: &mut App, input: UserInput) -> Vec<Effect> {
     let effects = match input {
         UserInput::Key(key) => step(app, key),
         UserInput::Paste(text) => paste(app, &text),
+        UserInput::Mouse(mouse) => mouse_input(app, mouse),
     };
     sync_query(app, &url, &params);
     if app.tree_search.is_some() && search_text(app) != query {
@@ -428,6 +436,91 @@ pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     }
 }
 
+/// Does what `mouse` does where it was, as [`mouse::plan`] says: the actions a key runs,
+/// and focusing, selecting and placing the cursor as the keys do. Nothing while the mouse
+/// is off, or while a popup, a search or filter line or a zoomed editor has the keys: the
+/// panes under them are not where they were drawn, or not shown at all.
+fn mouse_input(app: &mut App, mouse: Mouse) -> Vec<Effect> {
+    let Some(target) = mouse::hit(&app.areas, mouse.at).filter(|_| takes_the_mouse(app)) else {
+        return vec![];
+    };
+    let target = beyond_the_list(app, target);
+    let double = clicked_twice(app, target, mouse);
+    mouse::plan(target, mouse.gesture, double)
+        .into_iter()
+        .flat_map(|step| mouse_step(app, step))
+        .collect()
+}
+
+/// Whether clicks and the wheel act now: the mouse is on and only the panes are shown.
+fn takes_the_mouse(app: &App) -> bool {
+    app.mouse && !app.zoom_editor_open && !POPUPS.iter().any(|(is_open, ..)| is_open(app))
+}
+
+/// `target`, with a sidebar row below the last one as the sidebar itself, so a double click
+/// there opens nothing.
+fn beyond_the_list(app: &App, target: Target) -> Target {
+    match target {
+        Target::Row(row) if row >= app.get_visible_nodes().len() => {
+            Target::Pane(Focus::Sidebar, None)
+        }
+        target => target,
+    }
+}
+
+/// Whether `mouse` is the second click of a double click on a sidebar row; any other click
+/// starts afresh.
+fn clicked_twice(app: &mut App, target: Target, mouse: Mouse) -> bool {
+    let (double, last) = match (mouse.gesture, target) {
+        (Gesture::Click, Target::Row(row)) => mouse::double_click(app.last_click, row, mouse.ms),
+        (Gesture::Click, _) => (false, None),
+        _ => (false, app.last_click),
+    };
+    app.last_click = last;
+    double
+}
+
+/// Does one step of a mouse plan.
+fn mouse_step(app: &mut App, step: Do) -> Vec<Effect> {
+    match step {
+        Do::Focus(focus) => app.focus = focus,
+        Do::Select(row) => select_row(app, row),
+        Do::PlaceCursor(column, row) => place_cursor(app, column, row),
+        Do::Run(action) => return run(app, action),
+    }
+    vec![]
+}
+
+/// Selects row `row` of the sidebar, as moving there with the keys does.
+fn select_row(app: &mut App, row: usize) {
+    if row != app.selected_node_idx && row < app.get_visible_nodes().len() {
+        app.selected_node_idx = row;
+        app.sync_ui_to_selected_node();
+    }
+}
+
+/// Puts the focused text field's cursor at the cell (`column`, `row`) of what it shows,
+/// or as near as its text allows. Wide characters count as one cell.
+fn place_cursor(app: &mut App, column: u16, row: u16) {
+    match app.focus {
+        Focus::UrlBar => {
+            let url = std::mem::take(&mut app.url_input);
+            app.url_input = url.with_cursor(usize::from(column));
+        }
+        _ => {
+            let editor = focused_editor(app);
+            // The editor shows its text from a scrolled-to line, which it keeps to itself:
+            // moving the cursor to the top and back into view lands on that line.
+            editor.move_cursor(CursorMove::Jump(0, 0));
+            editor.move_cursor(CursorMove::InViewport);
+            let (top, left) = editor.cursor();
+            let to =
+                |start: usize, by: u16| u16::try_from(start).unwrap_or(u16::MAX).saturating_add(by);
+            editor.move_cursor(CursorMove::Jump(to(top, row), to(left, column)));
+        }
+    }
+}
+
 /// Does `action`.
 fn run(app: &mut App, action: Action) -> Vec<Effect> {
     match ACTIONS.iter().find(|(a, _)| *a == action) {
@@ -499,6 +592,7 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
         vec![]
     }),
     (Action::ToggleHelp, toggle_help),
+    (Action::ToggleMouse, toggle_mouse),
     (Action::CloseHelp, |app| {
         app.help = None;
         vec![]
@@ -1201,6 +1295,26 @@ fn next_focus(focus: &Focus) -> Focus {
         Focus::BodyEditor => Focus::Response,
         Focus::Response => Focus::Sidebar,
     }
+}
+
+/// Turns the mouse off, so the terminal selects text as usual, or back on.
+fn toggle_mouse(app: &mut App) -> Vec<Effect> {
+    app.mouse = !app.mouse;
+    app.last_click = None;
+    let (ok, failed) = match app.mouse {
+        true => ("Mouse on", "turn the mouse on"),
+        false => (
+            "Mouse off: drag to select text as usual",
+            "turn the mouse off",
+        ),
+    };
+    vec![Effect {
+        io: Io::CaptureMouse(app.mouse),
+        then: Then::Report {
+            ok: ok.to_string(),
+            failed,
+        },
+    }]
 }
 
 fn cycle_focus(app: &mut App) -> Vec<Effect> {
@@ -5156,5 +5270,219 @@ mod tests {
         send(&mut app, key(KeyCode::Down));
         send(&mut app, key(KeyCode::Left));
         assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+    }
+
+    // --- Mouse ---
+
+    /// Draws `app` on a 100×40 screen, as the app does before reading the next input, so
+    /// clicks land on what was drawn.
+    fn drawn(app: &mut App) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, app)).unwrap();
+    }
+
+    fn mouse_at(app: &mut App, gesture: Gesture, x: u16, y: u16, ms: u64) -> Vec<Effect> {
+        drawn(app);
+        handle(
+            app,
+            UserInput::Mouse(Mouse {
+                gesture,
+                at: ratatui::layout::Position::new(x, y),
+                ms,
+            }),
+        )
+    }
+
+    fn click(app: &mut App, x: u16, y: u16, ms: u64) -> Vec<Effect> {
+        mouse_at(app, Gesture::Click, x, y, ms)
+    }
+
+    /// The screen cell of row `row` of the sidebar's list.
+    fn sidebar_row(app: &mut App, row: u16) -> (u16, u16) {
+        drawn(app);
+        (app.areas.sidebar.x + 2, app.areas.sidebar.y + 1 + row)
+    }
+
+    #[test]
+    fn a_click_on_a_row_selects_it_and_a_double_click_does_what_enter_does() {
+        let mut app = app();
+        app.focus = Focus::BodyEditor;
+        let (x, y) = sidebar_row(&mut app, 1);
+        assert!(click(&mut app, x, y, 1000).is_empty());
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(!app.expanded_folders.contains("f1"));
+
+        click(&mut app, x, y, 1300);
+        assert!(app.expanded_folders.contains("f1"), "a double click opens");
+        click(&mut app, x, y, 1500);
+        assert!(
+            app.expanded_folders.contains("f1"),
+            "a third click is one click"
+        );
+        click(&mut app, x, y, 2100);
+        assert!(
+            app.expanded_folders.contains("f1"),
+            "too slow to be a double"
+        );
+
+        let (x, y) = sidebar_row(&mut app, 0);
+        click(&mut app, x, y, 3000);
+        let sent = click(&mut app, x, y, 3100);
+        assert_eq!(selected_id(&app).as_deref(), Some("r1"));
+        assert!(
+            sent.iter().any(|e| matches!(e.io, Io::SendRequest(..))),
+            "a double click on a request sends it, as Enter does"
+        );
+    }
+
+    #[test]
+    fn a_click_below_the_last_row_only_focuses_the_sidebar() {
+        let mut app = app();
+        app.focus = Focus::UrlBar;
+        let (x, y) = sidebar_row(&mut app, 9);
+        click(&mut app, x, y, 1000);
+        let effects = click(&mut app, x, y, 1100);
+        assert!(effects.is_empty(), "nothing is sent");
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(selected_id(&app).as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn a_click_elsewhere_between_two_clicks_on_a_row_ends_the_double_click() {
+        let mut app = app();
+        let (x, y) = sidebar_row(&mut app, 1);
+        click(&mut app, x, y, 1000);
+        // The sidebar's border: a click on no row.
+        let border = app.areas.sidebar.x;
+        click(&mut app, border, y, 1100);
+        click(&mut app, x, y, 1200);
+        assert!(!app.expanded_folders.contains("f1"));
+        mouse_at(&mut app, Gesture::ScrollDown, x, y, 1250);
+        click(&mut app, x, y, 1300);
+        assert!(
+            app.expanded_folders.contains("f1"),
+            "the wheel between keeps the first click"
+        );
+    }
+
+    #[test]
+    fn a_click_in_a_text_field_focuses_it_and_puts_the_cursor_there() {
+        let mut app = app();
+        drawn(&mut app);
+        let url = app.areas.url;
+        click(&mut app, url.x + 1 + 4, url.y + 1, 0);
+        assert_eq!(app.focus, Focus::UrlBar);
+        assert_eq!(app.url_input.cursor(), 4);
+        click(&mut app, url.right() - 2, url.y + 1, 0);
+        assert_eq!(
+            app.url_input.cursor(),
+            app.url_input.value().chars().count(),
+            "past the end of the text: at its end"
+        );
+
+        app.body_input = TextArea::new(vec!["{".into(), "  \"a\": 1".into(), "}".into()]);
+        drawn(&mut app);
+        let body = app.areas.body;
+        click(&mut app, body.x + 1 + 3, body.y + 1 + 1, 0);
+        assert_eq!(app.focus, Focus::BodyEditor);
+        assert_eq!(app.body_input.cursor(), (1, 3));
+        click(&mut app, body.x + 1 + 30, body.y + 1 + 5, 0);
+        assert_eq!(
+            app.body_input.cursor(),
+            (2, 1),
+            "below the text: its last line"
+        );
+
+        let headers = app.areas.headers;
+        click(&mut app, headers.x + 1, headers.y + 1, 0);
+        assert_eq!(app.focus, Focus::HeadersEditor);
+        assert_eq!(app.headers_input.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn a_click_in_a_scrolled_editor_lands_on_the_line_shown_there() {
+        let mut app = app();
+        app.focus = Focus::BodyEditor;
+        app.body_input = TextArea::new((0..40).map(|n| format!("line {n}")).collect());
+        app.body_input.move_cursor(CursorMove::Bottom);
+        drawn(&mut app);
+        let body = app.areas.body;
+        let shown = body.height - 2;
+        click(&mut app, body.x + 1 + 2, body.y + 1, 0);
+        assert_eq!(app.body_input.cursor(), (usize::from(40 - shown), 2));
+        click(&mut app, body.x + 1, body.bottom() - 2, 0);
+        assert_eq!(app.body_input.cursor(), (39, 0));
+    }
+
+    #[test]
+    fn a_click_on_the_method_runs_the_next_method_action() {
+        let mut app = app();
+        drawn(&mut app);
+        let method = app.areas.method;
+        assert_eq!(method.width, "[GET]".len() as u16);
+        click(&mut app, method.x, method.y, 0);
+        assert_eq!(tree_request(&app, "r1").method, HttpMethod::POST);
+        let response = app.areas.response;
+        click(&mut app, response.x + 3, response.y + 2, 0);
+        assert_eq!(app.focus, Focus::Response);
+    }
+
+    #[test]
+    fn the_wheel_over_the_sidebar_moves_the_selection() {
+        let mut app = app();
+        let (x, y) = sidebar_row(&mut app, 0);
+        mouse_at(&mut app, Gesture::ScrollDown, x, y, 0);
+        assert_eq!(selected_id(&app).as_deref(), Some("f1"));
+        mouse_at(&mut app, Gesture::ScrollUp, x, y, 0);
+        assert_eq!(selected_id(&app).as_deref(), Some("r1"));
+        assert_eq!(app.focus, Focus::Sidebar, "the wheel does not focus");
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_when_off_or_under_a_popup_or_a_zoomed_editor() {
+        let blocked: [fn(&mut App); 4] = [
+            |app| app.mouse = false,
+            |app| app.env_popup_open = true,
+            |app| {
+                app.focus = Focus::BodyEditor;
+                app.zoom_editor_open = true;
+            },
+            |app| {
+                open_tree_search(app);
+            },
+        ];
+        for (n, block) in blocked.into_iter().enumerate() {
+            let mut app = app();
+            app.focus = Focus::UrlBar;
+            let (x, y) = sidebar_row(&mut app, 1);
+            block(&mut app);
+            let (selected, focus) = (selected_id(&app), app.focus);
+            assert!(click(&mut app, x, y, 0).is_empty());
+            mouse_at(&mut app, Gesture::ScrollDown, x, y, 0);
+            assert_eq!(selected_id(&app), selected, "case {n}");
+            assert_eq!(app.focus, focus, "case {n}");
+        }
+    }
+
+    #[test]
+    fn f9_turns_the_mouse_off_and_back_on() {
+        let mut app = app();
+        app.last_click = Some((0, 5));
+        let off = only(step(&mut app, key(KeyCode::F(9))));
+        assert!(matches!(off.io, Io::CaptureMouse(false)));
+        assert_report(
+            &off,
+            "Mouse off: drag to select text as usual",
+            "turn the mouse off",
+        );
+        assert!(!app.mouse);
+        assert_eq!(app.last_click, None);
+        app.env_popup_open = true;
+        let on = only(step(&mut app, key(KeyCode::F(9))));
+        assert!(matches!(on.io, Io::CaptureMouse(true)));
+        assert_report(&on, "Mouse on", "turn the mouse on");
+        assert!(app.mouse, "F9 works in popups too");
     }
 }

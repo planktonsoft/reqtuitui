@@ -38,6 +38,8 @@ pub const THEME_VAR: &str = "REQTUITUI_THEME";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub theme: Option<String>,
+    /// Whether the app takes the mouse when it starts; on unless set to `false`.
+    pub mouse: Option<bool>,
     #[serde(default)]
     pub keys: UserKeys,
 }
@@ -47,6 +49,8 @@ pub struct Config {
 pub struct Settings {
     pub theme: Theme,
     pub keymap: Keymap,
+    /// Whether the app takes the mouse when it starts.
+    pub mouse: bool,
 }
 
 /// The settings `text` holds, or why it can't be read.
@@ -105,7 +109,11 @@ pub fn load(
     let theme = load_theme(&config, dir, var)?;
     let keymap = user_keys::keymap(&config.keys)
         .map_err(|e| parse_error("read keys", path.as_deref().unwrap_or(Path::new(FILE)))(e))?;
-    Ok(Settings { theme, keymap })
+    Ok(Settings {
+        theme,
+        keymap,
+        mouse: config.mouse.unwrap_or(true),
+    })
 }
 
 /// The theme to draw with, from `config`, the themes in `dir` and the environment as `var`
@@ -167,6 +175,7 @@ mod tests {
             parse("theme = \"light\"").unwrap(),
             Config {
                 theme: Some("light".into()),
+                mouse: None,
                 keys: UserKeys::new(),
             }
         );
@@ -182,6 +191,7 @@ mod tests {
     fn the_environment_wins_then_the_file_then_dark() {
         let set = Config {
             theme: Some("light".into()),
+            mouse: None,
             keys: UserKeys::new(),
         };
         assert_eq!(theme_name(Some("mine"), &set), "mine");
@@ -298,6 +308,19 @@ mod tests {
         fs::remove_file(dir.0.join(FILE)).unwrap();
         fs::create_dir(dir.0.join(FILE)).unwrap();
         assert!(load(&dir, &[]).unwrap_err().contains("read settings"));
+    }
+
+    #[test]
+    fn the_mouse_is_on_unless_the_file_turns_it_off() {
+        let dir = TempDir::new();
+        assert!(settings(&dir, &[]).unwrap().mouse);
+        assert!(super::load(None, &vars(&[])).unwrap().mouse);
+        fs::write(dir.0.join(FILE), "mouse = false\n").unwrap();
+        assert!(!settings(&dir, &[]).unwrap().mouse);
+        fs::write(dir.0.join(FILE), "mouse = true\n").unwrap();
+        assert!(settings(&dir, &[]).unwrap().mouse);
+        fs::write(dir.0.join(FILE), "mouse = \"off\"\n").unwrap();
+        assert!(settings(&dir, &[]).is_err(), "only true or false");
     }
 
     #[test]

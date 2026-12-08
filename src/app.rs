@@ -237,6 +237,14 @@ pub struct App<'a> {
     /// clock, so cookie expiry is decided from this value.
     pub clock: i64,
 
+    // --- Mouse ---
+    /// Whether the app takes the mouse; off, the terminal selects text as usual.
+    pub mouse: bool,
+    /// Where the panes were last drawn, for finding what a click hits.
+    pub areas: crate::mouse::Areas,
+    /// The last click on a sidebar row, for telling a double click.
+    pub last_click: crate::mouse::LastClick,
+
     // --- Zen Mode State ---
     pub zoom_editor_open: bool,
 
@@ -300,6 +308,10 @@ impl<'a> App<'a> {
             cookie_input: tui_textarea::TextArea::default(),
             cookie_jar: CookieJar::default(),
             clock: 0,
+
+            mouse: true,
+            areas: crate::mouse::Areas::default(),
+            last_click: None,
 
             zoom_editor_open: false,
 
