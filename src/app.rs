@@ -179,6 +179,9 @@ pub struct App<'a> {
     /// The key help, when open; it takes every key until closed.
     pub help: Option<HelpView>,
 
+    /// What each key does: the built-in keys, with the user's own from their settings.
+    pub keymap: crate::keymap::Keymap,
+
     /// The history popup: a request's past responses, newest first.
     pub history_list: Option<HistoryList>,
 
@@ -257,6 +260,7 @@ impl<'a> App<'a> {
             rename_input: Input::default(),
             pending_delete: None,
             help: None,
+            keymap: crate::keymap::Keymap::default(),
             history_list: None,
             auth_form: None,
             theme: crate::theme::Theme::default(),
