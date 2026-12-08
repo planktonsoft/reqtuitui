@@ -23,6 +23,7 @@ use crate::headers;
 use crate::history::{self, HistoryEntry, HistoryKey};
 use crate::importer;
 use crate::json_filter::FilterError;
+use crate::key_events;
 use crate::keymap::{self, Action, Context};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
@@ -385,7 +386,11 @@ pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     let place = place(app);
     match app.keymap.action(&keymap::layers(place), key) {
         Some(action) => run(app, action),
-        None => type_key(app, place, key),
+        None => type_key(
+            app,
+            place,
+            key_events::typed(key, key_events::ALTGR_IS_CTRL_ALT),
+        ),
     }
 }
 

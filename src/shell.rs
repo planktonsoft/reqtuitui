@@ -34,6 +34,7 @@ use crate::errors;
 use crate::handler::{self, HandlerOutcome};
 use crate::history_store::{self, HistoryStore};
 use crate::input::{self, Effect, Io, Output, UserInput};
+use crate::key_events;
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
@@ -506,10 +507,11 @@ async fn apply_input<B: Backend>(
     Ok(())
 }
 
-/// The key press or paste in a terminal event; `None` for mouse, resize and focus events.
+/// The key press or paste in a terminal event; `None` for a key's release and for mouse,
+/// resize and focus events.
 pub fn user_input(event: Event) -> Option<UserInput> {
     match event {
-        Event::Key(key) => Some(UserInput::Key(key)),
+        Event::Key(key) if key_events::acts_on(key.kind) => Some(UserInput::Key(key)),
         Event::Paste(text) => Some(UserInput::Paste(text)),
         _ => None,
     }
@@ -1717,6 +1719,16 @@ mod tests {
             Some(UserInput::Paste("a\nb".into()))
         );
         assert_eq!(user_input(Event::FocusGained), None);
+        let released = KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        );
+        assert_eq!(
+            user_input(Event::Key(released)),
+            None,
+            "Windows reports releases"
+        );
     }
 
     #[test]

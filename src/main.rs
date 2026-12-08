@@ -20,7 +20,10 @@ mod importer;
 mod input;
 mod json_filter;
 mod json_tree;
+mod key_check;
+mod key_events;
 mod keymap;
+mod keys_cli;
 mod line_search;
 mod models;
 mod oauth;
@@ -78,7 +81,7 @@ async fn main() -> ExitCode {
 
 /// The exit status of the command `args` name, if it is one that runs without the terminal
 /// UI: `run` sends requests for CI, `send` sends one and prints its response, `import`
-/// imports a Postman collection into ./http.
+/// imports a Postman collection into ./http, `keys` checks which keys the terminal sends.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
     let places = import_cli::Places {
         root: Path::new(WORKSPACE_ROOT),
@@ -89,6 +92,7 @@ async fn subcommand(args: &[String]) -> Option<ExitCode> {
         Some((first, rest)) if first == "send" => Some(send_cli::main(rest).await),
         Some((first, rest)) if first == "export" => Some(export_cli::main(rest).await),
         Some((first, rest)) if first == "import" => Some(import_cli::main(rest, &places)),
+        Some((first, rest)) if first == "keys" => Some(keys_cli::main(rest)),
         _ => None,
     }
 }

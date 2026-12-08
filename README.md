@@ -429,7 +429,44 @@ The app stops at startup, naming the table and what is wrong, for:
 - a key that would do two things where it is pressed (for example a sidebar key that every pane already uses);
 - a plain character in a place where you type text (`always`, `panes`, the URL bar, the editors and the popups' text fields), since it could no longer be typed there; hold `ctrl` or `alt` with it.
 
-**`Ctrl + C`** always quits and **`F1`** always opens the help, whatever the file says, so a bad setting can't lock you out; you can add more keys for both. How Ctrl+Enter and some other keys arrive depends on your terminal (see `F5` above), which is often why a key needs changing.
+**`Ctrl + C`** always quits and **`F1`** always opens the help, whatever the file says, so a bad setting can't lock you out; you can add more keys for both. How Ctrl+Enter and some other keys arrive depends on your terminal (see [Terminals and keys](#terminals-and-keys)), which is often why a key needs changing.
+
+### Terminals and keys
+
+Terminals differ in which key combinations they pass on to programs. To see what yours sends, run this in it:
+
+```bash
+reqtuitui keys
+```
+
+It shows every key reqtuitui uses, your own rebinds included, and ticks each one as it arrives. Press them all. It stops once every key has arrived, or when you press `Ctrl + C` twice in a row. Then it prints:
+- the keys that never arrived, with what each one does;
+- a row for the table below.
+
+It exits 1 if a key never arrived. Run it in the terminal itself, without redirecting its output: it draws its screen there.
+
+| Terminal | Keys that arrived | Never arrived |
+|---|---|---|
+| tmux 3.4 | 48 of 49 | Ctrl+Enter |
+| Windows Terminal | not yet checked | |
+| macOS Terminal | not yet checked | |
+| iTerm2 | not yet checked | |
+| GNU Screen | not yet checked | |
+| a plain Linux console | not yet checked | |
+
+If you check one of these, please send its row in an issue or a pull request.
+
+When a key doesn't arrive, use its other key, or bind one that does in [`config.toml`](#key-bindings):
+
+| Key | Use instead |
+|---|---|
+| `Ctrl + Enter` (send) | `F5` |
+| `Shift + Up` / `Shift + Down` (scroll the response) | `PageUp` / `PageDown`, or `Ctrl + U` / `Ctrl + D` |
+| `F1` (help) | `?` in the sidebar and the response pane |
+
+More on how keys arrive:
+- **Key releases.** Terminals with the kitty keyboard protocol can also report a key being let go. reqtuitui acts only on presses and on the repeats of a held key; releases are dropped, so no key acts twice.
+- **AltGr on Windows.** Windows reports AltGr as Ctrl + Alt. On Windows, a printable character typed with Ctrl + Alt (such as `@`, `{` or `€` on many European layouts) is typed as that character in text fields, not taken as a shortcut.
 
 ### Cookie Jar Management
 
