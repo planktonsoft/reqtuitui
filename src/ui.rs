@@ -917,6 +917,13 @@ mod tests {
             .unwrap();
 
         assert!(app.zoom_editor_open);
+        let buf = terminal.backend().buffer();
+        let corner = buf
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "┌")
+            .expect("the editor's box is drawn");
+        assert_eq!(corner.fg, app.theme.editor);
     }
 
     #[test]
@@ -1040,6 +1047,45 @@ mod tests {
         assert!(screen.contains("Configs: api, other"), "{screen}");
         app.auth_form = form(folder, auth::Kind::OAuth2, &[""], &[]);
         assert!(draw(&mut app).contains("Configs: none in the active environment (Security.Auth)"));
+    }
+
+    #[test]
+    fn the_focus_colour_marks_the_focused_pane_the_selected_row_and_environment() {
+        let mut app = sample_app();
+        let focus = Color::Rgb(1, 2, 3);
+        app.theme.focus = focus;
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut drawn = |app: &mut App| {
+            terminal.draw(|f| render(f, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let marked_boxes = |buf: &ratatui::buffer::Buffer| {
+            let area = buf.area;
+            (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .filter(|&at| buf[at].symbol() == "┌" && buf[at].fg == focus)
+                .collect::<Vec<_>>()
+        };
+
+        app.focus = Focus::Sidebar;
+        let buf = drawn(&mut app);
+        assert_eq!(marked_boxes(&buf), [(0, 0)]);
+        assert_eq!(buf[(1, 1)].fg, focus, "the selected row");
+        assert_ne!(buf[(1, 2)].fg, focus, "the row below it");
+
+        app.focus = Focus::UrlBar;
+        let boxes = marked_boxes(&drawn(&mut app));
+        assert_eq!(boxes.len(), 1);
+        assert_ne!(boxes, [(0, 0)]);
+
+        app.env_popup_open = true;
+        app.env_popup_selected_idx = 0;
+        let buf = drawn(&mut app);
+        let chosen = buf
+            .content()
+            .iter()
+            .any(|cell| cell.fg == focus && cell.modifier.contains(Modifier::REVERSED));
+        assert!(chosen, "the selected environment");
     }
 
     #[test]

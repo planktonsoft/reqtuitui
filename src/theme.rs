@@ -209,6 +209,13 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn a_colour_as_near_the_grey_ramp_as_the_cube_takes_the_cube() {
+        // (0, 0, 12) is 144 from both black in the cube (16) and the first grey (232).
+        assert_eq!(nearest_256(0, 0, 12), 16);
+        assert_eq!(nearest_256(9, 9, 9), 232);
+    }
+
+    #[test]
     fn the_built_in_themes_define_every_role() {
         for (name, text) in BUILT_IN {
             assert!(parse(text).is_ok(), "{name}: {:?}", parse(text));

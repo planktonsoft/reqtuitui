@@ -960,6 +960,28 @@ mod tests {
         (rows, styles)
     }
 
+    #[test]
+    fn a_new_theme_recolours_what_was_already_drawn() {
+        let mut viewer = ResponseViewer::new();
+        let keys = |viewer: &mut ResponseViewer| {
+            let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+            let resp = response(r#"{"k":1}"#);
+            terminal
+                .draw(|f| viewer.render(f, f.area(), false, Some(&resp), false))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            buf.content()
+                .iter()
+                .filter(|cell| cell.symbol() == "k")
+                .map(|cell| cell.fg)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&mut viewer), [Theme::default().json_key]);
+        let light = crate::theme::parse(crate::theme::built_in("light").unwrap()).unwrap();
+        viewer.set_theme(light.clone());
+        assert_eq!(keys(&mut viewer), [light.json_key]);
+    }
+
     const NESTED: &str = r#"{"a":{"b":{"c":1}},"list":[1,2,3],"s":"x"}"#;
 
     const PEOPLE: &str = r#"{"items":[{"name":"Ann"},{"name":"Bo"}]}"#;
