@@ -141,6 +141,14 @@ pub enum UiMessage {
     HandlersRan(String, HandlerOutcome),
 }
 
+/// The sidebar's request search: the query typed so far and the row selected before it
+/// opened, to return to on cancel.
+#[derive(Debug, Clone, Default)]
+pub struct TreeSearch {
+    pub query: Input,
+    pub previous: usize,
+}
+
 /// The help overlay for the place it was opened from, with its scroll offset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HelpView {
@@ -181,6 +189,9 @@ pub struct App<'a> {
 
     /// The key help, when open; it takes every key until closed.
     pub help: Option<HelpView>,
+
+    /// The sidebar's request search, while it is open: the sidebar shows only what it finds.
+    pub tree_search: Option<TreeSearch>,
 
     /// What each key does: the built-in keys, with the user's own from their settings.
     pub keymap: crate::keymap::Keymap,
@@ -264,6 +275,7 @@ impl<'a> App<'a> {
             rename_input: Input::default(),
             pending_delete: None,
             help: None,
+            tree_search: None,
             keymap: crate::keymap::Keymap::default(),
             history_list: None,
             auth_form: None,
@@ -333,8 +345,11 @@ impl<'a> App<'a> {
         }
     }
 
-    // Recursively flattens the collection into a 1D list for the UI
+    /// The sidebar's rows: what the open search finds, else the tree with its open folders.
     pub fn get_visible_nodes(&self) -> Vec<VisibleNode> {
+        if let Some(query) = self.search_query() {
+            return crate::tree_search::found(&self.root_collection.items, query);
+        }
         let mut result = Vec::new();
         Self::flatten_items(
             &self.root_collection.items,
@@ -343,6 +358,12 @@ impl<'a> App<'a> {
             &mut result,
         );
         result
+    }
+
+    /// The open search's query, if it has any words: an empty one shows the whole tree.
+    pub fn search_query(&self) -> Option<&str> {
+        let query = self.tree_search.as_ref()?.query.value();
+        (!query.trim().is_empty()).then_some(query)
     }
 
     fn flatten_items(
