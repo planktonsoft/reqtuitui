@@ -441,7 +441,6 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         method: request.method.clone(),
         headers: crate::headers::merge(request.headers.iter().cloned()),
         response_handlers: request.response_handlers.clone(),
-        query_params: HashMap::new(),
         body: RequestBody {
             body_type,
             content: request.body.clone(),
@@ -576,7 +575,6 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::new(),
             response_handlers: vec![],
-            query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,

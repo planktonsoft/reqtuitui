@@ -76,7 +76,6 @@ pub struct ApiRequest {
     pub url: String,
     pub method: HttpMethod,
     pub headers: HashMap<String, String>,
-    pub query_params: HashMap<String, String>,
     pub body: RequestBody,
     /// The JetBrains response handlers after the request in its `.http` file, in order.
     /// The file keeps them; the app runs them once a response arrives.

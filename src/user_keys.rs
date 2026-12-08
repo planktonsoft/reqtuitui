@@ -195,6 +195,7 @@ fn split_key(text: &str) -> (Vec<&str>, &str) {
     (held, name)
 }
 
+/// The modifier `name` names, in any case.
 fn modifier(name: &str) -> Option<KeyModifiers> {
     let name = name.to_ascii_lowercase();
     MODIFIERS.iter().find(|(n, _)| *n == name).map(|(_, m)| *m)

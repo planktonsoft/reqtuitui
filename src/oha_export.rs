@@ -42,7 +42,6 @@ mod tests {
     use crate::importer::split_args;
     use crate::models::{BodyType, HttpMethod, RequestBody};
     use proptest::prelude::*;
-    use std::collections::HashMap;
 
     fn request(
         method: HttpMethod,
@@ -61,7 +60,6 @@ mod tests {
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect(),
             response_handlers: vec![],
-            query_params: HashMap::new(),
             body: RequestBody {
                 body_type,
                 content: content.map(String::from),

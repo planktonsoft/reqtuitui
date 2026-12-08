@@ -8,8 +8,9 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **cURL Support:** Import and parse cURL commands directly into the UI, and copy any request back out as a cURL command.
 - **JSON Support:** Built-in JSON formatting and request bodies.
 - **Themes:** Dark and light built in, your own as TOML files, and `NO_COLOR` respected. See [Themes](#themes).
-- **Zen Mode:** Full-screen zoom for Headers and Body editors to focus on editing.
-- **Your own editor:** `F6` opens the headers or body in `$VISUAL` or `$EDITOR`. See [Editing in your own editor](#editing-in-your-own-editor).
+- **Query parameters:** A Params pane shows the URL's query as `name=value` lines and keeps both in step as you edit either. See [Query parameters](#query-parameters).
+- **Zen Mode:** Full-screen zoom for the Params, Headers and Body editors to focus on editing.
+- **Your own editor:** `F6` opens the params, headers or body in `$VISUAL` or `$EDITOR`. See [Editing in your own editor](#editing-in-your-own-editor).
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
@@ -65,7 +66,7 @@ reqtuitui
 - **`Ctrl + C`**: Quit
 - **`F1`**: Show the keys of the pane or popup you are in
 - **`Ctrl + Enter`** or **`F5`**: Send the selected request from any pane, with the URL, headers and body as the editors show them, saved or not. `Ctrl + Enter` works in terminals that support the kitty keyboard protocol (kitty, WezTerm, foot, Ghostty, recent Alacritty), which reqtuitui turns on there; other terminals report it as plain `Enter`, so use `F5`.
-- **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body -> Response)
+- **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Params -> Headers -> Body -> Response)
 - **`Ctrl + N`**: Create a new request
 - **`Ctrl + F`**: Create a new folder
 - **`Ctrl + S`**: Save the current request/collection (or save within the Cookie Jar popup)
@@ -75,10 +76,10 @@ reqtuitui
 - **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD)
 - **`Ctrl + B`**: Cycle request body type (None, RawJson, RawText, FormData)
 - **`Ctrl + R`**: Rename selected folder or request
-- **`F2`**: Toggle Zen Mode (zoom/unzoom) for Headers and Body editors
+- **`F2`**: Toggle Zen Mode (zoom/unzoom) for the Params, Headers and Body editors
 - **`F3`**: Format JSON request body (when Body editor is focused)
-- **`F4`**: Toggle Vim mode for the Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
-- **`F6`**: Edit the focused Headers or Body editor in `$VISUAL` or `$EDITOR`
+- **`F4`**: Toggle Vim mode for the Params, Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
+- **`F6`**: Edit the focused Params, Headers or Body editor in `$VISUAL` or `$EDITOR`
 - **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + K`**: Copy response body to clipboard
 - **`Esc`**: Close popups or cancel actions
@@ -178,11 +179,20 @@ An OAuth2 config lives under `Security.Auth` in an environment, as JetBrains rea
 
 The first request that uses `{{$auth.token("my-api")}}` fetches a token from the token URL; later ones reuse it until 30 seconds before it expires (`expires_in`), then fetch a new one. Tokens are kept in memory only and never written to disk, so the app fetches a fresh one after a restart, and `reqtuitui run` fetches once per run. The client id and secret are sent as a Basic header; `"Client Credentials": "in body"` sends them in the form instead. Only the client-credentials grant is supported; a request whose config is missing, incomplete or refused by the server fails with the reason.
 
+### Query parameters
+
+The Params pane, beside Headers, shows the URL's query string as one `name=value` line per parameter, in order, with repeated names kept; a line without `=` is a parameter with no value (`?flag`). The URL is the one place the query is stored, and the pane follows it:
+
+- Typing or pasting in the URL bar rewrites the pane's lines.
+- Typing or pasting in the pane rewrites the URL's query, keeping the address and any `#fragment`. Empty lines are left out.
+
+Lines are decoded so they read plainly and percent-encoded as they go into the URL: `q=hello world` becomes `q=hello%20world`, and `&`, `=`, `+`, `#` and `%` inside a name or value are encoded too. A `+` in the URL reads as a space, as servers read form-encoded queries. `{{variables}}` are left as they are, in names and values, so they still fill in when the request is sent. A URL typed by hand keeps its own encoding until you edit its params.
+
 ### Editing in your own editor
 
-Press **`F6`** in the Headers or Body editor to edit its text in your own editor: `$VISUAL` if it is set, else `$EDITOR` (for example `export EDITOR=vim`, or `EDITOR="code --wait"` for an editor that would otherwise return at once). The words of the variable are split at spaces; quotes are not read.
+Press **`F6`** in the Params, Headers or Body editor to edit its text in your own editor: `$VISUAL` if it is set, else `$EDITOR` (for example `export EDITOR=vim`, or `EDITOR="code --wait"` for an editor that would otherwise return at once). The words of the variable are split at spaces; quotes are not read.
 
-- The text goes into a temporary file whose extension fits it, so your editor highlights it: `.json` for a `RawJson` body, `.txt` for headers and other bodies. The file is removed afterwards.
+- The text goes into a temporary file whose extension fits it, so your editor highlights it: `.json` for a `RawJson` body, `.txt` for params, headers and other bodies. The file is removed afterwards.
 - reqtuitui gives the editor the terminal as a shell would (normal screen, normal keys), and redraws itself in full when the editor exits.
 - When the editor exits successfully, what you saved replaces the editor's text; press `Ctrl+S` to save the request.
 - If neither variable is set, the editor can't be started, or it exits with an error, the status line says so and the text is kept as it was.
@@ -387,7 +397,7 @@ rename = ["f8"]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor`, `response`, `filter_line`, and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 

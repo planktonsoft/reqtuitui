@@ -26,6 +26,7 @@ mod oauth;
 mod oha_export;
 mod parser;
 mod postman;
+mod query;
 mod response_viewer;
 mod run;
 mod run_cli;

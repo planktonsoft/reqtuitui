@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Edit in your own editor (#50): **`F6`** in the Headers or Body editor opens its text in `$VISUAL` or `$EDITOR`, as a `.json` file for a JSON body and `.txt` otherwise. The app hands the terminal over while the editor runs and redraws in full after. The saved text replaces the editor's; a missing editor or a failed exit is reported and the text is kept.
+- Query parameters (#49): a **Params** pane beside Headers shows the URL's query as `name=value` lines, decoded, in order and with repeated names kept, and writes edits back into the URL percent-encoded, leaving `{{variables}}` as they are. Editing either side updates the other.
+- Edit in your own editor (#50): **`F6`** in the Params, Headers or Body editor opens its text in `$VISUAL` or `$EDITOR`, as a `.json` file for a JSON body and `.txt` otherwise. The app hands the terminal over while the editor runs and redraws in full after. The saved text replaces the editor's; a missing editor or a failed exit is reported and the text is kept.
 - Your own key bindings (#48): `[keys.<place>]` tables in `config.toml` replace an action's keys in a pane or popup, or unbind it with `[]`. The `F1` help shows the keys in use. An unknown place, action or key, a key that would do two things where it is pressed, or a plain character where text is typed stops the app at startup, naming the table and the problem. `Ctrl+C` always quits and `F1` always opens the help.
 - Send from any pane (#47): **`Ctrl+Enter`** or **`F5`** sends the selected request from the URL bar, the editors or the response pane, with the edits not yet saved. `Ctrl+Enter` needs a terminal with the kitty keyboard protocol, which reqtuitui turns on where it is supported; `F5` works everywhere.
 - Key help (#43): **`F1`** anywhere, or **`?`** in the sidebar and the response pane, lists the keys of the pane or popup you are in. Every key binding now lives in one table, which both handles the keys and writes the help.
@@ -33,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A header the editor could not read, or a second copy of a header, was dropped without a word, so the request went out without it (#33).
 - Two spellings of one header (`Accept`, `accept`) are both sent; before, one replaced the other at random.
 - A `Set-Cookie` the cookie rules refuse is reported in the status line instead of disappearing.
+
+### Removed
+- The `query_params` field of a request, which was never filled or sent; the URL holds the query (#49). Requests saved with it still load.
 
 ## [0.5.0] - 2026-12-04
 
