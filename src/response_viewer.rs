@@ -390,18 +390,18 @@ fn title(view: View, focused: bool, filter: Option<String>) -> String {
 /// The title's view name and its keys.
 fn title_parts(view: View, focused: bool) -> (&'static str, &'static str) {
     match (focused, view) {
-        (false, View::Raw) => ("Response", "(PgUp/PgDn to scroll | Ctrl+C to copy)"),
+        (false, View::Raw) => ("Response", "(PgUp/PgDn to scroll | Ctrl+K to copy)"),
         (false, View::Tree) => (
             "Response tree",
-            "(Tab here to move and fold | Ctrl+C to copy)",
+            "(Tab here to move and fold | Ctrl+K to copy)",
         ),
         (true, View::Raw) => (
             "Response",
-            "(j/k scroll | t tree | / filter | Ctrl+C to copy)",
+            "(j/k scroll | t tree | / filter | c copy | ? keys)",
         ),
         (true, View::Tree) => (
             "Response tree",
-            "(j/k move | Enter fold | t raw | / filter)",
+            "(j/k move | Enter fold | t raw | / filter | ? keys)",
         ),
     }
 }
@@ -1071,7 +1071,7 @@ mod tests {
         );
         assert_eq!(
             title(View::Raw, false, Some("[$.a] ".to_string())),
-            " Response [$.a] (PgUp/PgDn to scroll | Ctrl+C to copy) "
+            " Response [$.a] (PgUp/PgDn to scroll | Ctrl+K to copy) "
         );
     }
 
@@ -1697,7 +1697,7 @@ mod tests {
             };
 
             let block = Block::default()
-                .title(" Response (PgUp/PgDn to scroll | Ctrl+C to copy) ")
+                .title(" Response (PgUp/PgDn to scroll | Ctrl+K to copy) ")
                 .borders(Borders::ALL);
             let inner = block.inner(area);
             let paragraph = Paragraph::new(response_content).wrap(Wrap { trim: false });

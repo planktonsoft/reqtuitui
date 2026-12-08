@@ -6,13 +6,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use tui_input::backend::crossterm::EventHandler;
 use uuid::Uuid;
 
 use crate::app::{
-    App, AuthForm, AuthTarget, CurrentScreen, Focus, HistoryList, NodeType, PendingDelete,
-    UiMessage, VisibleNode,
+    App, AuthForm, AuthTarget, CurrentScreen, Focus, HelpView, HistoryList, NodeType,
+    PendingDelete, UiMessage, VisibleNode,
 };
 use crate::auth;
 use crate::cookies::{CookieError, CookieJar};
@@ -23,6 +23,7 @@ use crate::headers;
 use crate::history::{self, HistoryEntry, HistoryKey};
 use crate::importer;
 use crate::json_filter::FilterError;
+use crate::keymap::{self, Action, Context};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
@@ -210,127 +211,382 @@ pub fn handle(app: &mut App, input: UserInput) -> Vec<Effect> {
 }
 
 type KeyHandler = fn(&mut App, KeyEvent) -> Vec<Effect>;
-/// An open popup: whether it is open, what its keys do, and where pasted text goes in it.
-type Popup = (fn(&App) -> bool, KeyHandler, Option<PasteInto>);
-type Shortcut = (fn(KeyEvent) -> bool, fn(&mut App) -> Vec<Effect>);
+type ActionHandler = fn(&mut App) -> Vec<Effect>;
+/// An open popup: whether it is open, the keymap context of its keys, and where pasted text
+/// goes in it.
+type Popup = (fn(&App) -> bool, Context, Option<PasteInto>);
 
 /// Open popups take every key and every paste. When several are open, the first in this
 /// list wins.
 const POPUPS: &[Popup] = &[
+    (|app| app.help.is_some(), Context::Help, None),
     (
         |app| app.cookie_popup_open,
-        cookie_popup_key,
+        Context::CookieJar,
         Some(PasteInto::Lines(TextBox::CookieJar)),
     ),
     (
         |app| app.import_popup_open,
-        import_popup_key,
+        Context::Import,
         Some(PasteInto::Lines(TextBox::Import)),
     ),
     (
         |app| app.new_env_popup_open,
-        new_env_popup_key,
+        Context::NewEnvironment,
         Some(PasteInto::Line(TextLine::NewEnvironment)),
     ),
     (
         |app| app.env_var_popup_open,
-        env_var_popup_key,
+        Context::Variables,
         Some(PasteInto::Lines(TextBox::Variables)),
     ),
-    (|app| app.env_popup_open, env_popup_key, None),
+    (|app| app.env_popup_open, Context::Environments, None),
     (
         |app| app.rename_popup_open,
-        rename_popup_key,
+        Context::Rename,
         Some(PasteInto::Line(TextLine::Rename)),
     ),
     (
         |app| app.response_viewer.is_filtering(),
-        filter_line_key,
+        Context::FilterLine,
         Some(PasteInto::Line(TextLine::Filter)),
     ),
-    (|app| app.history_list.is_some(), history_key, None),
+    (|app| app.history_list.is_some(), Context::History, None),
     (
         |app| app.auth_form.is_some(),
-        auth_form_key,
+        Context::Auth,
         Some(PasteInto::Line(TextLine::AuthField)),
     ),
-    (|app| app.pending_delete.is_some(), confirm_delete_key, None),
+    (
+        |app| app.pending_delete.is_some(),
+        Context::ConfirmDelete,
+        None,
+    ),
 ];
 
-/// Shortcuts that work from any pane, checked in order. They win over the focused pane's keys.
-const SHORTCUTS: &[Shortcut] = &[
-    (is_scroll_up, |app| {
-        app.response_viewer.scroll_up(3);
-        vec![]
-    }),
-    (is_scroll_down, |app| {
-        app.response_viewer.scroll_down(3);
-        vec![]
-    }),
-    (|k| is_ctrl(k, 'c'), copy_response),
-    (|k| k.code == KeyCode::Tab, cycle_focus),
-    (|k| is_ctrl(k, 'e'), open_env_popup),
-    (|k| is_ctrl(k, 's'), save_selected),
-    (|k| is_ctrl(k, 'n'), new_request),
-    (|k| is_ctrl(k, 'y'), cycle_method),
-    (|k| is_ctrl(k, 'b'), cycle_body_type),
-    (|k| is_ctrl(k, 'r'), open_rename),
-    (|k| is_ctrl(k, 'f'), new_folder),
-    (|k| is_ctrl(k, 'o'), open_import),
-    (|k| is_ctrl(k, 'g'), open_cookies),
-    (|k| k.code == KeyCode::F(2), toggle_zoom),
-    (|k| k.code == KeyCode::F(3), format_body),
-    (|k| k.code == KeyCode::F(4), toggle_vim),
+/// The keymap context of the focused pane.
+const PANES: &[(Focus, Context)] = &[
+    (Focus::Sidebar, Context::Sidebar),
+    (Focus::UrlBar, Context::UrlBar),
+    (Focus::HeadersEditor, Context::Editor),
+    (Focus::BodyEditor, Context::Editor),
+    (Focus::Response, Context::Response),
 ];
 
-/// Applies one key press: the open popup gets it, else a global shortcut, else the focused pane.
-pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    if let Some((_, handle, _)) = POPUPS.iter().find(|(is_open, ..)| is_open(app)) {
-        return handle(app, key);
-    }
-    if let Some((_, handle)) = SHORTCUTS.iter().find(|(matches, _)| matches(key)) {
-        return handle(app);
-    }
-    match app.focus {
-        Focus::Sidebar => sidebar_key(app, key),
-        Focus::UrlBar => url_bar_key(app, key),
-        Focus::HeadersEditor | Focus::BodyEditor => editor_key(app, key),
-        Focus::Response => response_key(app, key),
+/// Where keys go now: the open popup (or help), else the focused pane.
+fn place(app: &App) -> Context {
+    match POPUPS.iter().find(|(is_open, ..)| is_open(app)) {
+        Some((_, context, _)) => *context,
+        None => PANES
+            .iter()
+            .find(|(focus, _)| *focus == app.focus)
+            .map_or(Context::Sidebar, |(_, context)| *context),
     }
 }
 
-/// Keys in the response pane: `j`/`k` or the arrows move the tree's selection (or scroll raw
-/// text by a row), `Enter` or `Space` folds and unfolds, `t` switches between the tree and
-/// raw text, `/` opens the filter line, and `Esc` returns to the sidebar.
-fn response_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    match key.code {
-        KeyCode::Down | KeyCode::Char('j') => app.response_viewer.move_selection(1),
-        KeyCode::Up | KeyCode::Char('k') => app.response_viewer.move_selection(-1),
-        KeyCode::Enter | KeyCode::Char(' ') => {
-            app.response_viewer.toggle_fold();
+/// Applies one key press: what the keymap binds it to where it was pressed, else typing in
+/// that place's text field, if it has one.
+pub fn step(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    let place = place(app);
+    match keymap::action(&keymap::layers(place), key) {
+        Some(action) => run(app, action),
+        None => type_key(app, place, key),
+    }
+}
+
+/// Does `action`.
+fn run(app: &mut App, action: Action) -> Vec<Effect> {
+    match ACTIONS.iter().find(|(a, _)| *a == action) {
+        Some((_, handle)) => handle(app),
+        None => vec![],
+    }
+}
+
+/// Types `key` into the text field of `place`; places without one ignore it.
+fn type_key(app: &mut App, place: Context, key: KeyEvent) -> Vec<Effect> {
+    match TYPING.iter().find(|(context, _)| *context == place) {
+        Some((_, handle)) => handle(app, key),
+        None => vec![],
+    }
+}
+
+/// The text field of each place that has one, for the keys the keymap leaves unbound.
+const TYPING: &[(Context, KeyHandler)] = &[
+    (Context::UrlBar, |app, key| {
+        app.url_input.handle_event(&Event::Key(key));
+        vec![]
+    }),
+    (Context::Editor, editor_key),
+    (Context::FilterLine, filter_line_key),
+    (Context::NewEnvironment, |app, key| {
+        app.new_env_input.handle_event(&Event::Key(key));
+        vec![]
+    }),
+    (Context::Variables, |app, key| {
+        app.env_var_input.input(key);
+        vec![]
+    }),
+    (Context::CookieJar, |app, key| {
+        app.cookie_input.input(key);
+        vec![]
+    }),
+    (Context::Import, |app, key| {
+        app.import_input.input(key);
+        vec![]
+    }),
+    (Context::Rename, |app, key| {
+        app.rename_input.handle_event(&Event::Key(key));
+        vec![]
+    }),
+    (Context::Auth, |app, key| {
+        if let Some(form) = app.auth_form.as_mut() {
+            type_in_field(form, key);
         }
-        KeyCode::Char('t') => switch_response_view(app),
-        KeyCode::Char('/') => app.response_viewer.open_filter_line(),
-        KeyCode::Esc => app.focus = Focus::Sidebar,
-        _ => {}
+        vec![]
+    }),
+];
+
+/// What each action of the keymap does.
+const ACTIONS: &[(Action, ActionHandler)] = &[
+    (Action::Quit, |app| {
+        app.current_screen = CurrentScreen::Exiting;
+        vec![]
+    }),
+    (Action::ToggleHelp, toggle_help),
+    (Action::CloseHelp, |app| {
+        app.help = None;
+        vec![]
+    }),
+    (Action::HelpDown, |app| scroll_help(app, 1)),
+    (Action::HelpUp, |app| scroll_help(app, -1)),
+    (Action::CycleFocus, cycle_focus),
+    (Action::NewRequest, new_request),
+    (Action::NewFolder, new_folder),
+    (Action::Save, save_selected),
+    (Action::OpenEnvironments, open_env_popup),
+    (Action::OpenCookies, open_cookies),
+    (Action::OpenImport, open_import),
+    (Action::CycleMethod, cycle_method),
+    (Action::CycleBodyType, cycle_body_type),
+    (Action::Rename, open_rename),
+    (Action::CopyResponse, copy_response),
+    (Action::ToggleZoom, toggle_zoom),
+    (Action::FormatBody, format_body),
+    (Action::ToggleVim, toggle_vim),
+    (Action::ScrollUp, |app| {
+        app.response_viewer.scroll_up(3);
+        vec![]
+    }),
+    (Action::ScrollDown, |app| {
+        app.response_viewer.scroll_down(3);
+        vec![]
+    }),
+    (Action::SelectNext, |app| {
+        select_next(app);
+        vec![]
+    }),
+    (Action::SelectPrevious, |app| {
+        select_previous(app);
+        vec![]
+    }),
+    (Action::Activate, activate_selected),
+    (Action::AskToDelete, |app| {
+        ask_to_delete_selected(app);
+        vec![]
+    }),
+    (Action::EditUrl, |app| {
+        app.focus = Focus::UrlBar;
+        vec![]
+    }),
+    (Action::OpenHistory, open_history),
+    (Action::OpenAuth, |app| {
+        open_auth_form(app);
+        vec![]
+    }),
+    (Action::CopyCurl, |app| copy_as_curl(app, Values::Kept)),
+    (Action::CopyCurlFilled, |app| {
+        copy_as_curl(app, Values::Filled)
+    }),
+    (Action::LeaveUrlBar, |app| {
+        leave_editor(app);
+        vec![]
+    }),
+    (Action::CommitUrl, |app| {
+        commit_url(app);
+        app.focus = Focus::Sidebar;
+        vec![]
+    }),
+    (Action::EditorEscape, |app| {
+        editor_key(app, KeyEvent::from(KeyCode::Esc))
+    }),
+    (Action::TreeDown, |app| {
+        app.response_viewer.move_selection(1);
+        vec![]
+    }),
+    (Action::TreeUp, |app| {
+        app.response_viewer.move_selection(-1);
+        vec![]
+    }),
+    (Action::Fold, |app| {
+        app.response_viewer.toggle_fold();
+        vec![]
+    }),
+    (Action::SwitchView, |app| {
+        switch_response_view(app);
+        vec![]
+    }),
+    (Action::OpenFilter, |app| {
+        app.response_viewer.open_filter_line();
+        vec![]
+    }),
+    (Action::BackToSidebar, |app| {
+        app.focus = Focus::Sidebar;
+        vec![]
+    }),
+    (Action::ApplyFilter, |app| {
+        let change = app.response_viewer.apply_filter_line();
+        filter_closed(app, change)
+    }),
+    (Action::CancelFilter, |app| {
+        let change = Ok(app.response_viewer.cancel_filter_line());
+        filter_closed(app, change)
+    }),
+    (Action::EnvironmentDown, |app| {
+        app.env_popup_selected_idx = (app.env_popup_selected_idx + 1).min(app.environments.len());
+        vec![]
+    }),
+    (Action::EnvironmentUp, |app| {
+        app.env_popup_selected_idx = app.env_popup_selected_idx.saturating_sub(1);
+        vec![]
+    }),
+    (Action::ChooseEnvironment, |app| {
+        choose_environment(app);
+        vec![]
+    }),
+    (Action::OpenNewEnvironment, |app| {
+        open_new_env_popup(app);
+        vec![]
+    }),
+    (Action::OpenVariables, |app| {
+        open_env_var_popup(app);
+        vec![]
+    }),
+    (Action::ToggleCertChecks, toggle_cert_checks),
+    (Action::CloseEnvironments, |app| {
+        app.env_popup_open = false;
+        vec![]
+    }),
+    (Action::AddEnvironment, add_new_environment),
+    (Action::CloseNewEnvironment, |app| {
+        app.new_env_popup_open = false;
+        vec![]
+    }),
+    (Action::SaveVariables, save_variables),
+    (Action::CloseVariables, |app| {
+        app.env_var_popup_open = false;
+        vec![]
+    }),
+    (Action::SaveCookies, save_cookies),
+    (Action::CloseCookies, |app| {
+        app.cookie_popup_open = false;
+        vec![]
+    }),
+    (Action::ImportCurl, import_curl),
+    (Action::CloseImport, |app| {
+        app.import_popup_open = false;
+        vec![]
+    }),
+    (Action::ConfirmRename, |app| {
+        app.rename_popup_open = false;
+        rename_selected(app)
+    }),
+    (Action::CloseRename, |app| {
+        app.rename_popup_open = false;
+        vec![]
+    }),
+    (Action::HistoryDown, |app| move_in_history(app, 1)),
+    (Action::HistoryUp, |app| move_in_history(app, -1)),
+    (Action::ShowPastResponse, |app| {
+        show_past_response(app);
+        vec![]
+    }),
+    (Action::CloseHistory, |app| {
+        app.history_list = None;
+        vec![]
+    }),
+    (Action::AuthUp, |app| auth_arrow(app, KeyCode::Up)),
+    (Action::AuthDown, |app| auth_arrow(app, KeyCode::Down)),
+    (Action::AuthLeft, |app| auth_arrow(app, KeyCode::Left)),
+    (Action::AuthRight, |app| auth_arrow(app, KeyCode::Right)),
+    (Action::SetAuth, set_auth),
+    (Action::CloseAuth, |app| {
+        app.auth_form = None;
+        vec![]
+    }),
+    (Action::Delete, |app| match app.pending_delete.take() {
+        Some(pending) => delete(app, pending),
+        None => vec![],
+    }),
+    (Action::KeepNode, |app| {
+        if let Some(pending) = app.pending_delete.take() {
+            set_status(app, format!("Kept {}.", pending.what));
+        }
+        vec![]
+    }),
+];
+
+/// Opens the help on the keys of the place it was asked from, or closes it.
+fn toggle_help(app: &mut App) -> Vec<Effect> {
+    app.help = match app.help {
+        Some(_) => None,
+        None => Some(HelpView {
+            layers: keymap::layers(place(app)),
+            scroll: 0,
+        }),
+    };
+    vec![]
+}
+
+/// Scrolls the help by `lines`, staying between its first line and its last.
+fn scroll_help(app: &mut App, lines: i16) -> Vec<Effect> {
+    if let Some(help) = app.help.as_mut() {
+        let last = keymap::help_height(&help.layers).saturating_sub(1);
+        help.scroll = help.scroll.saturating_add_signed(lines).min(last);
     }
     vec![]
 }
 
-/// Keys on the filter line, which takes every key while it is open: `Enter` applies the
-/// JSONPath query (an empty one clears the filter), `Esc` closes the line (clearing the filter
-/// if the line is empty), and the rest edit the text.
+/// Moves the history list's selection by `rows`, staying in the list.
+fn move_in_history(app: &mut App, rows: isize) -> Vec<Effect> {
+    if let Some(list) = app.history_list.as_mut() {
+        let last = list.entries.len().saturating_sub(1);
+        list.selected = list.selected.saturating_add_signed(rows).min(last);
+    }
+    vec![]
+}
+
+/// Passes an arrow key to the auth form.
+///
+/// Up and Down move between rows; on the kind row Left and Right change the kind, and in a
+/// field they move the cursor.
+fn auth_arrow(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    if let Some(form) = app.auth_form.as_mut() {
+        edit_auth_form(form, KeyEvent::from(code));
+    }
+    vec![]
+}
+
+/// A key typed on the filter line, which takes every key while it is open; `Enter` and
+/// `Esc` are the keymap's.
 fn filter_line_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    let change = match key.code {
-        KeyCode::Enter => app.response_viewer.apply_filter_line(),
-        KeyCode::Esc => Ok(app.response_viewer.cancel_filter_line()),
-        _ => {
-            if let Some(line) = app.response_viewer.filter_line() {
-                line.handle_event(&Event::Key(key));
-            }
-            return vec![];
-        }
-    };
+    if let Some(line) = app.response_viewer.filter_line() {
+        line.handle_event(&Event::Key(key));
+    }
+    vec![]
+}
+
+/// Reports how the filter line closed, or why it stayed open.
+fn filter_closed(app: &mut App, change: Result<FilterChange, FilterError>) -> Vec<Effect> {
     if let Some(message) = filter_status(change) {
         set_status(app, message);
     }
@@ -472,22 +728,6 @@ fn one_line(text: &str) -> String {
     text.trim_matches('\n').replace('\n', " ")
 }
 
-fn is_ctrl(key: KeyEvent, c: char) -> bool {
-    key.code == KeyCode::Char(c) && key.modifiers.contains(KeyModifiers::CONTROL)
-}
-
-fn is_shift(key: KeyEvent, code: KeyCode) -> bool {
-    key.code == code && key.modifiers.contains(KeyModifiers::SHIFT)
-}
-
-fn is_scroll_up(key: KeyEvent) -> bool {
-    key.code == KeyCode::PageUp || is_ctrl(key, 'u') || is_shift(key, KeyCode::Up)
-}
-
-fn is_scroll_down(key: KeyEvent) -> bool {
-    key.code == KeyCode::PageDown || is_ctrl(key, 'd') || is_shift(key, KeyCode::Down)
-}
-
 fn set_status(app: &mut App, message: impl Into<String>) {
     app.status_message = Some(message.into());
 }
@@ -529,15 +769,10 @@ fn leave_editor(app: &mut App) {
 
 // --- Popups ---
 
-fn cookie_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    if key.code == KeyCode::Esc {
-        app.cookie_popup_open = false;
-        return vec![];
-    }
-    if !is_ctrl(key, 's') {
-        app.cookie_input.input(key);
-        return vec![];
-    }
+/// Replaces the cookie jar with the cookie popup's text.
+///
+/// The popup closes once the text is read; on a bad line it stays open with the text kept.
+fn save_cookies(app: &mut App) -> Vec<Effect> {
     let lines = app.cookie_input.lines().iter().map(String::as_str);
     match CookieJar::from_lines(lines, app.clock) {
         Ok(jar) => {
@@ -557,15 +792,10 @@ fn cookie_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     }
 }
 
-fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    if key.code == KeyCode::Esc {
-        app.import_popup_open = false;
-        return vec![];
-    }
-    if !is_ctrl(key, 's') {
-        app.import_input.input(key); // Typing and pasting go straight into the text area
-        return vec![];
-    }
+/// Imports the curl command in the import popup as a new request.
+///
+/// The popup closes whether or not the command could be read.
+fn import_curl(app: &mut App) -> Vec<Effect> {
     app.import_popup_open = false;
     match importer::parse_curl(&app.import_input.lines().join("\n")) {
         Ok(request) => {
@@ -582,17 +812,6 @@ fn import_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             vec![]
         }
     }
-}
-
-fn new_env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    match key.code {
-        KeyCode::Esc => app.new_env_popup_open = false,
-        KeyCode::Enter => return add_new_environment(app),
-        _ => {
-            app.new_env_input.handle_event(&Event::Key(key));
-        }
-    }
-    vec![]
 }
 
 /// Saves the environment named in the popup. The name is its key in the env files, so it
@@ -631,15 +850,8 @@ fn environment_name_problem(app: &App, name: &str) -> Option<&'static str> {
         .then_some("An environment with that name exists already.")
 }
 
-fn env_var_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    if key.code == KeyCode::Esc {
-        app.env_var_popup_open = false;
-        return vec![];
-    }
-    if !is_ctrl(key, 's') {
-        app.env_var_input.input(key);
-        return vec![];
-    }
+/// Saves the variables in the popup to the environment selected in the list.
+fn save_variables(app: &mut App) -> Vec<Effect> {
     // Row 0 of the environment list is "No Environment", so row n is environment n - 1.
     let env_idx = app.env_popup_selected_idx.saturating_sub(1);
     let variables = match parse_env_vars_from_ui(app.env_var_input.lines()) {
@@ -659,33 +871,6 @@ fn env_var_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         ok,
         "❌ Failed to save variables: ",
     )]
-}
-
-fn env_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    match key.code {
-        KeyCode::Char('c') => return toggle_cert_checks(app),
-        KeyCode::Char('n') => open_new_env_popup(app),
-        KeyCode::Char('v') => open_env_var_popup(app),
-        KeyCode::Esc => app.env_popup_open = false,
-        KeyCode::Enter => choose_environment(app),
-        code => move_env_selection(app, code),
-    }
-    vec![]
-}
-
-/// Up/`k` and Down/`j` in the environment list. Row 0 is "No Environment", so the last
-/// row is `environments.len()`.
-fn move_env_selection(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Down | KeyCode::Char('j') => {
-            app.env_popup_selected_idx =
-                (app.env_popup_selected_idx + 1).min(app.environments.len())
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.env_popup_selected_idx = app.env_popup_selected_idx.saturating_sub(1)
-        }
-        _ => {}
-    }
 }
 
 /// Turns TLS certificate checks off, or back on, for the environment selected in the list,
@@ -732,23 +917,6 @@ fn choose_environment(app: &mut App) {
         Some(idx) => format!("🌍 Switched to environment: {}", app.environments[idx].name),
     };
     set_status(app, message);
-}
-
-fn rename_popup_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    match key.code {
-        KeyCode::Esc => {
-            app.rename_popup_open = false;
-            vec![]
-        }
-        KeyCode::Enter => {
-            app.rename_popup_open = false;
-            rename_selected(app)
-        }
-        _ => {
-            app.rename_input.handle_event(&Event::Key(key));
-            vec![]
-        }
-    }
 }
 
 fn rename_selected(app: &mut App) -> Vec<Effect> {
@@ -1017,31 +1185,6 @@ fn toggle_vim(app: &mut App) -> Vec<Effect> {
 
 // --- Panes ---
 
-fn sidebar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    match key.code {
-        KeyCode::Char(c) => return sidebar_letter(app, c),
-        KeyCode::Down => select_next(app),
-        KeyCode::Up => select_previous(app),
-        KeyCode::Enter => return activate_selected(app),
-        KeyCode::Delete | KeyCode::Backspace => ask_to_delete_selected(app),
-        _ => {}
-    }
-    vec![]
-}
-
-fn sidebar_letter(app: &mut App, c: char) -> Vec<Effect> {
-    match c {
-        'q' => app.current_screen = CurrentScreen::Exiting,
-        'j' => select_next(app),
-        'k' => select_previous(app),
-        'e' => app.focus = Focus::UrlBar,
-        'h' | 'y' | 'Y' => return selected_request_letter(app, c),
-        'a' => open_auth_form(app),
-        _ => {}
-    }
-    vec![]
-}
-
 /// Opens the auth popup on the selected node: a request's auth as its headers editor has
 /// it, or the auth all of a folder's requests share.
 fn open_auth_form(app: &mut App) {
@@ -1082,20 +1225,6 @@ fn open_auth_form(app: &mut App) {
         row: 0,
         configs,
     });
-}
-
-/// Keys in the auth popup: `Up`/`Down` move between the kind and the fields, `Left`/`Right`
-/// on the kind change it, typing edits a field, `Enter` sets the auth, `Esc` closes.
-fn auth_form_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    let Some(form) = app.auth_form.as_mut() else {
-        return vec![];
-    };
-    match key.code {
-        KeyCode::Esc => app.auth_form = None,
-        KeyCode::Enter => return set_auth(app),
-        _ => edit_auth_form(form, key),
-    }
-    vec![]
 }
 
 /// A key that moves in or edits the auth popup: rows, the kind, or the field's text.
@@ -1139,16 +1268,6 @@ fn set_auth(app: &mut App) -> Vec<Effect> {
                 "❌ Failed to save auth: ",
             )]
         }
-    }
-}
-
-/// The sidebar letters that act on the selected request: its history, or a copy as curl.
-fn selected_request_letter(app: &mut App, c: char) -> Vec<Effect> {
-    match c {
-        'y' => copy_as_curl(app, Values::Kept),
-        'Y' => copy_as_curl(app, Values::Filled),
-        'h' => open_history(app),
-        _ => vec![],
     }
 }
 
@@ -1212,24 +1331,6 @@ fn open_history(app: &mut App) -> Vec<Effect> {
         Io::LoadHistory(key),
         Then::ShowHistory { title: req.name },
     )]
-}
-
-/// Keys in the history popup: move with Up/Down (`k`/`j`), show the selected response
-/// with Enter, close with Esc.
-fn history_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    let Some(list) = app.history_list.as_mut() else {
-        return vec![];
-    };
-    match key.code {
-        KeyCode::Down | KeyCode::Char('j') => {
-            list.selected = (list.selected + 1).min(list.entries.len().saturating_sub(1))
-        }
-        KeyCode::Up | KeyCode::Char('k') => list.selected = list.selected.saturating_sub(1),
-        KeyCode::Enter => show_past_response(app),
-        KeyCode::Esc => app.history_list = None,
-        _ => {}
-    }
-    vec![]
 }
 
 /// Puts the selected past response in the response pane, in place of the popup.
@@ -1367,25 +1468,6 @@ fn describe_node(node: &VisibleNode, items_inside: usize) -> String {
     }
 }
 
-/// Keys while a delete waits for confirmation: `y` or `Enter` deletes, `n` or `Esc` keeps
-/// the node (either case, so Caps Lock does not matter), and other keys do nothing, so a
-/// second `Backspace` cannot delete.
-fn confirm_delete_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    match key.code {
-        KeyCode::Char('y' | 'Y') | KeyCode::Enter => match app.pending_delete.take() {
-            Some(pending) => delete(app, pending),
-            None => vec![],
-        },
-        KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-            if let Some(pending) = app.pending_delete.take() {
-                set_status(app, format!("Kept {}.", pending.what));
-            }
-            vec![]
-        }
-        _ => vec![],
-    }
-}
-
 /// Deletes the confirmed node and saves; the status line names what went.
 fn delete(app: &mut App, pending: PendingDelete) -> Vec<Effect> {
     app.delete_node(&pending.id);
@@ -1400,20 +1482,6 @@ fn delete(app: &mut App, pending: PendingDelete) -> Vec<Effect> {
     )]
 }
 
-fn url_bar_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    match key.code {
-        KeyCode::Esc => leave_editor(app),
-        KeyCode::Enter => {
-            commit_url(app);
-            app.focus = Focus::Sidebar;
-        }
-        _ => {
-            app.url_input.handle_event(&Event::Key(key));
-        }
-    }
-    vec![]
-}
-
 /// Copies the editors into the selected request in memory, without saving.
 fn commit_url(app: &mut App) {
     if let Some(req) = selected_request(app)
@@ -1424,8 +1492,8 @@ fn commit_url(app: &mut App) {
     }
 }
 
-/// Keys in the headers and body editors: typing (or vim keys, when enabled) goes to the
-/// focused editor, and Esc returns to the sidebar.
+/// A key in the headers or body editor: typing (or vim keys, when enabled) goes to the
+/// focused editor, and Esc returns to the sidebar, from vim's Normal mode only.
 fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     let editor = match app.focus {
         Focus::HeadersEditor => &mut app.headers_input,
@@ -1697,6 +1765,7 @@ fn env_vars(lines: &[String], private: bool) -> Result<impl Iterator<Item = EnvV
 mod tests {
     use super::*;
     use crate::models::{Collection, CollectionItem};
+    use crossterm::event::KeyModifiers;
     use proptest::prelude::*;
     use tui_textarea::TextArea;
 
@@ -2243,10 +2312,131 @@ mod tests {
         assert_eq!(app.response_viewer.scroll, 0);
     }
 
+    fn quitting(app: &App) -> bool {
+        matches!(app.current_screen, CurrentScreen::Exiting)
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_every_pane_and_popup() {
+        let opens: [fn(&mut App); 9] = [
+            |_| {},
+            |app| app.focus = Focus::UrlBar,
+            |app| app.focus = Focus::BodyEditor,
+            |app| app.focus = Focus::Response,
+            |app| app.cookie_popup_open = true,
+            |app| app.rename_popup_open = true,
+            |app| app.env_popup_open = true,
+            |app| {
+                step(app, ch('a'));
+            },
+            |app| {
+                step(app, key(KeyCode::F(1)));
+            },
+        ];
+        for open in opens {
+            let mut app = app();
+            open(&mut app);
+            assert!(!quitting(&app));
+            step(&mut app, ctrl('c'));
+            assert!(quitting(&app));
+        }
+    }
+
+    #[test]
+    fn c_copies_the_response_only_in_the_response_pane() {
+        let mut app = app();
+        app.active_response = Some(response("body", &[]));
+        app.focus = Focus::Response;
+        assert!(matches!(
+            only(step(&mut app, ch('c'))).io,
+            Io::CopyToClipboard(_)
+        ));
+        app.focus = Focus::UrlBar;
+        app.url_input = tui_input::Input::default();
+        assert!(step(&mut app, ch('c')).is_empty());
+        assert_eq!(app.url_input.value(), "c");
+    }
+
+    #[test]
+    fn question_mark_opens_help_on_the_focused_pane_and_types_in_text() {
+        let mut app = app();
+        step(&mut app, ch('?'));
+        let layers = vec![Context::Sidebar, Context::Panes, Context::Always];
+        assert_eq!(app.help, Some(HelpView { layers, scroll: 0 }));
+        step(&mut app, ch('?'));
+        assert_eq!(app.help, None);
+        app.focus = Focus::UrlBar;
+        app.url_input = tui_input::Input::default();
+        step(&mut app, ch('?'));
+        assert_eq!(app.help, None);
+        assert_eq!(app.url_input.value(), "?");
+    }
+
+    #[test]
+    fn f1_opens_help_on_the_open_popup() {
+        let mut app = app();
+        app.cookie_popup_open = true;
+        step(&mut app, key(KeyCode::F(1)));
+        let layers = vec![Context::CookieJar, Context::Always];
+        assert_eq!(app.help, Some(HelpView { layers, scroll: 0 }));
+        step(&mut app, key(KeyCode::F(1)));
+        assert_eq!(app.help, None);
+        assert!(app.cookie_popup_open);
+    }
+
+    #[test]
+    fn help_takes_every_key_until_closed() {
+        for close in [key(KeyCode::Esc), ch('q'), ch('?'), key(KeyCode::F(1))] {
+            let mut app = app();
+            step(&mut app, key(KeyCode::F(1)));
+            step(&mut app, ch('e'));
+            step(&mut app, key(KeyCode::Tab));
+            assert_eq!(app.focus, Focus::Sidebar);
+            assert!(!quitting(&app));
+            step(&mut app, close);
+            assert_eq!(app.help, None);
+        }
+    }
+
+    #[test]
+    fn help_scrolls_between_its_first_line_and_its_last() {
+        let mut app = app();
+        step(&mut app, key(KeyCode::F(1)));
+        step(&mut app, ch('k'));
+        assert_eq!(app.help.as_ref().unwrap().scroll, 0);
+        step(&mut app, ch('j'));
+        step(&mut app, key(KeyCode::Down));
+        assert_eq!(app.help.as_ref().unwrap().scroll, 2);
+        for _ in 0..500 {
+            step(&mut app, ch('j'));
+        }
+        let help = app.help.clone().unwrap();
+        assert_eq!(help.scroll, keymap::help_height(&help.layers) - 1);
+        step(&mut app, key(KeyCode::Up));
+        assert_eq!(app.help.unwrap().scroll, help.scroll - 1);
+    }
+
+    #[test]
+    fn scrolling_with_no_help_open_does_nothing() {
+        let mut app = app();
+        assert!(scroll_help(&mut app, 1).is_empty());
+        assert_eq!(app.help, None);
+    }
+
+    #[test]
+    fn help_takes_no_paste() {
+        let mut app = app();
+        app.focus = Focus::UrlBar;
+        app.url_input = tui_input::Input::default();
+        step(&mut app, key(KeyCode::F(1)));
+        paste(&mut app, "x");
+        assert_eq!(app.url_input.value(), "");
+    }
+
     #[test]
     fn copy_needs_a_response() {
         let mut app = app();
-        assert!(step(&mut app, ctrl('c')).is_empty());
+        assert!(step(&mut app, ctrl('k')).is_empty());
         assert_eq!(status(&app), "No response to copy.");
     }
 
@@ -2255,7 +2445,7 @@ mod tests {
         for (body, want) in [("{\"a\":1}", "{\n  \"a\": 1\n}"), ("plain", "plain")] {
             let mut app = app();
             app.active_response = Some(response(body, &[]));
-            let effect = only(step(&mut app, ctrl('c')));
+            let effect = only(step(&mut app, ctrl('k')));
             assert_report(
                 &effect,
                 "Response body copied to clipboard!",
@@ -3012,8 +3202,8 @@ mod tests {
     #[test]
     fn a_confirm_key_with_nothing_pending_does_nothing() {
         let mut app = app();
-        assert!(confirm_delete_key(&mut app, ch('y')).is_empty());
-        assert!(confirm_delete_key(&mut app, ch('n')).is_empty());
+        assert!(run(&mut app, Action::Delete).is_empty());
+        assert!(run(&mut app, Action::KeepNode).is_empty());
         assert_eq!(app.get_visible_nodes().len(), 2);
         assert_eq!(status(&app), "");
     }
