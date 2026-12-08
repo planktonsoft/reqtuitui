@@ -3,6 +3,7 @@
 //! The grammar in [`crate::vim`] decides what a key does; this module does it with the
 //! text area's own cursor moves, selections and edits, so each edit is one undo step.
 
+use crate::line_search::Pos;
 use crate::vim::{Command, Entry, Motion, Operator, Target};
 use tui_textarea::{CursorMove, TextArea};
 
@@ -18,12 +19,21 @@ pub struct Register {
 pub struct Buffer {
     register: Register,
     selection: Option<Selection>,
+    /// The search being typed after `/`.
+    query: String,
+    /// The last search, which `n` and `N` look for again.
+    pattern: Option<String>,
 }
 
 impl Buffer {
     /// Forgets what Visual mode was selecting.
     pub fn unselect(&mut self) {
         self.selection = None;
+    }
+
+    /// The search being typed.
+    pub fn query(&self) -> &str {
+        &self.query
     }
 }
 
@@ -33,9 +43,6 @@ struct Selection {
     anchor: Pos,
     linewise: bool,
 }
-
-/// A position in the text: row, then column in characters.
-type Pos = (usize, usize);
 
 /// How much of the text between the cursor and where a motion goes an operator takes.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -99,8 +106,57 @@ enum Step {
     Newline,
 }
 
-/// Carries out `command` on `textarea`, returning the text it put in `register`, if any.
-pub fn run(textarea: &mut TextArea, buffer: &mut Buffer, command: Command) -> Option<String> {
+/// Carries out `command` on `textarea`, returning the text it put in the register, if any,
+/// or why it could not be done.
+pub fn run(
+    textarea: &mut TextArea,
+    buffer: &mut Buffer,
+    command: Command,
+) -> Result<Option<String>, String> {
+    match command {
+        Command::Search | Command::Query(_) | Command::Unquery => {
+            type_query(&mut buffer.query, command);
+            Ok(None)
+        }
+        Command::Find { backward, typed } => find(textarea, buffer, backward, typed).map(|()| None),
+        command => Ok(take(textarea, buffer, command)),
+    }
+}
+
+/// Edits the search being typed: `/` starts it empty.
+fn type_query(query: &mut String, command: Command) {
+    match command {
+        Command::Query(c) => query.push(c),
+        Command::Unquery => {
+            query.pop();
+        }
+        _ => query.clear(),
+    }
+}
+
+/// Moves the cursor to the next match of the search: the one just typed when `typed` and
+/// it isn't empty, otherwise the last one.
+fn find(
+    textarea: &mut TextArea,
+    buffer: &mut Buffer,
+    backward: bool,
+    typed: bool,
+) -> Result<(), String> {
+    if typed && !buffer.query.is_empty() {
+        buffer.pattern = Some(std::mem::take(&mut buffer.query));
+    }
+    let pattern = buffer
+        .pattern
+        .as_deref()
+        .ok_or("No search yet: type / and the text")?;
+    let at = crate::line_search::find(textarea.lines(), textarea.cursor(), pattern, backward)
+        .ok_or_else(|| format!("Not found: {pattern}"))?;
+    jump(textarea, at);
+    Ok(())
+}
+
+/// Carries out a command that edits the text, returning what it put in the register.
+fn take(textarea: &mut TextArea, buffer: &mut Buffer, command: Command) -> Option<String> {
     let taken = match command {
         Command::Operate(op, Target::Selection { .. }, _) => {
             let selection = buffer.selection.take()?;
@@ -611,6 +667,65 @@ mod tests {
             0..4,
         )
         .prop_map(|keys| keys.into_iter().collect())
+    }
+
+    /// Presses `keys`, Enter written as `\n`, returning the editor's cursor and Vim.
+    fn searched(lines: &[&str], keys: &str) -> ((usize, usize), Vim, Option<String>) {
+        let mut textarea = editor(lines, (0, 0));
+        let mut vim = Vim::default();
+        let mut error = None;
+        for c in keys.chars() {
+            let event = match c {
+                '\n' => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                '\u{8}' => KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                '\u{1b}' => esc(),
+                c => key(c),
+            };
+            error = handle(&mut textarea, &mut vim, event).error.or(error);
+        }
+        (textarea.cursor(), vim, error)
+    }
+
+    #[test]
+    fn slash_finds_the_next_match_and_n_and_shift_n_go_on() {
+        let text = ["foo bar", "a Foo", "foo"];
+        assert_eq!(searched(&text, "/foo\n").0, (1, 2));
+        assert_eq!(searched(&text, "/foo\nn").0, (2, 0));
+        assert_eq!(searched(&text, "/foo\nnn").0, (0, 0), "wraps");
+        assert_eq!(searched(&text, "/foo\nN").0, (0, 0));
+        assert_eq!(
+            searched(&text, "/Foo\nn").0,
+            (1, 2),
+            "a capital matches case"
+        );
+        assert_eq!(searched(&text, "/fox\u{8}o\n").0, (1, 2), "Backspace edits");
+        assert_eq!(
+            searched(&text, "/foo\n/\n").0,
+            (2, 0),
+            "an empty search repeats"
+        );
+    }
+
+    #[test]
+    fn the_search_shows_as_it_is_typed_and_esc_drops_it() {
+        let (at, vim, _) = searched(&["foo"], "/fo");
+        assert_eq!((at, vim.label()), ((0, 0), "/fo".into()));
+        let (at, vim, error) = searched(&["a foo"], "/fo\u{1b}n");
+        assert_eq!((at, vim.mode()), ((0, 0), Mode::Normal));
+        assert_eq!(error.as_deref(), Some("No search yet: type / and the text"));
+        assert_eq!(
+            searched(&["foo"], "/foo\u{1b}/").1.label(),
+            "/",
+            "starts empty"
+        );
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_says_so_and_stays() {
+        let (at, vim, error) = searched(&["foo", "bar"], "j/zz\n");
+        assert_eq!(at, (1, 0));
+        assert_eq!(vim.mode(), Mode::Normal);
+        assert_eq!(error.as_deref(), Some("Not found: zz"));
     }
 
     fn text() -> impl Strategy<Value = Vec<String>> {

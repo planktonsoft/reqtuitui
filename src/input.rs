@@ -1661,7 +1661,7 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         vim::Outcome {
             typed: key.code != KeyCode::Esc,
             leave: key.code == KeyCode::Esc,
-            yanked: None,
+            ..vim::Outcome::default()
         }
     };
     let (vim_on, mode) = (app.vim_emulation_active, app.vim.mode());
@@ -1672,6 +1672,9 @@ fn editor_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     }
     if outcome.leave {
         leave_editor(app);
+    }
+    if let Some(error) = outcome.error {
+        set_status(app, format!("❗ {error}"));
     }
     outcome.yanked.map_or_else(Vec::new, |text| {
         vec![Effect::new(
@@ -3329,6 +3332,18 @@ mod tests {
             "F4 takes it down too"
         );
         assert_eq!(app.vim.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn a_vim_search_that_finds_nothing_says_so_in_the_status_line() {
+        let mut app = app();
+        app.focus = Focus::BodyEditor;
+        app.body_input = tui_textarea::TextArea::from(["one"]);
+        step(&mut app, key(KeyCode::F(4)));
+        type_text(&mut app, "/zz");
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(status(&app), "❗ Not found: zz");
+        assert!(app.focus == Focus::BodyEditor);
     }
 
     #[test]

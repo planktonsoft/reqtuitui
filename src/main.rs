@@ -21,6 +21,7 @@ mod input;
 mod json_filter;
 mod json_tree;
 mod keymap;
+mod line_search;
 mod models;
 mod oauth;
 mod oha_export;

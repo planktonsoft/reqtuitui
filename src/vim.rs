@@ -22,6 +22,8 @@ pub enum Mode {
     Visual,
     /// Whole lines from where `V` was pressed to the cursor's are selected.
     VisualLine,
+    /// A search is being typed after `/`.
+    Search,
 }
 
 /// A cursor motion, alone or as an operator's target.
@@ -95,6 +97,18 @@ pub enum Command {
     },
     /// Stop selecting.
     Unselect,
+    /// Start typing a search.
+    Search,
+    /// Add a character to the search being typed.
+    Query(char),
+    /// Take the last character off the search being typed.
+    Unquery,
+    /// Go to the next match of a search, or the one before with `backward`: the search just
+    /// typed when `typed`, otherwise the last one.
+    Find {
+        backward: bool,
+        typed: bool,
+    },
 }
 
 /// What makes the mode change. Only the moves in [`TRANSITIONS`] exist.
@@ -111,9 +125,13 @@ pub enum Trigger {
     VisualLine,
     /// `d`, `y` or `x` on what Visual mode selected.
     Operated,
+    /// `/`.
+    Search,
+    /// Enter on a search being typed.
+    Submit,
 }
 
-use Mode::{Insert, Normal, Visual, VisualLine};
+use Mode::{Insert, Normal, Search, Visual, VisualLine};
 
 /// Every mode change: from a mode, on a trigger, to a mode.
 pub const TRANSITIONS: &[(Mode, Trigger, Mode)] = &[
@@ -132,6 +150,9 @@ pub const TRANSITIONS: &[(Mode, Trigger, Mode)] = &[
     (VisualLine, Trigger::Operated, Normal),
     (Visual, Trigger::Change, Insert),
     (VisualLine, Trigger::Change, Insert),
+    (Normal, Trigger::Search, Search),
+    (Search, Trigger::Submit, Normal),
+    (Search, Trigger::Escape, Normal),
 ];
 
 /// The mode `trigger` leads to from `mode`; `None` if the table has no such move.
@@ -237,6 +258,27 @@ const NORMAL_KEYS: &[(char, Meaning)] = &[
             Some(Trigger::VisualLine),
         ),
     ),
+    ('/', Do(Command::Search, Some(Trigger::Search))),
+    (
+        'n',
+        Do(
+            Command::Find {
+                backward: false,
+                typed: false,
+            },
+            None,
+        ),
+    ),
+    (
+        'N',
+        Do(
+            Command::Find {
+                backward: true,
+                typed: false,
+            },
+            None,
+        ),
+    ),
 ];
 
 /// Normal-mode keys with Ctrl.
@@ -262,6 +304,25 @@ pub fn step(keys: Keys, key: KeyEvent) -> (Keys, Command) {
         Insert => (keys, Command::Type),
         Normal => normal(keys, key),
         Visual | VisualLine => visual(keys, key),
+        Search => search(keys, key),
+    }
+}
+
+/// A key while a search is typed: characters and Backspace edit it, Enter goes to its next
+/// match, Esc drops it.
+fn search(keys: Keys, key: KeyEvent) -> (Keys, Command) {
+    let submit = Command::Find {
+        backward: false,
+        typed: true,
+    };
+    match key.code {
+        KeyCode::Esc => (enter(keys, Trigger::Escape), Command::Wait),
+        KeyCode::Enter => (enter(keys, Trigger::Submit), submit),
+        KeyCode::Backspace => (keys, Command::Unquery),
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            (keys, Command::Query(c))
+        }
+        _ => (keys, Command::Wait),
     }
 }
 
@@ -388,6 +449,7 @@ impl Vim {
             Insert => "INSERT",
             Visual => "VISUAL",
             VisualLine => "VISUAL LINE",
+            Search => return format!("/{}", self.buffer.query()),
         }
         .to_string()
     }
@@ -402,6 +464,8 @@ pub struct Outcome {
     pub leave: bool,
     /// Text put in the register, to copy to the system clipboard.
     pub yanked: Option<String>,
+    /// Why the key did nothing, to tell the user.
+    pub error: Option<String>,
 }
 
 /// Reads `key` with Vim's keys and carries it out on `textarea`.
@@ -417,9 +481,15 @@ pub fn handle(textarea: &mut TextArea, vim: &mut Vim, key: KeyEvent) -> Outcome 
             leave: true,
             ..Outcome::default()
         },
-        command => Outcome {
-            yanked: vim_edit::run(textarea, &mut vim.buffer, command),
-            ..Outcome::default()
+        command => match vim_edit::run(textarea, &mut vim.buffer, command) {
+            Ok(yanked) => Outcome {
+                yanked,
+                ..Outcome::default()
+            },
+            Err(error) => Outcome {
+                error: Some(error),
+                ..Outcome::default()
+            },
         },
     }
 }
@@ -474,6 +544,9 @@ mod tests {
             ("VisualLine", "Operated", "Normal"),
             ("Visual", "Change", "Insert"),
             ("VisualLine", "Change", "Insert"),
+            ("Normal", "Search", "Search"),
+            ("Search", "Submit", "Normal"),
+            ("Search", "Escape", "Normal"),
         ];
         let table: Vec<(String, String, String)> = TRANSITIONS
             .iter()
@@ -624,16 +697,43 @@ mod tests {
     }
 
     #[test]
+    fn slash_types_a_search_until_enter_or_esc() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        let (keys, command) = step(Keys::default(), press('/'));
+        assert_eq!((keys.mode, command), (Search, Command::Search));
+        assert_eq!(step(keys, press('d')), (keys, Command::Query('d')));
+        assert_eq!(step(keys, press('/')), (keys, Command::Query('/')));
+        assert_eq!(step(keys, backspace), (keys, Command::Unquery));
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(step(keys, ctrl_a), (keys, Command::Wait));
+        let typed = Command::Find {
+            backward: false,
+            typed: true,
+        };
+        assert_eq!(step(keys, enter), (Keys::default(), typed));
+        assert_eq!(states("/\u{1b}")[1], (Normal, Command::Wait));
+        let again = |backward| Command::Find {
+            backward,
+            typed: false,
+        };
+        assert_eq!(
+            states("nN"),
+            [(Normal, again(false)), (Normal, again(true))]
+        );
+    }
+
+    #[test]
     fn the_label_names_the_mode() {
         let mut vim = Vim::default();
-        let labels: Vec<String> = [Normal, Insert, Visual, VisualLine]
+        let labels: Vec<String> = [Normal, Insert, Visual, VisualLine, Search]
             .into_iter()
             .map(|mode| {
                 vim.keys.mode = mode;
                 vim.label()
             })
             .collect();
-        assert_eq!(labels, ["NORMAL", "INSERT", "VISUAL", "VISUAL LINE"]);
+        assert_eq!(labels, ["NORMAL", "INSERT", "VISUAL", "VISUAL LINE", "/"]);
     }
 
     fn any_key() -> impl Strategy<Value = KeyEvent> {
