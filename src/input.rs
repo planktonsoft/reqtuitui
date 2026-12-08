@@ -154,11 +154,19 @@ pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::Nothing => {}
         Then::ReportFailure { failed } => report_failure(app, failed, result),
         Then::Report { ok, failed } => report(app, &ok, failed, result),
+        Then::WarnClipboardOnce => warn_clipboard_once(app, result),
+        then => take_result(app, then, result),
+    }
+}
+
+/// Puts what the I/O returned into the app: a node, an environment, history or text.
+fn take_result(app: &mut App, then: Then, result: Result<Output, String>) {
+    match then {
         Then::SelectCreated { id, ok, failed } => select_created(app, &id, ok, failed, result),
         Then::AddEnvironment(env) => add_environment(app, env, result.map(drop)),
         Then::ShowHistory { title } => show_history(app, title, result),
         Then::ReplaceText(text_box) => replace_text(app, text_box, result),
-        Then::WarnClipboardOnce => warn_clipboard_once(app, result),
+        _ => {}
     }
 }
 
