@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Key help (#43): **`F1`** anywhere, or **`?`** in the sidebar and the response pane, lists the keys of the pane or popup you are in. Every key binding now lives in one table, which both handles the keys and writes the help.
 - Themes (#41): colours come from a theme, `dark` (the default) or `light`, chosen with `theme = "light"` in `config.toml` in reqtuitui's config folder or `REQTUITUI_THEME` for one run. Your own themes go in `themes/<name>.toml` there, with colour names, `#rrggbb` (the nearest 256-colour shade unless `COLORTERM` is truecolor) or 256-colour numbers. `NO_COLOR` turns colours off, keeping focus in bold and warnings in reverse. A bad theme or setting stops the app at startup with the reason.
 - `reqtuitui send <file>[#name] [--env name] [--json]` sends one request of a `.http` file without the terminal UI, after only the requests it reads a response from, and prints its whole response: status, timing, headers, body and test results (#40). `--json` prints one versioned JSON object per request sent, one per line, for coding agents. Exits 1 if a request or test failed, 2 if nothing could be sent.
 - Auth helpers (#39): **`a`** in the sidebar sets a request's auth, or every request's in a folder, as Bearer, Basic or OAuth2 client credentials, written as JetBrains' `Authorization` header. `Basic user password` is sent base64-encoded. OAuth2 configs are read from `Security.Auth` in the env files and used as `{{$auth.token("id")}}`; the token is fetched once and reused until it expires, in memory only. A request created in a folder copies the auth its requests share.
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a request fails, the status line says what is likely wrong for the common failures (#33): host not found, nothing listening, untrusted certificate, no connection, redirect loop, or a `Host` header over HTTPS.
 
 ### Changed
+- **`Ctrl+C`** now quits from anywhere (#43), as in most terminal programs; it used to copy the response. Copy the response with **`c`** in the response pane or **`Ctrl+K`** from any pane.
 - A connection that is not made within 30 seconds fails with an error, instead of the request loading forever.
 - A header given twice (in the editor, a `.http` file or an imported command) is sent once with both values, joined by `, ` (`; ` for `Cookie`).
 - The headers and variables editors refuse a line without a name and a `:` (or `=`), naming it in the status line, instead of dropping it. Lines starting with `#` are comments.

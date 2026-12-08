@@ -1296,7 +1296,7 @@ mod tests {
             copy: copy_fails,
         };
         app.active_response = Some(response("body"));
-        let effects = input::step(&mut app, key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let effects = input::step(&mut app, key(KeyCode::Char('k'), KeyModifiers::CONTROL));
         shell.run_effects(&mut app, effects).await.unwrap();
         assert_eq!(
             app.status_message.as_deref(),

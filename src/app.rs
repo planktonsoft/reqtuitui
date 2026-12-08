@@ -139,6 +139,13 @@ pub enum UiMessage {
     HandlersRan(String, HandlerOutcome),
 }
 
+/// The help overlay: the keys of the place it was opened from, and how far it is scrolled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HelpView {
+    pub layers: Vec<crate::keymap::Context>,
+    pub scroll: u16,
+}
+
 pub struct App<'a> {
     pub current_screen: CurrentScreen,
     pub focus: Focus,
@@ -168,6 +175,9 @@ pub struct App<'a> {
 
     /// A delete asked for in the sidebar and waiting for the user to confirm it.
     pub pending_delete: Option<PendingDelete>,
+
+    /// The key help, when open; it takes every key until closed.
+    pub help: Option<HelpView>,
 
     /// The history popup: a request's past responses, newest first.
     pub history_list: Option<HistoryList>,
@@ -235,7 +245,8 @@ impl<'a> App<'a> {
             active_response: None,
             is_loading: false,
             status_message: Some(
-                "Ready. Press Tab to navigate, Enter to send, Ctrl+S to save.".to_string(),
+                "Ready. Tab moves between panes, Enter sends, F1 lists the keys, Ctrl+C quits."
+                    .to_string(),
             ),
             response_viewer: ResponseViewer::new(),
             environments: initial_envs,
@@ -245,6 +256,7 @@ impl<'a> App<'a> {
             rename_popup_open: false,
             rename_input: Input::default(),
             pending_delete: None,
+            help: None,
             history_list: None,
             auth_form: None,
             theme: crate::theme::Theme::default(),

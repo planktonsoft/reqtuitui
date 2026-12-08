@@ -50,11 +50,17 @@ reqtuitui
 
 ### Keyboard Shortcuts
 
-`reqtuitui` is heavily keyboard-driven. Here are the primary shortcuts to navigate and use the application efficiently:
+`reqtuitui` is heavily keyboard-driven. Here are the primary shortcuts to navigate and use the application efficiently.
+
+**Help:** **`F1`** anywhere, or **`?`** in the sidebar and the response pane, lists the keys of the pane or popup you are in, from the same table that handles the keys, so the list is always what the keys do. `j`/`k` scroll it; `Esc`, `q`, `?` or `F1` close it.
+
+**Quitting:** **`Ctrl + C`** quits from anywhere, as in most terminal programs, and `q` quits from the sidebar. Copying the response is **`c`** in the response pane and **`Ctrl + K`** from any pane.
 
 **Pasting:** Text you paste with your terminal's paste shortcut arrives whole, as one edit, in the field that takes typing (the editors in any Vim mode, the URL bar, and the popups' text fields). A multi-line cURL command can be pasted straight into the import popup (`Ctrl + O`). Pasted text never runs as shortcuts; where no field takes text, such as the sidebar, the status line says so. This needs a terminal that supports bracketed paste, as most current terminals and tmux do.
 
 #### Global Shortcuts
+- **`Ctrl + C`**: Quit
+- **`F1`**: Show the keys of the pane or popup you are in
 - **`Tab`**: Switch focus between panes (Sidebar -> URL Bar -> Headers -> Body -> Response)
 - **`Ctrl + N`**: Create a new request
 - **`Ctrl + F`**: Create a new folder
@@ -69,7 +75,7 @@ reqtuitui
 - **`F3`**: Format JSON request body (when Body editor is focused)
 - **`F4`**: Toggle Vim mode for the Headers and Body editors (starts in Normal mode; `Esc` returns to Normal)
 - **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
-- **`Ctrl + C`**: Copy response body to clipboard
+- **`Ctrl + K`**: Copy response body to clipboard
 - **`Esc`**: Close popups or cancel actions
 
 #### Sidebar (List) Controls
@@ -82,6 +88,7 @@ When the sidebar is focused:
 - **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, and **`Esc`** closes it. See [Request history](#request-history).
 - **`a`**: Set the auth of the selected request, or of every request in the selected folder: none, a Bearer token, Basic (user and password) or OAuth2 client credentials. **`Up`/`Down`** move between the type and its fields, **`Left`/`Right`** change the type, **`Enter`** sets it, **`Esc`** cancels. See [Auth](#auth).
 - **`y`**: Copy the selected request to the clipboard as a `curl` command, with its `{{variables}}` as written and no cookies from the jar, so it holds nothing secret to paste into a chat or a bug report. **`Y`** copies it with globals, request variables and the active environment filled in and the jar's cookies added, so it sends what the app would, secrets included. See [Copying a request as curl](#copying-a-request-as-curl).
+- **`?`**: Show the sidebar's keys
 - **`q`**: Quit application
 
 #### Response Pane
@@ -89,8 +96,10 @@ When the response pane is focused (`Tab` to it):
 - **`t`**: Switch a JSON response between raw text and a tree. The tree opens with the top two levels unfolded; deeper objects and arrays show as one line, e.g. `"items": [… 12 items]`.
 - **`Up` / `k`** and **`Down` / `j`**: Move the tree's selection (in raw text, scroll by a line)
 - **`Enter` / `Space`**: Fold or unfold the selected object or array (on a closing `}` or `]`, its container)
-- **`/`**: Filter a JSON response with a [JSONPath](https://www.rfc-editor.org/rfc/rfc9535) query, typed on a line at the bottom of the pane. `Enter` applies it; the pane then shows every match, in order, as one JSON array (in the raw or the tree view), and the title shows the query and how many matches it found. The filter stays on for the next responses until you clear it: press `/` again, empty the line, and press `Enter` or `Esc`. `Esc` with text on the line closes it and keeps the filter as it was. A query that is not valid JSONPath leaves the line open and the status line says where it broke. A response that is not JSON is shown unfiltered. `Ctrl + C` still copies the whole response.
+- **`/`**: Filter a JSON response with a [JSONPath](https://www.rfc-editor.org/rfc/rfc9535) query, typed on a line at the bottom of the pane. `Enter` applies it; the pane then shows every match, in order, as one JSON array (in the raw or the tree view), and the title shows the query and how many matches it found. The filter stays on for the next responses until you clear it: press `/` again, empty the line, and press `Enter` or `Esc`. `Esc` with text on the line closes it and keeps the filter as it was. A query that is not valid JSONPath leaves the line open and the status line says where it broke. A response that is not JSON is shown unfiltered. `c` still copies the whole response.
   - Examples: `$.items[*].name`, `$..id`, `$.items[?@.price > 10]`
+- **`c`**: Copy the response body to the clipboard (JSON pretty-printed)
+- **`?`**: Show the response pane's keys
 - **`Esc`**: Return to the sidebar
 
 #### Environments Popup (`Ctrl + E`)

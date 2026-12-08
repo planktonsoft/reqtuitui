@@ -9,6 +9,7 @@ use ratatui::{
 use crate::app::{App, AuthTarget, Focus, NodeType};
 use crate::auth;
 use crate::history;
+use crate::keymap;
 use crate::models::{ApiRequest, Environment};
 use crate::theme::Theme;
 
@@ -71,7 +72,48 @@ const POPUPS: &[Popup] = &[
         |app| app.auth_form.is_some(),
         |f, app| render_auth_popup(f, app),
     ),
+    // Last, so it sits on top of the popup it was opened from.
+    (|app| app.help.is_some(), |f, app| render_help(f, app)),
 ];
+
+/// The help's text: each context's title, then its keys and what they do, the keys padded
+/// to one column per section.
+fn help_lines(sections: &[(&str, Vec<(String, &str)>)], heading: Style) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    for (title, rows) in sections {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(title.to_string(), heading));
+        let width = rows.iter().map(|(keys, _)| keys.chars().count()).max();
+        for (keys, help) in rows {
+            lines.push(Line::from(format!(
+                "  {keys:<w$}  {help}",
+                w = width.unwrap_or(0)
+            )));
+        }
+    }
+    lines
+}
+
+/// The key help over everything else: the keys of the place it was opened from, generated
+/// from the keymap, so it can't drift from what the keys do.
+fn render_help(f: &mut Frame, app: &App) {
+    let Some(help) = &app.help else {
+        return;
+    };
+    let area = centered_rect(70, 80, f.area());
+    f.render_widget(Clear, area);
+    let heading = app.theme.focused().add_modifier(Modifier::BOLD);
+    let text = help_lines(&keymap::help(&help.layers), heading);
+    let widget = Paragraph::new(text).scroll((help.scroll, 0)).block(
+        Block::default()
+            .title(" Keys (j/k scroll, Esc close) ")
+            .borders(Borders::ALL)
+            .border_style(app.theme.focused()),
+    );
+    f.render_widget(widget, area);
+}
 
 // Helper function to create a centered rectangle for out popup
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -718,6 +760,62 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn help_lines_pad_keys_to_one_column_and_space_the_sections() {
+        let sections = vec![
+            (
+                "Sidebar",
+                vec![("Down / j".to_string(), "Next"), ("e".to_string(), "Edit")],
+            ),
+            ("Everywhere", vec![("F1".to_string(), "Help")]),
+        ];
+        let text: Vec<String> = help_lines(&sections, Style::default())
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "Sidebar",
+                "  Down / j  Next",
+                "  e         Edit",
+                "",
+                "Everywhere",
+                "  F1  Help",
+            ]
+        );
+    }
+
+    #[test]
+    fn help_shows_the_keys_of_its_place_over_the_popup_and_scrolls() {
+        use crate::keymap::Context;
+        let mut app = sample_app();
+        app.env_popup_open = true;
+        app.help = Some(crate::app::HelpView {
+            layers: vec![Context::Environments, Context::Always],
+            scroll: 0,
+        });
+        // The help's first line of text: the row under its title.
+        let first_line = |app: &mut App| {
+            let screen = draw(app);
+            let rows: Vec<&str> = screen.lines().collect();
+            let top = rows
+                .iter()
+                .position(|r| r.contains("Keys (j/k scroll, Esc close)"));
+            rows[top.expect("help drawn") + 1].to_string()
+        };
+        assert!(first_line(&mut app).contains("│Environments "));
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains("c         Certificate checks off or on"),
+            "{screen}"
+        );
+        assert!(screen.contains("Ctrl+C  Quit"), "{screen}");
+        assert!(!screen.contains("Ctrl+N"), "{screen}");
+        app.help.as_mut().unwrap().scroll = 1;
+        assert!(first_line(&mut app).contains("Next environment"));
     }
 
     #[test]
