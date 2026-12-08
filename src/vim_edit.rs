@@ -558,6 +558,16 @@ mod tests {
     }
 
     #[test]
+    fn p_puts_characters_after_the_cursor_and_on_an_empty_line_at_its_start() {
+        assert_eq!(after(&["abc"], (0, 0), "xp"), (strings(&["bac"]), (0, 1)));
+        assert_eq!(after(&["abc"], (0, 2), "xp"), (strings(&["abc"]), (0, 2)));
+        assert_eq!(
+            after(&["ab", "", "c"], (0, 0), "yljp"),
+            (strings(&["ab", "a", "c"]), (1, 0))
+        );
+    }
+
+    #[test]
     fn dd_deletes_whole_lines_wherever_they_are() {
         let lines = ["one", "two", "three"];
         assert_eq!(
