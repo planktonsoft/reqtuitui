@@ -385,7 +385,6 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::new(),
             response_handlers: vec![],
-            query_params: HashMap::new(),
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,
@@ -607,9 +606,10 @@ mod tests {
     }
 
     #[test]
-    fn a_collection_saved_with_the_old_script_fields_still_loads() {
+    fn a_collection_saved_with_the_old_script_and_query_fields_still_loads() {
         let store = temp_storage();
-        // As saved by a version that still had `pre_script`/`post_script`.
+        // As saved by a version that still had `pre_script`/`post_script` and the never-used
+        // `query_params` (the URL now holds the query).
         let old = br#"{"id":"root_workspace","name":"My Workspace","description":null,
             "items":[{"Request":{"id":"1","name":"Get","url":"http://a","method":"GET",
             "headers":{},"query_params":{},"body":{"body_type":"None","content":null},

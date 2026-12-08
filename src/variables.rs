@@ -350,7 +350,6 @@ mod tests {
             method: crate::models::HttpMethod::GET,
             headers: Default::default(),
             response_handlers: vec![],
-            query_params: Default::default(),
             body: crate::models::RequestBody {
                 body_type: crate::models::BodyType::None,
                 content: None,

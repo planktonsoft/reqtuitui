@@ -84,7 +84,6 @@ mod tests {
             url: url.into(),
             method,
             headers: Default::default(),
-            query_params: Default::default(),
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,
