@@ -17,7 +17,7 @@ pub fn acts_on(kind: KeyEventKind) -> bool {
 /// (`altgr_is_ctrl_alt`), a printable character with both held is what AltGr made, such as
 /// `@` or `€` on many keyboards, and is typed as that character.
 pub fn typed(key: KeyEvent, altgr_is_ctrl_alt: bool) -> KeyEvent {
-    let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    let ctrl_alt = KeyModifiers::CONTROL.union(KeyModifiers::ALT);
     match key.code {
         KeyCode::Char(c)
             if altgr_is_ctrl_alt && !c.is_control() && key.modifiers.contains(ctrl_alt) =>
@@ -49,7 +49,7 @@ mod tests {
 
     #[test]
     fn altgr_characters_are_typed_where_altgr_is_ctrl_alt() {
-        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let ctrl_alt = KeyModifiers::CONTROL.union(KeyModifiers::ALT);
         let at = with(KeyCode::Char('@'), ctrl_alt);
         assert_eq!(
             typed(at, true),
