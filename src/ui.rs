@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Flex, Layout, Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::Line,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
@@ -10,6 +10,7 @@ use crate::app::{App, AuthTarget, Focus, NodeType};
 use crate::auth;
 use crate::history;
 use crate::models::{ApiRequest, Environment};
+use crate::theme::Theme;
 
 pub fn render(f: &mut Frame, app: &mut App) {
     // Split the screen horizontally into Sidebar (25%) and Main Panel (75%)
@@ -93,11 +94,11 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-fn zen_mode_block(title: &'static str) -> Block<'static> {
+fn zen_mode_block(title: &'static str, theme: &Theme) -> Block<'static> {
     Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(theme.fg(theme.editor))
 }
 
 fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
@@ -107,15 +108,19 @@ fn render_zoomed_editor(f: &mut Frame, app: &mut App) {
 
     match app.focus {
         Focus::HeadersEditor => {
-            app.headers_input.set_block(zen_mode_block(
+            let block = zen_mode_block(
                 " 📝 Headers [ZEN MODE] (F2 to shrink, F3 to Format JSON) ",
-            ));
+                &app.theme,
+            );
+            app.headers_input.set_block(block);
             f.render_widget(&app.headers_input, area);
         }
         Focus::BodyEditor => {
-            app.body_input.set_block(zen_mode_block(
+            let block = zen_mode_block(
                 " 📝 Body [ZEN MODE] (F2 to shrink, F3 to Format JSON) ",
-            ));
+                &app.theme,
+            );
+            app.body_input.set_block(block);
             f.render_widget(&app.body_input, area);
         }
         _ => {
@@ -132,7 +137,7 @@ fn render_cookie_popup(f: &mut Frame, app: &mut App) {
         Block::default()
             .title(" 🍪 Cookie Jar (host name=value; Path=/; Domain=..., Ctrl+S to save) ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Magenta)),
+            .border_style(app.theme.fg(app.theme.cookies)),
     );
     f.render_widget(&app.cookie_input, area);
 }
@@ -146,7 +151,7 @@ fn render_import_popup(f: &mut Frame, app: &mut App) {
         Block::default()
             .title(" Import from cURL (Paste your command, press Ctrl+S to import) ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(app.theme.fg(app.theme.editor)),
     );
 
     f.render_widget(&app.import_input, area);
@@ -171,11 +176,7 @@ fn render_env_popup(f: &mut Frame, app: &App) {
         .enumerate()
         .map(|(i, item)| {
             if i == app.env_popup_selected_idx {
-                item.style(
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::REVERSED),
-                )
+                item.style(app.theme.focused().add_modifier(Modifier::REVERSED))
             } else {
                 item
             }
@@ -210,11 +211,7 @@ fn render_history_popup(f: &mut Frame, app: &App) {
     );
     let widget = List::new(rows)
         .block(Block::default().title(title).borders(Borders::ALL))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::REVERSED),
-        );
+        .highlight_style(app.theme.focused().add_modifier(Modifier::REVERSED));
     let mut state = ListState::default().with_selected(Some(list.selected));
     f.render_stateful_widget(widget, area, &mut state);
 }
@@ -242,7 +239,7 @@ fn render_env_var_popup(f: &mut Frame, app: &mut App) {
                 env_name
             ))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow)),
+            .border_style(app.theme.focused()),
     );
 
     f.render_widget(&app.env_var_input, area);
@@ -274,7 +271,7 @@ fn render_new_env_popup(f: &mut Frame, app: &App) {
     let block = Block::default()
         .title(" New Environment Name (Enter to save) ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::LightGreen));
+        .border_style(app.theme.fg(app.theme.new_name));
 
     let input_widget = Paragraph::new(app.new_env_input.value()).block(block);
     f.render_widget(input_widget, area);
@@ -309,7 +306,7 @@ fn render_delete_popup(f: &mut Frame, app: &App) {
     let block = Block::default()
         .title(" Delete? (y or Enter to delete, n or Esc to keep) ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Red))
+        .border_style(app.theme.fg(app.theme.danger))
         .padding(Padding::horizontal(1));
     let paragraph = Paragraph::new(question)
         .wrap(Wrap { trim: true })
@@ -318,15 +315,17 @@ fn render_delete_popup(f: &mut Frame, app: &App) {
 }
 
 /// The auth popup's rows: the kind, each field (a password as dots), the environment's
-/// config ids for OAuth2, and the keys. The row with the cursor is yellow.
-fn auth_lines(form: &crate::app::AuthForm, label_width: usize) -> Vec<Line<'static>> {
+/// config ids for OAuth2, and the keys. The row with the cursor is in the focus colour.
+fn auth_lines(
+    form: &crate::app::AuthForm,
+    label_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let mark = |row: usize| match form.row == row {
-        true => Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
+        true => theme.focused().add_modifier(Modifier::BOLD),
         false => Style::default(),
     };
-    let hint = Style::default().fg(Color::DarkGray);
+    let hint = theme.fg(theme.hint);
     let mut lines = vec![Line::styled(
         format!("{:<label_width$}◀ {} ▶", "Type", form.kind.name()),
         mark(0),
@@ -366,7 +365,7 @@ fn render_auth_popup(f: &mut Frame, app: &App) {
         AuthTarget::Folder { name, .. } => format!(" Auth for every request in \"{name}\" "),
     };
     let label_width = 16;
-    let lines = auth_lines(form, label_width);
+    let lines = auth_lines(form, label_width, &app.theme);
     let width = f.area().width.min(64);
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
@@ -381,7 +380,7 @@ fn render_auth_popup(f: &mut Frame, app: &App) {
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(app.theme.focused());
     f.render_widget(Paragraph::new(lines).block(block), area);
     if let Some(field) = form.row.checked_sub(1).and_then(|i| form.fields.get(i)) {
         f.set_cursor_position(Position {
@@ -420,7 +419,7 @@ fn render_rename_popup(f: &mut Frame, app: &App) {
     let block = Block::default()
         .title(" Rename Request (Enter to save, Esc to cancel) ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(app.theme.focused());
 
     let input_widget = Paragraph::new(app.rename_input.value()).block(block);
     f.render_widget(input_widget, area);
@@ -440,9 +439,7 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
         .enumerate()
         .map(|(i, node)| {
             let style = if i == app.selected_node_idx {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
+                app.theme.focused().add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -462,7 +459,7 @@ fn render_sidebar(f: &mut Frame, app: &App, area: Rect) {
         .collect();
 
     let style = if app.focus == Focus::Sidebar {
-        Style::default().fg(Color::Yellow)
+        app.theme.focused()
     } else {
         Style::default()
     };
@@ -497,7 +494,9 @@ fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
             NodeType::Request(req) => {
                 render_request_panel(f, app, req, &active_node.name, main_area)
             }
-            NodeType::Folder { .. } => render_folder_panel(f, &active_node.name, main_area),
+            NodeType::Folder { .. } => {
+                render_folder_panel(f, &active_node.name, main_area, &app.theme)
+            }
         }
     }
     f.render_widget(status, status_area);
@@ -545,19 +544,19 @@ fn unverified_active_env<'a>(app: &'a App) -> Option<&'a Environment> {
 /// so unchecked requests are never sent unnoticed.
 fn status_bar(app: &App) -> Paragraph<'static> {
     let message = app.status_message.as_deref().unwrap_or("");
-    let (text, background) = match unverified_active_env(app) {
-        Some(env) => (cert_warning(&env.name, message), Color::Red),
-        None => (message.to_string(), Color::Blue),
+    let (text, warning) = match unverified_active_env(app) {
+        Some(env) => (cert_warning(&env.name, message), true),
+        None => (message.to_string(), false),
     };
     Paragraph::new(text)
-        .style(Style::default().bg(background).fg(Color::White))
+        .style(app.theme.status(warning))
         .wrap(Wrap { trim: false })
 }
 
-/// Yellow border for the focused pane, default otherwise.
+/// The focus style for the focused pane's border, default otherwise.
 fn focus_style(app: &App, pane: Focus) -> Style {
     if app.focus == pane {
-        Style::default().fg(Color::Yellow)
+        app.theme.focused()
     } else {
         Style::default()
     }
@@ -643,7 +642,7 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
 }
 
 /// The instructions shown when a folder is selected.
-fn render_folder_panel(f: &mut Frame, name: &str, area: Rect) {
+fn render_folder_panel(f: &mut Frame, name: &str, area: Rect, theme: &Theme) {
     // --- RENDER FOLDER UI ---
     // If they highlight a folder, just show a clean instructional screen
     let msg = format!(
@@ -656,7 +655,7 @@ fn render_folder_panel(f: &mut Frame, name: &str, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
+                .border_style(theme.fg(theme.hint)),
         );
     f.render_widget(folder_block, area);
 }
@@ -666,6 +665,7 @@ mod tests {
     use super::*;
     use crate::app::PendingDelete;
     use crate::models::Collection;
+    use ratatui::style::Color;
     use ratatui::{Terminal, backend::TestBackend};
 
     use crate::models::{
@@ -917,6 +917,13 @@ mod tests {
             .unwrap();
 
         assert!(app.zoom_editor_open);
+        let buf = terminal.backend().buffer();
+        let corner = buf
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == "┌")
+            .expect("the editor's box is drawn");
+        assert_eq!(corner.fg, app.theme.editor);
     }
 
     #[test]
@@ -1040,6 +1047,45 @@ mod tests {
         assert!(screen.contains("Configs: api, other"), "{screen}");
         app.auth_form = form(folder, auth::Kind::OAuth2, &[""], &[]);
         assert!(draw(&mut app).contains("Configs: none in the active environment (Security.Auth)"));
+    }
+
+    #[test]
+    fn the_focus_colour_marks_the_focused_pane_the_selected_row_and_environment() {
+        let mut app = sample_app();
+        let focus = Color::Rgb(1, 2, 3);
+        app.theme.focus = focus;
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut drawn = |app: &mut App| {
+            terminal.draw(|f| render(f, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let marked_boxes = |buf: &ratatui::buffer::Buffer| {
+            let area = buf.area;
+            (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .filter(|&at| buf[at].symbol() == "┌" && buf[at].fg == focus)
+                .collect::<Vec<_>>()
+        };
+
+        app.focus = Focus::Sidebar;
+        let buf = drawn(&mut app);
+        assert_eq!(marked_boxes(&buf), [(0, 0)]);
+        assert_eq!(buf[(1, 1)].fg, focus, "the selected row");
+        assert_ne!(buf[(1, 2)].fg, focus, "the row below it");
+
+        app.focus = Focus::UrlBar;
+        let boxes = marked_boxes(&drawn(&mut app));
+        assert_eq!(boxes.len(), 1);
+        assert_ne!(boxes, [(0, 0)]);
+
+        app.env_popup_open = true;
+        app.env_popup_selected_idx = 0;
+        let buf = drawn(&mut app);
+        let chosen = buf
+            .content()
+            .iter()
+            .any(|cell| cell.fg == focus && cell.modifier.contains(Modifier::REVERSED));
+        assert!(chosen, "the selected environment");
     }
 
     #[test]

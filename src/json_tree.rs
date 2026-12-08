@@ -12,6 +12,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
+use crate::theme::Theme;
+
 /// One step from a node to a child: an object key or an array index.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
@@ -142,10 +144,10 @@ impl JsonTree {
         true
     }
 
-    /// Every line, coloured like the raw view: keys blue, strings green, numbers yellow,
-    /// booleans and null magenta, the hidden-member count of a folded container grey.
-    pub fn lines(&self) -> Vec<Line<'static>> {
-        self.rows.iter().map(row_line).collect()
+    /// Every line, coloured like the raw view: keys, strings, numbers, booleans and null in
+    /// `theme`'s JSON colours, the hidden-member count of a folded container as a hint.
+    pub fn lines(&self, theme: &Theme) -> Vec<Line<'static>> {
+        self.rows.iter().map(|row| row_line(row, theme)).collect()
     }
 }
 
@@ -237,15 +239,12 @@ fn push_node(
     });
 }
 
-const KEY: Color = Color::LightBlue;
-const FOLD_COUNT: Color = Color::DarkGray;
-
-/// The colour of a leaf value, matching the raw view's highlighter.
-fn value_color(value: &Value) -> Option<Color> {
+/// The colour of a leaf value in `theme`, matching the raw view's highlighter.
+fn value_color(value: &Value, theme: &Theme) -> Option<Color> {
     match value {
-        Value::String(_) => Some(Color::LightGreen),
-        Value::Number(_) => Some(Color::LightYellow),
-        Value::Bool(_) | Value::Null => Some(Color::LightMagenta),
+        Value::String(_) => Some(theme.json_string),
+        Value::Number(_) => Some(theme.json_number),
+        Value::Bool(_) | Value::Null => Some(theme.json_literal),
         Value::Array(_) | Value::Object(_) => None,
     }
 }
@@ -259,27 +258,30 @@ fn styled(text: String, color: Option<Color>) -> Span<'static> {
 
 /// A row as a coloured line. Its text is pretty-printed JSON: two spaces per level, the key
 /// as a JSON string, the value as `serde_json` writes it, and a trailing comma.
-fn row_line(row: &Row) -> Line<'static> {
+fn row_line(row: &Row, theme: &Theme) -> Line<'static> {
     let mut spans = vec![Span::raw("  ".repeat(row.depth))];
     if let Some(key) = &row.key {
-        spans.push(styled(Value::from(key.as_str()).to_string(), Some(KEY)));
+        spans.push(styled(
+            Value::from(key.as_str()).to_string(),
+            Some(theme.json_key),
+        ));
         spans.push(Span::raw(": "));
     }
-    spans.extend(kind_spans(&row.kind));
+    spans.extend(kind_spans(&row.kind, theme));
     if row.comma {
         spans.push(Span::raw(","));
     }
     Line::from(spans)
 }
 
-fn kind_spans(kind: &RowKind) -> Vec<Span<'static>> {
+fn kind_spans(kind: &RowKind, theme: &Theme) -> Vec<Span<'static>> {
     match kind {
-        RowKind::Leaf(value) => vec![styled(value.to_string(), value_color(value))],
+        RowKind::Leaf(value) => vec![styled(value.to_string(), value_color(value, theme))],
         RowKind::Open(bracket) => vec![Span::raw(bracket.open())],
         RowKind::Close(bracket) => vec![Span::raw(bracket.close())],
         RowKind::Folded(bracket, n) => vec![
             Span::raw(format!("{}… ", bracket.open())),
-            styled(bracket.count(*n), Some(FOLD_COUNT)),
+            styled(bracket.count(*n), Some(theme.hint)),
             Span::raw(bracket.close()),
         ],
     }
@@ -289,10 +291,11 @@ fn kind_spans(kind: &RowKind) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use ratatui::style::Color;
     use serde_json::json;
 
     fn text(tree: &JsonTree) -> Vec<String> {
-        tree.lines()
+        tree.lines(&Theme::default())
             .iter()
             .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
@@ -418,14 +421,14 @@ mod tests {
     fn values_are_coloured_like_the_raw_view() {
         let tree = unfolded(json!({"s": "x", "n": 1, "b": true}));
         let color_of = |row: usize, text: &str| {
-            tree.lines()[row]
+            tree.lines(&Theme::default())[row]
                 .spans
                 .iter()
                 .find(|s| s.content == text)
                 .and_then(|s| s.style.fg)
         };
         // Keys keep the response's order.
-        assert_eq!(color_of(1, "\"s\""), Some(KEY));
+        assert_eq!(color_of(1, "\"s\""), Some(Color::LightBlue));
         assert_eq!(color_of(1, "\"x\""), Some(Color::LightGreen));
         assert_eq!(color_of(2, "1"), Some(Color::LightYellow));
         assert_eq!(color_of(3, "true"), Some(Color::LightMagenta));

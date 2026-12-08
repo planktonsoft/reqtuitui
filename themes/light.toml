@@ -1,0 +1,15 @@
+# A theme for a light terminal background: darker colours that read on white. See
+# dark.toml for what each role colours.
+
+focus = "blue"
+editor = "cyan"
+cookies = "magenta"
+new_name = "green"
+danger = "red"
+hint = "dark-gray"
+status_bg = "blue"
+status_fg = "white"
+json_key = "blue"
+json_string = "green"
+json_number = "red"
+json_literal = "magenta"

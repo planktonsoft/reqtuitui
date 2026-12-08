@@ -20,6 +20,7 @@ use ratatui::{Terminal, backend::Backend};
 use tokio::sync::mpsc;
 
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
+use crate::config;
 use crate::cookies::{CookieJar, unix_now};
 use crate::curl_export;
 use crate::engine::HttpManager;
@@ -37,7 +38,7 @@ use crate::ui;
 use crate::workspace::{self, LoadError, Snapshot};
 use crate::workspace_dir::{self, SaveError, Workspace, WorkspaceIoError};
 
-/// What `start` gives the app: the database, the app restored, the workspace directory,
+/// What `start` gives the app: the database, the app restored and themed, the workspace directory,
 /// the request history and the HTTP client.
 pub struct Started {
     pub storage: StorageManager,
@@ -48,21 +49,26 @@ pub struct Started {
 }
 
 /// Where the app finds what it needs: the database, the folder of `.http` files, the
-/// project (the directory the app starts in) and the user's data directory, which holds
-/// the request history. The last two are as looked up, so a failed lookup is reported
-/// here.
+/// project (the directory the app starts in), the user's data directory, which holds
+/// the request history, and reqtuitui's config folder, which holds the settings and the
+/// user's themes. The project and data directory are as looked up, so a failed lookup is
+/// reported here; a missing config folder means no settings.
 pub struct Places {
     pub db: String,
     pub root: PathBuf,
     pub project: io::Result<PathBuf>,
     pub data: Option<PathBuf>,
+    pub config: Option<PathBuf>,
 }
 
 /// Everything the app needs from outside before the terminal is taken over: the database,
 /// the requests, the app restored from both, the request history and the HTTP client.
 /// Failing here stops startup while stderr is still visible.
 pub fn start(places: Places) -> Result<Started, Box<dyn Error>> {
-    let (storage, app, workspace) = open(&places.db, &places.root)?;
+    // First, so a bad setting stops the app before it opens anything.
+    let theme = config::load_theme(places.config.as_deref(), &|name| std::env::var(name).ok())?;
+    let (storage, mut app, workspace) = open(&places.db, &places.root)?;
+    app.set_theme(theme);
     let history = open_history(places.project, places.data)?;
     let http = Arc::new(HttpManager::new()?);
     Ok(Started {
@@ -634,6 +640,7 @@ mod tests {
                 root: self.ws(),
                 project: Ok(self.0.clone()),
                 data: Some(self.0.join("data")),
+                config: Some(self.0.join("config")),
             }
         }
         fn http_files(&self) -> std::collections::BTreeMap<String, String> {
@@ -794,6 +801,19 @@ mod tests {
         };
         let err = start(no_data).err().unwrap().to_string();
         assert_eq!(err, "find the user's data directory for request history");
+    }
+
+    #[test]
+    fn start_fails_on_a_bad_setting_and_themes_the_app_from_a_good_one() {
+        let dir = TempDir::new();
+        let config = dir.0.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(config::FILE), "them = \"light\"").unwrap();
+        let err = start(dir.places()).err().unwrap().to_string();
+        assert!(err.contains("unknown field `them`"), "{err}");
+        std::fs::write(config.join(config::FILE), "theme = \"light\"").unwrap();
+        let started = start(dir.places()).unwrap();
+        assert_eq!(started.app.theme.json_key, ratatui::style::Color::Blue);
     }
 
     #[test]

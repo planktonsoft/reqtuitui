@@ -1,0 +1,16 @@
+# The default theme, for a dark terminal background. Each value is a colour name
+# (yellow, light-blue, dark-gray, ...: the terminal's own palette), "#rrggbb", or a
+# 256-colour index.
+
+focus = "yellow"         # the focused pane's border, selected rows, the cursor row
+editor = "cyan"          # the full-screen editor and the cURL import box
+cookies = "magenta"      # the cookie jar box
+new_name = "light-green" # the new environment name box
+danger = "red"           # delete prompts and the unchecked-certificates warning
+hint = "dark-gray"       # hints and folded JSON counts
+status_bg = "blue"       # the status bar
+status_fg = "white"
+json_key = "light-blue"  # JSON keys and response header names
+json_string = "light-green"
+json_number = "light-yellow"
+json_literal = "light-magenta" # true, false and null

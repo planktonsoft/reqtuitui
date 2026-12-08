@@ -1,9 +1,11 @@
 use std::sync::LazyLock;
 
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use regex::{Captures, Regex};
 use serde_json::Value;
+
+use crate::theme::Theme;
 
 /// Compiled once rather than per call: compiling cost more than highlighting a
 /// small body. Benchmark `bench_highlight_cached_vs_compiled_per_call`
@@ -23,19 +25,20 @@ pub fn prettify_json(raw: &str) -> String {
     }
 }
 
-fn capture_style(cap: &Captures) -> Style {
+/// The theme's colour for what `cap` matched: a key, a string, a number, or a literal.
+fn capture_style(cap: &Captures, theme: &Theme) -> Style {
     if cap.get(1).is_some() {
-        Style::default().fg(Color::LightBlue) // Keys
+        theme.fg(theme.json_key)
     } else if cap.get(2).is_some() {
-        Style::default().fg(Color::LightGreen) // Strings
+        theme.fg(theme.json_string)
     } else if cap.get(3).is_some() {
-        Style::default().fg(Color::LightYellow) // Numbers
+        theme.fg(theme.json_number)
     } else {
-        Style::default().fg(Color::LightMagenta) // Booleans/Null
+        theme.fg(theme.json_literal)
     }
 }
 
-fn highlight_line(line: &str) -> Line<'static> {
+fn highlight_line(line: &str, theme: &Theme) -> Line<'static> {
     let mut spans = Vec::new();
     let mut last_end = 0;
 
@@ -46,7 +49,7 @@ fn highlight_line(line: &str) -> Line<'static> {
             spans.push(Span::raw(line[last_end..m.start()].to_string()));
         }
 
-        let style = capture_style(&cap);
+        let style = capture_style(&cap, theme);
         spans.push(Span::styled(m.as_str().to_string(), style));
         last_end = m.end();
     }
@@ -58,9 +61,14 @@ fn highlight_line(line: &str) -> Line<'static> {
     Line::from(spans)
 }
 
-pub fn format_json_response(raw: &str) -> Text<'static> {
+/// `raw` indented when it is JSON, its keys, strings, numbers and literals in `theme`'s
+/// colours.
+pub fn format_json_response(raw: &str, theme: &Theme) -> Text<'static> {
     let pretty = prettify_json(raw);
-    let lines: Vec<Line<'static>> = pretty.lines().map(highlight_line).collect();
+    let lines: Vec<Line<'static>> = pretty
+        .lines()
+        .map(|line| highlight_line(line, theme))
+        .collect();
     Text::from(lines)
 }
 
@@ -68,6 +76,7 @@ pub fn format_json_response(raw: &str) -> Text<'static> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use ratatui::style::Color;
 
     #[test]
     fn test_prettify_json_valid() {
@@ -97,7 +106,7 @@ mod tests {
             }
         }"#;
 
-        let text = format_json_response(raw);
+        let text = format_json_response(raw, &Theme::default());
         assert!(!text.lines.is_empty());
 
         let has_blue = text
@@ -131,7 +140,7 @@ mod tests {
     #[test]
     fn test_format_json_response_plain_text() {
         let raw = "plain unformatted text without json";
-        let text = format_json_response(raw);
+        let text = format_json_response(raw, &Theme::default());
         assert_eq!(text.lines.len(), 1);
     }
 
@@ -221,13 +230,13 @@ mod tests {
         #[test]
         fn cached_regex_formats_json_like_the_spec(value in json_value()) {
             let raw = value.to_string();
-            prop_assert_eq!(format_json_response(&raw), spec_format_json_response(&raw));
+            prop_assert_eq!(format_json_response(&raw, &Theme::default()), spec_format_json_response(&raw));
         }
 
         #[test]
         fn cached_regex_formats_any_text_like_the_spec(raw in "\\PC{0,200}") {
             // Arbitrary printable text, mostly not JSON: the raw-fallback path.
-            prop_assert_eq!(format_json_response(&raw), spec_format_json_response(&raw));
+            prop_assert_eq!(format_json_response(&raw, &Theme::default()), spec_format_json_response(&raw));
         }
     }
 
@@ -256,7 +265,7 @@ mod tests {
                 }
                 start.elapsed() / runs
             };
-            let cached = time(format_json_response);
+            let cached = time(|raw| format_json_response(raw, &Theme::default()));
             let per_call = time(spec_format_json_response);
             eprintln!(
                 "{label} ({} bytes): cached {cached:?}, compiled per call {per_call:?}",

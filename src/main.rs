@@ -1,5 +1,6 @@
 mod app;
 mod auth;
+mod config;
 mod cookies;
 mod curl_export;
 mod engine;
@@ -29,6 +30,7 @@ mod shell;
 mod storage;
 #[cfg(test)]
 mod test_support;
+mod theme;
 mod ui;
 mod variables;
 mod vim;
@@ -86,6 +88,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         root: std::path::PathBuf::from(WORKSPACE_ROOT),
         project: std::env::current_dir(),
         data: dirs::data_dir(),
+        config: dirs::config_dir().map(|dir| dir.join(config::FOLDER)),
     })?;
     let (storage, mut app, workspace, http) = (
         started.storage,
