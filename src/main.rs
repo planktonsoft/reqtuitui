@@ -262,6 +262,10 @@ mod tests {
             subcommand(&words(&["import", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
+        assert_eq!(
+            subcommand(&words(&["keys", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
         assert_eq!(subcommand(&words(&[])).await, None);
         assert_eq!(subcommand(&words(&["runner"])).await, None);
     }
