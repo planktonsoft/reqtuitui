@@ -19,6 +19,12 @@ pub fn render(f: &mut Frame, app: &mut App) {
         .constraints([Constraint::Percentage(25), Constraint::Percentage(75)])
         .split(f.area());
 
+    // Panes not drawn this time, such as the request panes beside a folder, are hit by
+    // nothing.
+    app.areas = crate::mouse::Areas {
+        sidebar: main_chunks[0],
+        ..Default::default()
+    };
     render_sidebar(f, app, main_chunks[0]);
     render_main_panel(f, app, main_chunks[1]);
 
@@ -662,6 +668,15 @@ fn render_main_panel(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(status, status_area);
 }
 
+/// Where `label` sits in the title of the URL bar drawn at `url`: after the border's corner
+/// and the title's leading space, cut to the bar's width.
+fn method_label(url: Rect, label: &str) -> Rect {
+    let start = url.x.saturating_add(2);
+    let end = url.right().saturating_sub(1);
+    let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
+    Rect::new(start, url.y, width.min(end.saturating_sub(start)), 1)
+}
+
 /// The most rows the status bar grows to: enough for an error with its reason and causes,
 /// while the panels above stay usable.
 const MAX_STATUS_ROWS: u16 = 4;
@@ -750,6 +765,8 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
             .border_style(url_style),
     );
     f.render_widget(url_block, chunks[0]);
+    app.areas.url = chunks[0];
+    app.areas.method = method_label(chunks[0], &format!("[{:?}]", req.method));
 
     if app.focus == Focus::UrlBar {
         // We calculate where the cursor should sit based on the chunk coordinates
@@ -774,6 +791,7 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
     app.params_input
         .set_block(vim_label(block, app, Focus::ParamsEditor));
     f.render_widget(&app.params_input, editors[0]);
+    app.areas.params = editors[0];
 
     let headers_style = focus_style(app, Focus::HeadersEditor);
 
@@ -784,6 +802,7 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
     app.headers_input
         .set_block(vim_label(block, app, Focus::HeadersEditor));
     f.render_widget(&app.headers_input, editors[1]);
+    app.areas.headers = editors[1];
 
     let body_style = focus_style(app, Focus::BodyEditor);
 
@@ -798,6 +817,8 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
         .set_block(vim_label(block, app, Focus::BodyEditor));
 
     f.render_widget(&app.body_input, chunks[2]);
+    app.areas.body = chunks[2];
+    app.areas.response = chunks[3];
 
     // Bottom: Response Area
     let report = app

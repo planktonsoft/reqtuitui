@@ -27,6 +27,7 @@ mod keymap;
 mod keys_cli;
 mod line_search;
 mod models;
+mod mouse;
 mod oauth;
 mod oha_export;
 mod parser;
@@ -56,7 +57,9 @@ mod workspace_dir;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crossterm::event;
 use tokio::sync::mpsc;
@@ -125,8 +128,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The probe asks the terminal and waits for its answer. One that never answers doesn't
     // speak the kitty protocol either, so that error means "no", and F5 still sends.
     let kitty_keys = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let modes = shell::InputModes { kitty_keys };
-    let edit = move |text: &str, extension: &str| edit_in_editor(modes, text, extension);
+    let modes = LiveModes {
+        kitty_keys,
+        mouse: Arc::new(AtomicBool::new(app.mouse)),
+    };
+    let for_editor = modes.clone();
+    let edit = move |text: &str, extension: &str| edit_in_editor(for_editor.now(), text, extension);
+    let capture_mouse = |on: bool| shell::capture_mouse(&mut io::stdout(), &modes.mouse, on);
     let shell = Shell {
         storage: &storage,
         workspace: &workspace,
@@ -134,12 +142,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         worker: to_worker,
         copy: copy_to_clipboard,
         edit: &edit,
+        capture_mouse: &capture_mouse,
     };
 
-    let result =
-        run_with_input_modes(&mut terminal, &mut app, &shell, &mut from_worker, modes).await;
+    let result = run_with_input_modes(
+        &mut terminal,
+        &mut app,
+        &shell,
+        &mut from_worker,
+        modes.clone(),
+    )
+    .await;
     ratatui::restore();
     result
+}
+
+/// The input modes as they are now: the mouse can be turned on and off while the app runs,
+/// and what the editor, the exit and a panic turn off must be what is on at the time.
+#[derive(Clone)]
+struct LiveModes {
+    kitty_keys: bool,
+    mouse: Arc<AtomicBool>,
+}
+
+impl LiveModes {
+    fn now(&self) -> shell::InputModes {
+        shell::InputModes {
+            kitty_keys: self.kitty_keys,
+            mouse: self.mouse.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// `text` as edited in the user's editor, which gets the terminal while it runs. The editor
@@ -169,31 +201,33 @@ async fn run_with_input_modes(
     app: &mut app::App<'_>,
     shell: &Shell<'_>,
     from_worker: &mut mpsc::Receiver<UiMessage>,
-    modes: shell::InputModes,
+    modes: LiveModes,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    turn_off_input_modes_on_panic(modes);
-    shell::enable_input_modes(&mut io::stdout(), modes)?;
-    let ran = shell::run(terminal, app, shell, from_worker, read_input).await;
-    ran.and(shell::disable_input_modes(&mut io::stdout(), modes).map_err(Into::into))
+    turn_off_input_modes_on_panic(modes.clone());
+    shell::enable_input_modes(&mut io::stdout(), modes.now())?;
+    let started = Instant::now();
+    let ran = shell::run(terminal, app, shell, from_worker, || read_input(started)).await;
+    ran.and(shell::disable_input_modes(&mut io::stdout(), modes.now()).map_err(Into::into))
 }
 
 /// Makes a panic turn the input modes off before the panic hook already set runs, which is
 /// `ratatui::init`'s: it restores the rest of the terminal.
-fn turn_off_input_modes_on_panic(modes: shell::InputModes) {
+fn turn_off_input_modes_on_panic(modes: LiveModes) {
     let restore = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Already panicking: if the terminal will not take this, nothing is left to try.
-        shell::disable_input_modes(&mut io::stdout(), modes).ok();
+        shell::disable_input_modes(&mut io::stdout(), modes.now()).ok();
         restore(info);
     }));
 }
 
-/// The next key press or paste, or `None` if there was none within one tick or the event
-/// was neither.
-fn read_input() -> io::Result<Option<UserInput>> {
+/// The next key press, paste, click or scroll, timed from `started`, or `None` if there was
+/// none within one tick or the event was none of these.
+fn read_input(started: Instant) -> io::Result<Option<UserInput>> {
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     event::poll(TICK)
         .and_then(|ready| ready.then(event::read).transpose())
-        .map(|event| event.and_then(shell::user_input))
+        .map(|event| event.and_then(|event| shell::user_input(event, ms)))
 }
 
 fn copy_to_clipboard(text: String) -> Result<(), String> {
@@ -226,6 +260,10 @@ mod tests {
         );
         assert_eq!(
             subcommand(&words(&["import", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["keys", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(subcommand(&words(&[])).await, None);

@@ -81,6 +81,7 @@ reqtuitui
 - **`F4`**: Toggle Vim mode for the Params, Headers and Body editors (starts in Normal mode; `Esc` returns to Normal). See [Vim mode](#vim-mode).
 - **`F6`**: Edit the focused Params, Headers or Body editor in `$VISUAL` or `$EDITOR`
 - **`F7`**: Save the response body to a file (see [Saving a response](#saving-a-response))
+- **`F9`**: Turn the mouse off, so your terminal selects text as usual, or back on (see [Mouse](#mouse))
 - **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + K`**: Copy response body to clipboard
 - **`Esc`**: Close popups or cancel actions
@@ -442,6 +443,32 @@ The app stops at startup, naming the table and what is wrong, for:
 
 **`Ctrl + C`** always quits and **`F1`** always opens the help, whatever the file says, so a bad setting can't lock you out; you can add more keys for both. How Ctrl+Enter and some other keys arrive depends on your terminal (see [Terminals and keys](#terminals-and-keys)), which is often why a key needs changing.
 
+### Mouse
+
+reqtuitui takes the mouse when it starts. A click runs what a key does there:
+
+| Where | Click | Wheel |
+|---|---|---|
+| A pane | focuses it | |
+| A sidebar row | selects it; a double click does what `Enter` does (opens or closes a folder, sends a request) | moves the selection, as `Up` / `Down` do |
+| The URL bar, Params, Headers or Body | focuses it and puts the cursor where you clicked | |
+| The method label, such as `[GET]`, in the URL bar's title | next method, as `Ctrl + Y` does | |
+| The response | focuses it | scrolls it, as `Shift + Up` / `Shift + Down` do |
+
+While a popup, the sidebar search, the response filter or a zoomed editor is open, the mouse does nothing; use their keys.
+
+**Selecting text.** While an app takes the mouse, dragging no longer selects text in the terminal. To copy a token or an ID out of a response:
+- hold **`Shift`** while you drag, which most terminals let through to their own selection; or
+- press **`F9`** to turn the mouse off, select as usual, and press `F9` again to turn it back on.
+
+To start with the mouse off, add this to `config.toml` (see [Themes](#themes) for where it is):
+
+```toml
+mouse = false
+```
+
+The mouse is let go when reqtuitui quits or crashes, and while your editor runs (`F6`).
+
 ### Terminals and keys
 
 Terminals differ in which key combinations they pass on to programs. To see what yours sends, run this in it:
@@ -450,20 +477,23 @@ Terminals differ in which key combinations they pass on to programs. To see what
 reqtuitui keys
 ```
 
-It shows every key reqtuitui uses, your own rebinds included, and ticks each one as it arrives. Press them all. It stops once every key has arrived, or when you press `Ctrl + C` twice in a row. Then it prints:
+It shows every key reqtuitui uses, your own rebinds included, and ticks each one as it arrives. Press them all, then click and turn the wheel both ways, so the mouse is checked too. It stops once everything has arrived, or when you press `Ctrl + C` twice in a row. Then it prints:
 - the keys that never arrived, with what each one does;
+- the mouse gestures that never arrived;
 - a row for the table below.
 
-It exits 1 if a key never arrived. Run it in the terminal itself, without redirecting its output: it draws its screen there.
+It exits 1 if a key or a gesture never arrived. Run it in the terminal itself, without redirecting its output: it draws its screen there.
 
-| Terminal | Keys that arrived | Never arrived |
-|---|---|---|
-| tmux 3.4 | 50 of 51 | Ctrl+Enter |
-| Windows Terminal | not yet checked | |
-| macOS Terminal | not yet checked | |
-| iTerm2 | not yet checked | |
-| GNU Screen | not yet checked | |
-| a plain Linux console | not yet checked | |
+| Terminal | Keys that arrived | Never arrived | Mouse |
+|---|---|---|---|
+| tmux 3.4 | 51 of 52 | Ctrl+Enter | not yet checked |
+| Windows Terminal | not yet checked | | not yet checked |
+| macOS Terminal | not yet checked | | not yet checked |
+| iTerm2 | not yet checked | | not yet checked |
+| GNU Screen | not yet checked | | not yet checked |
+| a plain Linux console | not yet checked | | not yet checked |
+
+For tmux, please check the mouse both with and without `set -g mouse on` in `~/.tmux.conf`, and say which in the row.
 
 If you check one of these, please send its row in an issue or a pull request.
 

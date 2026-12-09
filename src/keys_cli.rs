@@ -21,10 +21,11 @@ use crate::shell::{self, InputModes};
 pub const USAGE: &str = "\
 usage: reqtuitui keys
 
-Checks which of reqtuitui's keys this terminal can send. Press every key on the screen;
-each one that arrives is ticked. The check ends once every key has arrived, or on Ctrl+C
-twice in a row. It then prints the keys that never arrived and a row for the docs' table
-of terminals. Exits 1 if a key never arrived.";
+Checks which of reqtuitui's keys this terminal can send, and whether it reports the
+mouse. Press every key on the screen, click and turn the wheel both ways; each one that
+arrives is ticked. The check ends once all have arrived, or on Ctrl+C twice in a row. It
+then prints what never arrived and a row for the docs' table of terminals. Exits 1 if
+something never arrived.";
 
 /// Why the check will not start with stdout redirected.
 const NOT_A_TERMINAL: &str =
@@ -48,7 +49,7 @@ fn answer(args: &[String], check: impl FnOnce() -> Checked) -> ExitCode {
         [] => match check() {
             Ok((check, report)) => {
                 print!("{report}");
-                ExitCode::from(u8::from(!check.missing().is_empty()))
+                ExitCode::from(u8::from(!check.complete()))
             }
             Err(e) => {
                 eprintln!("reqtuitui keys: {e}");
@@ -77,7 +78,10 @@ fn check() -> Checked {
     let mut terminal = ratatui::init();
     // As the app does: a terminal that never answers the probe has no kitty protocol.
     let kitty_keys = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let modes = InputModes { kitty_keys };
+    let modes = InputModes {
+        kitty_keys,
+        mouse: true,
+    };
     let result = with_input_modes(&mut io::stdout(), modes, || {
         press_keys(&mut terminal, &mut check, &name, event::read)
     });
@@ -135,23 +139,32 @@ fn press_keys<B: Backend>(
 ) -> Result<(), Box<dyn Error>> {
     loop {
         terminal.draw(|f| render(f, check, name))?;
-        if let Event::Key(key) = next_event()?
-            && check.record(key)
-        {
+        if arrived(check, next_event()?) {
             return Ok(());
         }
     }
 }
 
-/// The check on screen: how far it got, the last key, and every key, ticked once arrived.
+/// Records `event` in `check`, if it is a key or a gesture the app acts on; returns whether
+/// the check is over.
+fn arrived(check: &mut Check, event: Event) -> bool {
+    match event {
+        Event::Key(key) => check.record(key),
+        Event::Mouse(mouse) => shell::gesture(mouse).is_some_and(|g| check.record_gesture(g)),
+        _ => false,
+    }
+}
+
+/// The check on screen: how far it got, the last key, the mouse, and every key, each ticked
+/// once arrived.
 fn render(f: &mut Frame, check: &Check, name: &str) {
     let area = f.area();
     let block = Block::default()
-        .title(" reqtuitui keys: press each key; Ctrl+C twice stops ")
+        .title(" reqtuitui keys: press each key, click and scroll; Ctrl+C twice stops ")
         .borders(Borders::ALL);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let mut lines = vec![status(check, name), Line::default()];
+    let mut lines = vec![status(check, name), mouse_line(check), Line::default()];
     lines.extend(grid(check, inner));
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -164,6 +177,15 @@ fn status(check: &Check, name: &str) -> Line<'static> {
     Line::from(format!(
         "{name}: {arrived} of {total} keys arrived. Last key: {last}"
     ))
+}
+
+/// The mouse gestures, each ticked once it has arrived.
+fn mouse_line(check: &Check) -> Line<'static> {
+    let marks: Vec<String> = check
+        .gestures()
+        .map(|(name, seen)| format!("{} {name}", if seen { "✓" } else { "·" }))
+        .collect();
+    Line::from(format!("Mouse: {}", marks.join("   ")))
 }
 
 /// The keys in columns as wide as fit, each ticked once it has arrived.
@@ -207,8 +229,13 @@ mod tests {
         let mut check = Check::new(Keymap::default().keys());
         check.record(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
         check.record(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        check.record_gesture(crate::mouse::Gesture::ScrollUp);
         let rows = screen(&check, 82);
-        assert!(rows[0].contains(" reqtuitui keys: press each key; Ctrl+C twice stops "));
+        assert!(rows[0].contains(" reqtuitui keys: press each key, click and scroll; Ctrl+C"));
+        assert!(
+            rows[2].starts_with("│Mouse: · click   ✓ wheel up   · wheel down "),
+            "{rows:#?}"
+        );
         let total = Keymap::default().keys().len();
         assert!(
             rows[1].contains(&format!(
@@ -218,14 +245,14 @@ mod tests {
         );
         // 80 columns inside the border hold four 20-column cells.
         assert!(
-            rows[3].starts_with("│✓ Ctrl+C  ") || rows[3].starts_with("│· Ctrl+C  "),
+            rows[4].starts_with("│✓ Ctrl+C  ") || rows[4].starts_with("│· Ctrl+C  "),
             "{rows:#?}"
         );
         let ticked: Vec<&String> = rows.iter().filter(|r| r.contains("✓ Ctrl+S ")).collect();
         assert_eq!(ticked.len(), 1, "{rows:#?}");
-        assert_eq!(rows[3].matches(['✓', '·']).count(), 4, "{rows:#?}");
+        assert_eq!(rows[4].matches(['✓', '·']).count(), 4, "{rows:#?}");
         assert_eq!(
-            screen(&check, 10)[3].matches(['✓', '·']).count(),
+            screen(&check, 10)[4].matches(['✓', '·']).count(),
             1,
             "one column at least"
         );
@@ -248,8 +275,20 @@ mod tests {
 
     #[test]
     fn the_exit_status_says_whether_every_key_arrived() {
-        let done = || Ok((Check::new(Vec::new()), String::new()));
+        let done = || {
+            let mut check = Check::new(Vec::new());
+            for (gesture, _) in crate::key_check::GESTURES {
+                check.record_gesture(*gesture);
+            }
+            Ok((check, String::new()))
+        };
         assert_eq!(answer(&[], done), ExitCode::SUCCESS);
+        let no_mouse = || Ok((Check::new(Vec::new()), String::new()));
+        assert_eq!(
+            answer(&[], no_mouse),
+            ExitCode::from(1),
+            "the mouse never came"
+        );
         let missing = || Ok((Check::new(Keymap::default().keys()), String::new()));
         assert_eq!(answer(&[], missing), ExitCode::from(1));
         let failed = || Err("no terminal".into());
@@ -279,6 +318,39 @@ mod tests {
         assert_eq!(check.missing().len(), total - 2);
     }
 
+    fn mouse(kind: crossterm::event::MouseEventKind) -> Event {
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn the_check_ends_once_the_last_key_or_gesture_arrives() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut terminal = Terminal::new(TestBackend::new(82, 30)).unwrap();
+        let mut check = Check::new(vec![(
+            Key::of(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
+            "Send",
+        )]);
+        let mut events = vec![
+            Event::Key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
+            mouse(MouseEventKind::Moved),
+            mouse(MouseEventKind::Down(MouseButton::Left)),
+            mouse(MouseEventKind::ScrollUp),
+            mouse(MouseEventKind::ScrollDown),
+        ]
+        .into_iter();
+        press_keys(&mut terminal, &mut check, "tmux", || {
+            Ok(events.next().expect("stopped once all arrived"))
+        })
+        .unwrap();
+        assert_eq!(events.next(), None);
+        assert!(check.complete());
+    }
+
     #[test]
     fn a_failed_read_ends_the_check_with_its_error() {
         let mut terminal = Terminal::new(TestBackend::new(82, 30)).unwrap();
@@ -290,7 +362,10 @@ mod tests {
         assert_eq!(error.to_string(), "tty gone");
     }
 
-    const MODES: InputModes = InputModes { kitty_keys: false };
+    const MODES: InputModes = InputModes {
+        kitty_keys: false,
+        mouse: false,
+    };
 
     #[test]
     fn input_modes_are_turned_off_after_the_check_even_when_it_fails() {

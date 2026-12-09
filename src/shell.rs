@@ -12,16 +12,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::{Terminal, backend::Backend};
+use ratatui::{Terminal, backend::Backend, layout::Position};
 use tokio::sync::mpsc;
 
 use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
@@ -39,6 +41,7 @@ use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
 };
+use crate::mouse::{Gesture, Mouse};
 use crate::save_response;
 use crate::storage::{StorageError, StorageManager};
 use crate::ui;
@@ -77,6 +80,7 @@ pub fn start(places: Places) -> Result<Started, Box<dyn Error>> {
     let (storage, mut app, workspace) = open(&places.db, &places.root)?;
     app.set_theme(settings.theme);
     app.keymap = settings.keymap;
+    app.mouse = settings.mouse;
     let history = open_history(places.project, places.data)?;
     let http = Arc::new(HttpManager::new()?);
     Ok(Started {
@@ -358,6 +362,8 @@ pub struct Shell<'a> {
     /// Edits `text` in the user's editor, with the terminal handed over to it, as a file
     /// ending in the given extension.
     pub edit: &'a dyn Fn(&str, &str) -> Result<String, String>,
+    /// Has the terminal report the mouse to the app, or keep it for selecting text.
+    pub capture_mouse: &'a dyn Fn(bool) -> Result<(), String>,
 }
 
 /// Writes `bytes` to the file at `path`, byte for byte. A file already there is replaced only
@@ -419,7 +425,7 @@ impl Shell<'_> {
                 done(self.send(worker_message(app, io)).await?)
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
-            Io::EditText { text, extension } => Ok((self.edit)(&text, extension).map(Output::Text)),
+            Io::EditText { .. } | Io::CaptureMouse(_) => Ok(self.terminal_io(io)),
             Io::WriteFile {
                 path,
                 bytes,
@@ -429,6 +435,16 @@ impl Shell<'_> {
                 let path = save_response::resolve(&path, dirs::home_dir().as_deref());
                 Ok(write_file(&path, &bytes, replace))
             }
+        }
+    }
+
+    /// Performs an effect on the terminal: handing it to the user's editor, or taking or
+    /// letting go of the mouse.
+    fn terminal_io(&self, io: Io) -> Result<Output, String> {
+        match io {
+            Io::EditText { text, extension } => (self.edit)(&text, extension).map(Output::Text),
+            Io::CaptureMouse(on) => (self.capture_mouse)(on).map(Output::from),
+            other => unreachable!("not a terminal effect: {other:?}"),
         }
     }
 
@@ -538,12 +554,31 @@ async fn apply_input<B: Backend>(
     Ok(())
 }
 
-/// The key press or paste in a terminal event; `None` for a key's release and for mouse,
-/// resize and focus events.
-pub fn user_input(event: Event) -> Option<UserInput> {
+/// The key press, paste, click or scroll in a terminal event, which came at `ms`
+/// milliseconds; `None` for a key's release, for the mouse's other moves, and for resize and
+/// focus events.
+pub fn user_input(event: Event, ms: u64) -> Option<UserInput> {
     match event {
         Event::Key(key) if key_events::acts_on(key.kind) => Some(UserInput::Key(key)),
         Event::Paste(text) => Some(UserInput::Paste(text)),
+        Event::Mouse(event) => gesture(event).map(|gesture| {
+            UserInput::Mouse(Mouse {
+                gesture,
+                at: Position::new(event.column, event.row),
+                ms,
+            })
+        }),
+        _ => None,
+    }
+}
+
+/// What the app acts on in a mouse event: a left click or a turn of the wheel. Drags,
+/// releases, moves and the other buttons are dropped, so a drag can't run anything.
+pub fn gesture(event: MouseEvent) -> Option<Gesture> {
+    match event.kind {
+        MouseEventKind::Down(MouseButton::Left) => Some(Gesture::Click),
+        MouseEventKind::ScrollUp => Some(Gesture::ScrollUp),
+        MouseEventKind::ScrollDown => Some(Gesture::ScrollDown),
         _ => None,
     }
 }
@@ -576,10 +611,13 @@ pub struct InputModes {
     /// Whether to turn on the kitty keyboard protocol, which reports Ctrl+Enter apart from
     /// Enter; only terminals that support it get it.
     pub kitty_keys: bool,
+    /// Whether the terminal reports the mouse to the app.
+    pub mouse: bool,
 }
 
 const PASTE: &str = "bracketed paste";
 const KITTY_KEYS: &str = "kitty key reporting";
+const MOUSE: &str = "mouse capture";
 
 /// The kitty protocol flags the app asks for: only telling modified keys apart. More would
 /// change how plain typing arrives.
@@ -604,6 +642,9 @@ pub fn enable_input_modes(
     if modes.kitty_keys {
         execute!(out, PushKeyboardEnhancementFlags(KEY_FLAGS)).map_err(on(KITTY_KEYS))?;
     }
+    if modes.mouse {
+        execute!(out, EnableMouseCapture).map_err(on(MOUSE))?;
+    }
     Ok(())
 }
 
@@ -622,13 +663,30 @@ pub fn disable_input_modes(
     };
     // Each mode is turned off even when the one before was refused, so a refused pop
     // can't leave bracketed paste on in the shell; the first refusal is reported.
+    let mouse = if modes.mouse {
+        execute!(out, DisableMouseCapture).map_err(off(MOUSE))
+    } else {
+        Ok(())
+    };
     let keys = if modes.kitty_keys {
         execute!(out, PopKeyboardEnhancementFlags).map_err(off(KITTY_KEYS))
     } else {
         Ok(())
     };
     let paste = execute!(out, DisableBracketedPaste).map_err(off(PASTE));
-    keys.and(paste)
+    mouse.and(keys).and(paste)
+}
+
+/// Sets whether the terminal `out` writes to reports the mouse to the app (`on`) or keeps it
+/// for selecting text; `mouse` holds the setting the terminal last took.
+pub fn capture_mouse(out: &mut impl io::Write, mouse: &AtomicBool, on: bool) -> Result<(), String> {
+    let (set, turn) = match on {
+        true => (execute!(out, EnableMouseCapture), "turn on"),
+        false => (execute!(out, DisableMouseCapture), "turn off"),
+    };
+    set.map_err(|e| format!("{turn} {MOUSE}: {e}"))?;
+    mouse.store(on, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Runs `program` with the terminal handed over to it, then takes the terminal back: the
@@ -839,6 +897,10 @@ mod tests {
 
     fn no_edit(_: &str, _: &str) -> Result<String, String> {
         Err("no editor in tests".into())
+    }
+
+    fn mouse_ok(_: bool) -> Result<(), String> {
+        Ok(())
     }
 
     fn copy_fails(_: String) -> Result<(), String> {
@@ -1072,6 +1134,7 @@ mod tests {
             worker,
             copy: copy_ok,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         assert_eq!(
             shell.perform(&app, Io::SaveCollection).await.unwrap(),
@@ -1294,6 +1357,7 @@ mod tests {
             worker,
             copy: copy_ok,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         let key = crate::history::HistoryKey {
             folders: vec!["User API".into()],
@@ -1322,6 +1386,7 @@ mod tests {
             worker,
             copy: copy_ok,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         let file = dir.0.join("r.bin");
         let write = |replace| Io::WriteFile {
@@ -1357,6 +1422,7 @@ mod tests {
             worker,
             copy: copy_ok,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
 
         assert_eq!(
@@ -1445,6 +1511,7 @@ mod tests {
             worker,
             copy: copy_records,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         app.cookie_jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
         let mut request = sample_request("c1");
@@ -1493,6 +1560,7 @@ mod tests {
             worker,
             copy: copy_fails,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         let copied = shell
             .perform(&app, Io::CopyToClipboard("x".into()))
@@ -1519,6 +1587,7 @@ mod tests {
             worker,
             copy: copy_fails,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         app.active_response = Some(response("body"));
         let effects = input::step(&mut app, key(KeyCode::Char('k'), KeyModifiers::CONTROL));
@@ -1551,6 +1620,7 @@ mod tests {
             worker,
             copy: copy_ok,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
 
@@ -1605,6 +1675,7 @@ mod tests {
             worker,
             copy: copy_ok,
             edit: &no_edit,
+            capture_mouse: &mouse_ok,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let result = run(&mut terminal, &mut app, &shell, &mut messages, || {
@@ -1681,6 +1752,7 @@ mod tests {
             worker,
             copy: copy_ok,
             edit: &edit,
+            capture_mouse: &mouse_ok,
         };
         let clears = std::rc::Rc::new(std::cell::Cell::new(0));
         let backend = CountingClears {
@@ -1753,7 +1825,14 @@ mod tests {
 
     #[test]
     fn the_editor_gets_the_terminal_as_a_shell_leaves_it_and_the_app_takes_it_back() {
-        let (result, log) = hand_over(InputModes { kitty_keys: true }, None, Ok("t".into()));
+        let (result, log) = hand_over(
+            InputModes {
+                kitty_keys: true,
+                mouse: false,
+            },
+            None,
+            Ok("t".into()),
+        );
         assert_eq!(result, Ok("t".into()));
         assert_eq!(
             log,
@@ -1773,14 +1852,24 @@ mod tests {
 
     #[test]
     fn the_editors_own_failure_is_passed_on_after_the_terminal_is_back() {
-        let (result, log) = hand_over(InputModes { kitty_keys: false }, None, Err("vi".into()));
+        let (result, log) = hand_over(
+            InputModes {
+                kitty_keys: false,
+                mouse: false,
+            },
+            None,
+            Err("vi".into()),
+        );
         assert_eq!(result, Err("vi".into()));
         assert_eq!(log.last().map(String::as_str), Some("\x1b[?2004h"));
     }
 
     #[test]
     fn a_terminal_that_cannot_be_handed_over_runs_no_editor_and_is_taken_back() {
-        let plain = InputModes { kitty_keys: false };
+        let plain = InputModes {
+            kitty_keys: false,
+            mouse: false,
+        };
         let (result, log) = hand_over(plain, Some(false), Ok("t".into()));
         assert_eq!(result, Err("hand the terminal over: no tty".into()));
         assert!(!log.contains(&"editor".to_string()), "{log:?}");
@@ -1789,7 +1878,10 @@ mod tests {
 
     #[test]
     fn a_terminal_that_cannot_be_taken_back_is_the_error() {
-        let plain = InputModes { kitty_keys: false };
+        let plain = InputModes {
+            kitty_keys: false,
+            mouse: false,
+        };
         let (result, log) = hand_over(plain, Some(true), Ok("t".into()));
         assert_eq!(result, Err("take the terminal back: no tty".into()));
         assert_eq!(log.last().map(String::as_str), Some("raw true"));
@@ -1798,27 +1890,129 @@ mod tests {
     #[test]
     fn user_input_keeps_keys_and_pastes() {
         let k = key(KeyCode::Char('a'), KeyModifiers::NONE);
-        assert_eq!(user_input(Event::Key(k)), Some(UserInput::Key(k)));
+        assert_eq!(user_input(Event::Key(k), 0), Some(UserInput::Key(k)));
         assert_eq!(
-            user_input(Event::Paste("a\nb".into())),
+            user_input(Event::Paste("a\nb".into()), 0),
             Some(UserInput::Paste("a\nb".into()))
         );
-        assert_eq!(user_input(Event::FocusGained), None);
+        assert_eq!(user_input(Event::FocusGained, 0), None);
         let released = KeyEvent::new_with_kind(
             KeyCode::Char('a'),
             KeyModifiers::NONE,
             crossterm::event::KeyEventKind::Release,
         );
         assert_eq!(
-            user_input(Event::Key(released)),
+            user_input(Event::Key(released), 0),
             None,
             "Windows reports releases"
         );
     }
 
     #[test]
+    fn user_input_keeps_left_clicks_and_the_wheel_only() {
+        let at = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 7,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let mouse = |gesture| {
+            Some(UserInput::Mouse(Mouse {
+                gesture,
+                at: Position::new(7, 3),
+                ms: 42,
+            }))
+        };
+        let left = MouseButton::Left;
+        assert_eq!(
+            user_input(at(MouseEventKind::Down(left)), 42),
+            mouse(Gesture::Click)
+        );
+        assert_eq!(
+            user_input(at(MouseEventKind::ScrollUp), 42),
+            mouse(Gesture::ScrollUp)
+        );
+        assert_eq!(
+            user_input(at(MouseEventKind::ScrollDown), 42),
+            mouse(Gesture::ScrollDown)
+        );
+        for dropped in [
+            MouseEventKind::Up(left),
+            MouseEventKind::Drag(left),
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Down(MouseButton::Middle),
+            MouseEventKind::ScrollLeft,
+        ] {
+            assert_eq!(user_input(at(dropped), 42), None, "{dropped:?}");
+        }
+    }
+
+    #[test]
+    fn the_mouse_is_taken_and_let_go_and_recorded_only_when_the_terminal_took_it() {
+        let mouse = AtomicBool::new(false);
+        let mut out = Vec::new();
+        capture_mouse(&mut out, &mouse, true).unwrap();
+        let mut want = Vec::new();
+        execute!(want, EnableMouseCapture).unwrap();
+        assert_eq!(out, want);
+        assert!(mouse.load(Ordering::Relaxed));
+        let mut out = Vec::new();
+        capture_mouse(&mut out, &mouse, false).unwrap();
+        let mut want = Vec::new();
+        execute!(want, DisableMouseCapture).unwrap();
+        assert_eq!(out, want);
+        assert!(!mouse.load(Ordering::Relaxed));
+        assert_eq!(
+            capture_mouse(&mut Refusing(0), &mouse, true),
+            Err("turn on mouse capture: terminal closed".into())
+        );
+        assert!(!mouse.load(Ordering::Relaxed), "not taken, so still off");
+        mouse.store(true, Ordering::Relaxed);
+        assert_eq!(
+            capture_mouse(&mut Refusing(0), &mouse, false),
+            Err("turn off mouse capture: terminal closed".into())
+        );
+        assert!(mouse.load(Ordering::Relaxed), "not taken, so still on");
+    }
+
+    #[test]
+    fn mouse_capture_goes_on_last_and_comes_off_first() {
+        let both = InputModes {
+            kitty_keys: true,
+            mouse: true,
+        };
+        let mut out = Vec::new();
+        enable_input_modes(&mut out, both).unwrap();
+        let on = out.len();
+        let mut capture = Vec::new();
+        execute!(capture, EnableMouseCapture).unwrap();
+        assert!(out.ends_with(&capture));
+        disable_input_modes(&mut out, both).unwrap();
+        let mut release = Vec::new();
+        execute!(release, DisableMouseCapture).unwrap();
+        assert!(out[on..].starts_with(&release));
+        assert!(out.ends_with(b"\x1b[<1u\x1b[?2004l"));
+        let refused = disable_input_modes(&mut Refusing(0), both).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "turn off mouse capture: terminal closed"
+        );
+        let refused = enable_input_modes(&mut Refusing(on - capture.len()), both).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "turn on mouse capture: terminal closed"
+        );
+    }
+
+    #[test]
     fn input_modes_are_turned_on_and_off_with_the_terminal_codes() {
-        let plain = InputModes { kitty_keys: false };
+        let plain = InputModes {
+            kitty_keys: false,
+            mouse: false,
+        };
         let mut out = Vec::new();
         enable_input_modes(&mut out, plain).unwrap();
         disable_input_modes(&mut out, plain).unwrap();
@@ -1827,7 +2021,10 @@ mod tests {
 
     #[test]
     fn kitty_keys_go_on_after_paste_and_come_off_before_it() {
-        let kitty = InputModes { kitty_keys: true };
+        let kitty = InputModes {
+            kitty_keys: true,
+            mouse: false,
+        };
         let mut out = Vec::new();
         enable_input_modes(&mut out, kitty).unwrap();
         disable_input_modes(&mut out, kitty).unwrap();
@@ -1872,7 +2069,13 @@ mod tests {
     #[test]
     fn a_refused_pop_still_turns_bracketed_paste_off() {
         let mut out = RefusingPop::default();
-        let refused = disable_input_modes(&mut out, InputModes { kitty_keys: true });
+        let refused = disable_input_modes(
+            &mut out,
+            InputModes {
+                kitty_keys: true,
+                mouse: false,
+            },
+        );
         assert_eq!(
             refused.unwrap_err().to_string(),
             "turn off kitty key reporting: pop refused"
@@ -1882,7 +2085,10 @@ mod tests {
 
     #[test]
     fn a_terminal_that_refuses_a_mode_is_an_error_naming_it() {
-        let kitty = InputModes { kitty_keys: true };
+        let kitty = InputModes {
+            kitty_keys: true,
+            mouse: false,
+        };
         let paste_on = "\x1b[?2004h".len();
         let kitty_off = "\x1b[<1u".len();
         let cases = [
