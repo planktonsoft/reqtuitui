@@ -326,7 +326,7 @@ GET http://h/after/{{down.response.body.$.token}}
         assert_eq!(
             out,
             "load me: GET http://h/me/{{login.response.body.$.token}}
-4 scheduled at 4/s for 1000ms, 4 sent, 4.0/s achieved
+4 scheduled at 4/s for 1s, 4 sent, 4.0/s achieved
 errors 0 (0.00%): 0 without an answer, 0 with status >= 400
 latency: p50 20 ms, p90 20 ms, p95 20 ms, p99 20 ms, max 20 ms
 "
@@ -371,10 +371,7 @@ latency: p50 20 ms, p90 20 ms, p95 20 ms, p99 20 ms, max 20 ms
         let (code, sent, out, err) = loaded(&options(&file, &args), Duration::from_secs(1)).await;
         assert_eq!(code, Ok(0), "no threshold was given");
         assert_eq!(sent.len(), 2);
-        assert!(
-            out.contains("10 scheduled at 10/s for 1000ms, 2 sent"),
-            "{out}"
-        );
+        assert!(out.contains("10 scheduled at 10/s for 1s, 2 sent"), "{out}");
         assert!(
             out.contains("errors 2 (100.00%): 2 without an answer"),
             "{out}"

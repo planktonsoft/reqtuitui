@@ -378,7 +378,7 @@ With `--json`, every request sent prints one JSON object on its own line, as it 
 ```sh
 reqtuitui load api/users.http#me --env ci --rate 50/s --duration 30s --p95 300ms --max-errors 1%
 # load me: GET https://{{host}}/me
-# 1500 scheduled at 50/s for 30000ms, 1500 sent, 50.0/s achieved
+# 1500 scheduled at 50/s for 30s, 1500 sent, 50.0/s achieved
 # errors 0 (0.00%): 0 without an answer, 0 with status >= 400
 # latency: p50 41 ms, p90 88 ms, p95 120 ms, p99 210 ms, max 340 ms
 ```

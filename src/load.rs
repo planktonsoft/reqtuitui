@@ -497,10 +497,21 @@ pub struct Loaded<'a> {
 
 /// `duration` in milliseconds, to a tenth below 10 ms.
 fn millis(duration: Duration) -> String {
-    let ms = duration.as_secs_f64() * 1000.0;
+    // Rounded to the tenth first, so 9.95 ms shows as 10 ms, not 10.0 ms.
+    let ms = (duration.as_secs_f64() * 10_000.0).round() / 10.0;
     match ms < 10.0 {
         true => format!("{ms:.1} ms"),
         false => format!("{ms:.0} ms"),
+    }
+}
+
+/// `duration` as [`parse_time`] reads it, in the largest unit that holds it whole.
+fn span(duration: Duration) -> String {
+    let ms = duration.as_millis();
+    match (ms % 60_000, ms % 1000) {
+        (0, _) => format!("{}m", ms / 60_000),
+        (_, 0) => format!("{}s", ms / 1000),
+        _ => format!("{ms}ms"),
     }
 }
 
@@ -512,7 +523,7 @@ pub fn text(loaded: &Loaded, summary: &Summary, broken: &[String]) -> Vec<String
             "{} scheduled at {} for {}, {} sent, {:.1}/s achieved",
             summary.scheduled,
             loaded.rate,
-            millis(loaded.duration).replace(" ms", "ms"),
+            span(loaded.duration),
             summary.sent(),
             summary.achieved()
         ),
@@ -815,6 +826,21 @@ mod tests {
     }
 
     #[test]
+    fn a_span_reads_back_as_it_was_written() {
+        for written in ["2m", "90s", "1500ms", "1s", "1ms"] {
+            assert_eq!(span(parse_time(written).unwrap()), written);
+        }
+    }
+
+    #[test]
+    fn times_under_10_ms_show_a_tenth() {
+        assert_eq!(millis(Duration::from_micros(9_940)), "9.9 ms");
+        assert_eq!(millis(Duration::from_micros(9_950)), "10 ms");
+        assert_eq!(millis(ms(10)), "10 ms");
+        assert_eq!(millis(Duration::from_micros(12_400)), "12 ms");
+    }
+
+    #[test]
     fn the_text_report_says_what_was_sent_and_what_broke() {
         let summary = summary_of(&[answered(200, 5), answered(500, 12), Sample::Skipped]);
         let lines = text(&loaded(), &summary, &["p95 12 ms > 10 ms".into()]);
@@ -822,7 +848,7 @@ mod tests {
             lines,
             [
                 "load me: GET http://h/me",
-                "3 scheduled at 50/s for 2000ms, 2 sent, 1.0/s achieved",
+                "3 scheduled at 50/s for 2s, 2 sent, 1.0/s achieved",
                 "errors 1 (50.00%): 0 without an answer, 1 with status >= 400",
                 "latency: p50 5.0 ms, p90 12 ms, p95 12 ms, p99 12 ms, max 12 ms",
                 "the client was the limit: 1 skipped with 256 requests waiting",
