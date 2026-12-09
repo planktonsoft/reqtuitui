@@ -44,6 +44,8 @@ inherits = "test"
 debug = "none"
 
 [dev-dependencies]
+# Paused time, so load tests run their schedule without waiting it out.
+tokio = { version = "1.52.4", features = ["full", "test-util"] }
 proptest = "1"
 # A self-signed HTTPS server for the certificate-check tests, on the same aws-lc-rs crypto
 # backend reqwest's rustls already uses, so no second backend is pulled in.
