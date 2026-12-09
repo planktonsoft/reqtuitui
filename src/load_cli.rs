@@ -56,9 +56,8 @@ fn exit_code(loaded: Result<u8, Box<dyn Error>>) -> ExitCode {
     }
 }
 
-/// Sends the requests `options`' request reads from with `execute`, then the request itself
-/// on the schedule, and writes the report to `out`: 0 when every threshold held, 1 after
-/// reporting to `err` what failed.
+/// The exit status of loading the request `options` names with `execute`, reported to `out`
+/// and `err`: 0 when every threshold held, else 1.
 async fn start<E>(
     options: &Options,
     execute: &E,
@@ -129,7 +128,7 @@ fn report(
     }
 }
 
-/// When to send and how many may wait at once.
+/// The timing and concurrency bounds of a load run.
 #[derive(Clone, Copy)]
 struct Schedule {
     rate: Rate,
@@ -151,7 +150,8 @@ impl Schedule {
 struct Fired {
     /// One per request scheduled, in order.
     samples: Vec<Sample>,
-    /// The first reason a request got no answer, for the operator to act on.
+    /// The reason of the first request to finish without an answer, for the operator to act
+    /// on. Requests run at once, so this is in finishing order, not scheduled order.
     first_error: Option<String>,
     /// From the start until the last request was sent, and at least the duration.
     elapsed: Duration,
@@ -160,8 +160,8 @@ struct Fired {
 /// What one sent request came to: its index, its sample and its error, if any.
 type Done = (usize, Sample, Option<String>);
 
-/// Sends with `send` on `schedule`, timing each request from when it was due, and skipping
-/// one when `max_in_flight` are still waiting.
+/// What sending with `send` on `schedule` came to, each request timed from when it was due;
+/// one due while `max_in_flight` are waiting is skipped.
 async fn fire(schedule: Schedule, send: impl Fn() -> Execution) -> Result<Fired, Box<dyn Error>> {
     let count = usize::try_from(load::scheduled(schedule.rate, schedule.duration))?;
     let mut fired = Fired {

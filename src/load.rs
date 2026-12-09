@@ -62,7 +62,7 @@ pub struct Rate {
 }
 
 impl Rate {
-    /// `50/s` or `600/m`.
+    /// The rate `text` gives as `<n>/s` or `<n>/m`, e.g. `50/s`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let bad = || format!("rate {text:?} is not <n>/s or <n>/m, e.g. 50/s");
         let (count, unit) = text.split_once('/').ok_or_else(bad)?;
@@ -111,7 +111,7 @@ pub fn parse_time(text: &str) -> Result<Duration, String> {
 pub struct Percent(f64);
 
 impl Percent {
-    /// `1%` or `0.5%`.
+    /// The share `text` gives as a percentage from `0%` to `100%`, e.g. `0.5%`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let value = text.strip_suffix('%').and_then(|n| n.parse::<f64>().ok());
         match value {
