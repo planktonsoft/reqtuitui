@@ -13,7 +13,7 @@ Read this when reviewing a change. It holds the judgement calls a reviewer makes
 
 ## Errors and logging
 
-- Every error the change creates or passes on names the operation and the input, and keeps the original cause.
+- Every error the change creates or passes on names the operation and the input, and keeps the original cause. `make errors` catches the bare `.map_err(|e| e.to_string())`; judge the rest.
 - The success path logs only what an operator would act on.
 
 ## Performance
