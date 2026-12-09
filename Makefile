@@ -1,4 +1,4 @@
-.PHONY: all build run test cov crap mutants fmt lint pre-commit install-hooks setup-tools clean help
+.PHONY: all build run test cov crap mutants fmt lint errors changelog pre-commit install-hooks setup-tools clean help
 
 all: build
 
@@ -27,7 +27,13 @@ fmt:
 lint:
 	cargo clippy --all-targets --all-features -- -D warnings
 
-pre-commit: fmt
+errors:
+	scripts/check-error-context.sh
+
+changelog:
+	scripts/check-changelog.sh
+
+pre-commit: fmt lint errors changelog crap
 
 install-hooks:
 	@mkdir -p .git/hooks
@@ -55,7 +61,9 @@ help:
 	@echo "  mutants       - Run mutation testing (cargo mutants)"
 	@echo "  fmt           - Check code formatting (cargo fmt)"
 	@echo "  lint          - Run clippy lints (cargo clippy)"
-	@echo "  pre-commit    - Run all pre-commit checks (fmt, lint, crap)"
+	@echo "  errors        - Find errors turned into bare strings (scripts/check-error-context.sh)"
+	@echo "  changelog     - Check released CHANGELOG sections and the version (scripts/check-changelog.sh)"
+	@echo "  pre-commit    - Run all pre-commit checks (fmt, lint, errors, changelog, crap)"
 	@echo "  install-hooks - Install git pre-commit hook"
 	@echo "  setup-tools   - Install required CLI tools (cargo-llvm-cov, cargo-crap, cargo-mutants)"
 	@echo "  clean         - Clean build artifacts (cargo clean)"

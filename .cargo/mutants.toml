@@ -2,3 +2,7 @@
 # cannot run it. Its logic lives in `shell::start`, `errors::exit_code` and the modules it
 # calls, which are tested; mutating main.rs only reports mutants no test can reach.
 exclude_globs = ["src/main.rs"]
+
+# A machine busy with other builds slows the tests several-fold, and the default timeout,
+# measured on an idle baseline, then reports surviving mutants as timeouts.
+minimum_test_timeout = 120
