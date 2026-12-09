@@ -240,14 +240,14 @@ fn show_history(app: &mut App, title: String, result: Result<Output, String>) {
 
 fn report_failure<T>(app: &mut App, failed: &str, result: Result<T, String>) {
     if let Err(e) = result {
-        set_status(app, format!("{failed}{e}"));
+        set_status(app, format!("{failed}: {e}"));
     }
 }
 
 fn report<T>(app: &mut App, ok: &str, failed: &str, result: Result<T, String>) {
     let message = match result {
         Ok(_) => ok.to_string(),
-        Err(e) => format!("{failed}{e}"),
+        Err(e) => format!("{failed}: {e}"),
     };
     set_status(app, message);
 }
@@ -1025,10 +1025,10 @@ fn with_editor_text(app: &App, mut req: ApiRequest) -> Result<ApiRequest, String
     Ok(req)
 }
 
-/// [`with_editor_text`], or `None` with the reason in the status line after `failed`.
+/// [`with_editor_text`], or `None` with the reason in the status line after `failed` and `: `.
 fn editor_request(app: &mut App, req: ApiRequest, failed: &str) -> Option<ApiRequest> {
     with_editor_text(app, req)
-        .map_err(|e| set_status(app, format!("{failed}{e}")))
+        .map_err(|e| set_status(app, format!("{failed}: {e}")))
         .ok()
 }
 
@@ -1051,7 +1051,7 @@ fn save_cookies(app: &mut App) -> Vec<Effect> {
             vec![Effect::report(
                 Io::SaveCookies,
                 "🍪 Cookie Jar saved!",
-                "❌ Save failed: ",
+                "❌ Save failed",
             )]
         }
         // The popup stays open on the user's text, so nothing they typed is lost.
@@ -1074,7 +1074,7 @@ fn import_curl(app: &mut App) -> Vec<Effect> {
             vec![Effect::report(
                 Io::SaveCollection,
                 "🚀 Successfully imported cURL command!",
-                "❌ Save failed: ",
+                "❌ Save failed",
             )]
         }
         Err(e) => {
@@ -1139,7 +1139,7 @@ fn save_variables(app: &mut App) -> Vec<Effect> {
     vec![Effect::report(
         Io::SaveEnvironment(env),
         ok,
-        "❌ Failed to save variables: ",
+        "❌ Failed to save variables",
     )]
 }
 
@@ -1159,7 +1159,7 @@ fn toggle_cert_checks(app: &mut App) -> Vec<Effect> {
     vec![Effect::report(
         Io::SaveEnvironment(env.clone()),
         ok,
-        "❌ Failed to save environment: ",
+        "❌ Failed to save environment",
     )]
 }
 
@@ -1198,7 +1198,7 @@ fn rename_selected(app: &mut App) -> Vec<Effect> {
     vec![Effect::report(
         Io::SaveCollection,
         "✅ Node renamed successfully.",
-        "❌ Save failed: ",
+        "❌ Save failed",
     )]
 }
 
@@ -1212,7 +1212,7 @@ fn copy_response(app: &mut App) -> Vec<Effect> {
     vec![Effect::report(
         Io::CopyToClipboard(pretty_body(response)),
         "Response body copied to clipboard!",
-        "Copy failed: ",
+        "Copy failed",
     )]
 }
 
@@ -1308,11 +1308,7 @@ fn toggle_mouse(app: &mut App) -> Vec<Effect> {
         false => "Mouse off: drag to select text as usual",
     };
     // The shell's error names the direction, so one prefix serves both.
-    vec![Effect::report(
-        Io::CaptureMouse(app.mouse),
-        ok,
-        "❌ Mouse: ",
-    )]
+    vec![Effect::report(Io::CaptureMouse(app.mouse), ok, "❌ Mouse")]
 }
 
 fn cycle_focus(app: &mut App) -> Vec<Effect> {
@@ -1332,14 +1328,14 @@ fn save_selected(app: &mut App) -> Vec<Effect> {
     let Some(req) = selected_request(app) else {
         return vec![]; // Folders have nothing to save
     };
-    let Some(req) = editor_request(app, req, "❌ Not saved: ") else {
+    let Some(req) = editor_request(app, req, "❌ Not saved") else {
         return vec![];
     };
     app.update_request_in_tree(&req);
     vec![Effect::report(
         Io::SaveCollection,
         "💾 Collection saved!",
-        "❌ Failed to save: ",
+        "❌ Failed to save",
     )]
 }
 
@@ -1362,7 +1358,7 @@ fn new_request(app: &mut App) -> Vec<Effect> {
         Then::SelectCreated {
             id,
             ok: "✨ New request created!",
-            failed: "❌ Save failed: ",
+            failed: "❌ Save failed",
         },
     )]
 }
@@ -1379,7 +1375,7 @@ fn new_folder(app: &mut App) -> Vec<Effect> {
         Then::SelectCreated {
             id,
             ok: "📁 New folder created!",
-            failed: "❌ Save failed: ",
+            failed: "❌ Save failed",
         },
     )]
 }
@@ -1463,14 +1459,14 @@ fn edit_selected(
     };
     let mut req = *req;
     let message = edit(&mut req);
-    let Some(req) = editor_request(app, req, "❌ Not saved: ") else {
+    let Some(req) = editor_request(app, req, "❌ Not saved") else {
         return vec![];
     };
     app.update_request_in_tree(&req);
     vec![Effect::report(
         Io::SaveCollection,
         message,
-        "❌ Save failed: ",
+        "❌ Save failed",
     )]
 }
 
@@ -1667,7 +1663,7 @@ fn set_auth(app: &mut App) -> Vec<Effect> {
             vec![Effect::report(
                 Io::SaveCollection,
                 format!("🔑 Auth set on the {count} request(s) in folder \"{name}\"."),
-                "❌ Failed to save auth: ",
+                "❌ Failed to save auth",
             )]
         }
     }
@@ -1689,7 +1685,7 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
         set_status(app, "📋 Select a request to copy it as curl.");
         return vec![];
     };
-    let Some(req) = editor_request(app, req, "❌ Not copied: ") else {
+    let Some(req) = editor_request(app, req, "❌ Not copied") else {
         return vec![];
     };
     let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
@@ -1718,7 +1714,7 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
             }
         },
     };
-    vec![Effect::report(io, copied, "Copy failed: ")]
+    vec![Effect::report(io, copied, "Copy failed")]
 }
 
 /// Reads the selected request's history, to open it in the history popup.
@@ -1848,7 +1844,7 @@ fn send_selected(app: &mut App) -> Vec<Effect> {
 /// The jar is not added here: which of its cookies go depends on the URL after
 /// `{{variables}}` are resolved, so the engine adds them from the snapshot the shell sends.
 fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
-    let req = editor_request(app, req, "❌ Not sent: ")?;
+    let req = editor_request(app, req, "❌ Not sent")?;
     let mut req = with_variables(app, req)
         .map_err(|e| set_status(app, format!("❌ Not sent: {e}")))
         .ok()?;
@@ -1938,14 +1934,14 @@ fn delete(app: &mut App, pending: PendingDelete) -> Vec<Effect> {
     vec![Effect::report(
         Io::SaveCollection,
         format!("🚮 Deleted {}.", pending.what),
-        "❌ Failed to save after delete: ",
+        "❌ Failed to save after delete",
     )]
 }
 
 /// Copies the editors into the selected request in memory, without saving.
 fn commit_url(app: &mut App) {
     if let Some(req) = selected_request(app)
-        && let Some(req) = editor_request(app, req, "❌ Not updated: ")
+        && let Some(req) = editor_request(app, req, "❌ Not updated")
     {
         app.update_request_in_tree(&req);
         set_status(app, "📝 URL updated in memory. (Ctrl+S to save)");
@@ -2151,7 +2147,7 @@ fn record_history(app: &App, id: &str, response: &ApiResponse) -> Option<Effect>
     Some(Effect::new(
         Io::RecordHistory(key, Box::new(entry)),
         Then::ReportFailure {
-            failed: "❌ History not saved: ",
+            failed: "❌ History not saved",
         },
     ))
 }
@@ -2179,7 +2175,7 @@ fn store_response(
         Effect::new(
             Io::SaveCookies,
             Then::ReportFailure {
-                failed: "❌ Failed to save cookies: ",
+                failed: "❌ Failed to save cookies",
             },
         )
     });
@@ -2549,7 +2545,7 @@ mod tests {
         let mut app = app();
         let then = || Then::Report {
             ok: "done".into(),
-            failed: "bad: ",
+            failed: "bad",
         };
         after(&mut app, then(), Ok(Output::Nothing));
         assert_eq!(status(&app), "done");
@@ -2563,7 +2559,7 @@ mod tests {
         let then = || Then::SelectCreated {
             id: "f1".into(),
             ok: "made",
-            failed: "no: ",
+            failed: "no",
         };
         after(&mut app, then(), Err("disk".into()));
         assert_eq!((app.selected_node_idx, status(&app)), (0, "no: disk"));
@@ -2731,7 +2727,7 @@ mod tests {
         assert_report(
             &effect,
             "🔓 Certificate checks off for Prod",
-            "❌ Failed to save environment: ",
+            "❌ Failed to save environment",
         );
 
         let effect = only(step(&mut app, ch('c')));
@@ -2739,7 +2735,7 @@ mod tests {
         assert_report(
             &effect,
             "🔒 Certificate checks on for Prod",
-            "❌ Failed to save environment: ",
+            "❌ Failed to save environment",
         );
         assert!(
             !app.environments[0].accept_invalid_certs,
@@ -2866,7 +2862,7 @@ mod tests {
         assert_report(
             &effect,
             "✅ Variables saved for Dev",
-            "❌ Failed to save variables: ",
+            "❌ Failed to save variables",
         );
         let Io::SaveEnvironment(saved) = effect.io else {
             panic!("expected SaveEnvironment");
@@ -2894,7 +2890,7 @@ mod tests {
         type_text(&mut app, "!");
 
         let effect = only(step(&mut app, key(KeyCode::Enter)));
-        assert_report(&effect, "✅ Node renamed successfully.", "❌ Save failed: ");
+        assert_report(&effect, "✅ Node renamed successfully.", "❌ Save failed");
         assert!(!app.rename_popup_open);
         assert_eq!(tree_request(&app, "r1").name, "One!");
     }
@@ -3188,11 +3184,7 @@ mod tests {
             let mut app = app();
             app.active_response = Some(response(body, &[]));
             let effect = only(step(&mut app, ctrl('k')));
-            assert_report(
-                &effect,
-                "Response body copied to clipboard!",
-                "Copy failed: ",
-            );
+            assert_report(&effect, "Response body copied to clipboard!", "Copy failed");
             let Io::CopyToClipboard(text) = effect.io else {
                 panic!("expected CopyToClipboard");
             };
@@ -3568,7 +3560,7 @@ mod tests {
 
         let effect = only(step(&mut app, ctrl('s')));
         assert!(matches!(effect.io, Io::SaveCollection));
-        assert_report(&effect, "💾 Collection saved!", "❌ Failed to save: ");
+        assert_report(&effect, "💾 Collection saved!", "❌ Failed to save");
         let saved = tree_request(&app, "r1");
         assert_eq!(saved.url, "http://new");
         assert_eq!(saved.headers, HashMap::from([("X".into(), "1".into())]));
@@ -4069,7 +4061,7 @@ mod tests {
             assert_report(
                 &effect,
                 "🚮 Deleted folder \"Folder\" and the 1 item in it.",
-                "❌ Failed to save after delete: ",
+                "❌ Failed to save after delete",
             );
             assert_eq!(app.get_visible_nodes().len(), 1);
             assert_eq!(app.selected_node_idx, 0);
@@ -4893,7 +4885,7 @@ mod tests {
         assert_report(
             &effect,
             "🔑 Auth set on the 1 request(s) in folder \"Folder\".",
-            "❌ Failed to save auth: ",
+            "❌ Failed to save auth",
         );
         assert_eq!(
             tree_request(&app, "r2").headers["Authorization"],
@@ -4926,7 +4918,7 @@ mod tests {
         assert_report(
             &effect,
             "📋 Copied as curl, {{variables}} kept (Y fills them in).",
-            "Copy failed: ",
+            "Copy failed",
         );
         let Io::CopyToClipboard(text) = effect.io else {
             panic!("expected CopyToClipboard");
@@ -4954,7 +4946,7 @@ mod tests {
         assert_report(
             &effect,
             "📋 Copied as curl with values filled in: it may hold secrets.",
-            "Copy failed: ",
+            "Copy failed",
         );
         let Io::CopyFilledCurl {
             request,
@@ -5479,17 +5471,13 @@ mod tests {
         app.last_click = Some((0, 5));
         let off = only(step(&mut app, key(KeyCode::F(9))));
         assert!(matches!(off.io, Io::CaptureMouse(false)));
-        assert_report(
-            &off,
-            "Mouse off: drag to select text as usual",
-            "❌ Mouse: ",
-        );
+        assert_report(&off, "Mouse off: drag to select text as usual", "❌ Mouse");
         assert!(!app.mouse);
         assert_eq!(app.last_click, None);
         app.env_popup_open = true;
         let on = only(step(&mut app, key(KeyCode::F(9))));
         assert!(matches!(on.io, Io::CaptureMouse(true)));
-        assert_report(&on, "Mouse on", "❌ Mouse: ");
+        assert_report(&on, "Mouse on", "❌ Mouse");
         assert!(app.mouse, "F9 works in popups too");
     }
 }

@@ -20,6 +20,16 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        # The changelog check compares against the latest release tag.
+        fetch-depth: 0
+
+    # Same gates as `make errors` and `make changelog`; seconds, so they run first.
+    - name: Errors keep their context
+      run: scripts/check-error-context.sh
+
+    - name: Released changelog sections unchanged
+      run: scripts/check-changelog.sh
 
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable

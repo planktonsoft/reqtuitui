@@ -16,6 +16,20 @@ repos:
         types: [rust]
         pass_filenames: false
 
+      - id: error-context
+        name: errors keep their context
+        entry: scripts/check-error-context.sh
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: changelog
+        name: released changelog sections unchanged
+        entry: scripts/check-changelog.sh
+        language: system
+        files: ^(CHANGELOG\.md|Cargo\.toml)$
+        pass_filenames: false
+
       - id: cargo-crap
         name: cargo crap (gatekeeper)
         entry: bash -c 'cargo llvm-cov --workspace --lcov --output-path lcov.info && cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above'

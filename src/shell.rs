@@ -379,11 +379,11 @@ fn write_file(path: &Path, bytes: &[u8], replace: bool) -> Result<Output, String
     }
     match options.open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Output::Exists),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!("open {}: {e}", path.display())),
         Ok(mut file) => file
             .write_all(bytes)
             .map(|()| Output::Nothing)
-            .map_err(|e| e.to_string()),
+            .map_err(|e| format!("write {}: {e}", path.display())),
     }
 }
 
@@ -889,6 +889,10 @@ mod tests {
         let missing = dir.0.join("no-such-folder").join("x");
         let err = write_file(&missing, b"x", false).unwrap_err();
         assert!(err.contains("No such file or directory"), "{err}");
+        assert!(
+            err.starts_with(&format!("open {}: ", missing.display())),
+            "names the operation and the file: {err}"
+        );
     }
 
     fn copy_ok(_: String) -> Result<(), String> {

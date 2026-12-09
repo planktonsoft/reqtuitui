@@ -233,7 +233,7 @@ fn read_input(started: Instant) -> io::Result<Option<UserInput>> {
 fn copy_to_clipboard(text: String) -> Result<(), String> {
     arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.set_text(text))
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("system clipboard: {e}"))
 }
 
 #[cfg(test)]

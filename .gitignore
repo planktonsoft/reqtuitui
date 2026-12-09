@@ -1,5 +1,7 @@
 /target
 /.reqtuitui_db
+# Written by reqtuitui in the folder it starts in, so a run inside the repo leaves it here.
+/http/
 lcov.info
 mutants.out
 mutants.out.old

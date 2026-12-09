@@ -219,6 +219,9 @@ jobs:
 
       - name: Run Workflow A review with Gemini CLI
         id: gemini
+        # A failed review is reported by the next step under its own title, apart from the
+        # mechanical gates, so a reviewer outage is not read as a failing change.
+        continue-on-error: true
         uses: google-github-actions/run-gemini-cli@v0
         env:
           GEMINI_CLI_TRUST_WORKSPACE: "true"
@@ -257,7 +260,14 @@ jobs:
                    - **Fix:** ...
                - End with a clear verdict (`APPROVE` if 0 BLOCKERs, else `REQUEST CHANGES`).
 
+      - name: Report that the reviewer could not run
+        if: steps.gemini.outcome == 'failure'
+        run: |
+          echo "::error title=Reviewer unavailable::The Gemini review step failed before giving a review; the mechanical gates are reported separately. Its log says why, most often the Gemini API quota (RetryableQuotaError). Re-run the job once the quota resets."
+          exit 1
+
       - name: Post the review on the PR
+        if: steps.gemini.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ needs.detect.outputs.pr_number }}
@@ -274,5 +284,5 @@ jobs:
           gh pr review "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --comment --body-file review.md
 
       - name: Fail job if any mechanical gate failed
-        if: steps.gates.outputs.failed == '1'
+        if: always() && steps.gates.outputs.failed == '1'
         run: exit 1

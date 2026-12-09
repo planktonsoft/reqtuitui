@@ -45,10 +45,15 @@ When reviewing a change, apply the project's `CODING_STANDARDS.md` if it has one
 - Format: `cargo fmt --all`. `make fmt` checks formatting without changing files.
 - Lint: `cargo clippy --all-targets --all-features -- -D warnings` (`make lint`); every warning fails.
 - Complexity gate: `cargo crap` at threshold 8 over `cargo llvm-cov` coverage (`make crap`).
+- Errors keep their context: `make errors`. Released changelog sections stay as released and the version matches: `make changelog` (needs the tags).
 - Test: `cargo test` (`make test`).
-- The pre-commit hooks (`.pre-commit-config.yaml`) run the format check, clippy, and the crap gate; run them before committing.
+- `make pre-commit` (and the hooks in `.pre-commit-config.yaml`) runs every check above; the tests run under the complexity gate's coverage. Run it before committing.
 
 ## Agent skills
+
+### Working an issue
+
+From the issue's questions to the pull request, with the traps on the way. See `docs/agents/issue-workflow.md`.
 
 ### Issue tracker
 
