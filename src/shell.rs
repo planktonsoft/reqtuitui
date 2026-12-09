@@ -1045,11 +1045,12 @@ mod tests {
         };
         let err = start(no_cwd).err().unwrap().to_string();
         assert_eq!(err, "find the current directory: gone");
-        let no_data = Places {
+        // The first start opened the database before failing; sled may still hold its lock.
+        let no_data = || Places {
             data: None,
             ..dir.places()
         };
-        let err = start(no_data).err().unwrap().to_string();
+        let err = unlocked(|| start(no_data())).err().unwrap().to_string();
         assert_eq!(err, "find the user's data directory for request history");
     }
 
