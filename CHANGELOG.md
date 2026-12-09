@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Mouse (#55): a click focuses a pane, selects a sidebar row (a double click does what `Enter` does), puts the cursor in the URL bar or an editor, or changes the method from its label; the wheel moves the sidebar's selection and scrolls the response. Clicks run the same actions as the keys. **`F9`** turns the mouse off so the terminal selects text again (or hold `Shift` while dragging); `mouse = false` in `config.toml` starts with it off. The mouse is let go on quit, on a crash and while the external editor runs. `reqtuitui keys` checks clicks and the wheel too.
 
+### Changed
+- A response filter typed without JSONPath's `$` root (`.data`, `data[0]`) now says so and offers the query with it (`try $.data`), instead of "at position 0, parser error".
+
 ## [0.6.0] - 2026-12-09
 
 ### Added

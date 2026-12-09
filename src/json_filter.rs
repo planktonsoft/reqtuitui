@@ -25,8 +25,28 @@ pub struct FilterError {
 }
 
 impl fmt::Display for FilterError {
+    /// A query missing the `$` root gets the fix, as "at position 0" names no cause; any other
+    /// gets the parser's own words.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "JSONPath {:?}: {}", self.query, self.source)
+        match with_root(&self.query) {
+            Some(suggested) => write!(
+                f,
+                "JSONPath {:?} starts with $, the whole response: try {suggested}",
+                self.query
+            ),
+            None => write!(f, "JSONPath {:?}: {}", self.query, self.source),
+        }
+    }
+}
+
+/// `query` with the `$` root it lacks, read the way jq and JavaScript paths are written:
+/// `.a` and `[0]` hang off the root as they are, a bare `a` is a member of it. `None` when
+/// `query` already starts at the root.
+fn with_root(query: &str) -> Option<String> {
+    match query.chars().next() {
+        Some('$') => None,
+        Some('.' | '[') => Some(format!("${query}")),
+        _ => Some(format!("$.{query}")),
     }
 }
 
@@ -141,6 +161,37 @@ mod tests {
             "{message}"
         );
         assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[test]
+    fn a_query_without_the_root_says_to_start_with_it() {
+        for (query, try_this) in [
+            (".data", "$.data"),
+            ("[0].name", "$[0].name"),
+            ("data", "$.data"),
+            ("data[0].name", "$.data[0].name"),
+        ] {
+            let err = Filter::parse(query).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("JSONPath {query:?} starts with $, the whole response: try {try_this}")
+            );
+            assert!(std::error::Error::source(&err).is_some(), "keeps the cause");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn the_root_is_suggested_only_where_it_is_missing(query in "\\PC{0,12}") {
+            match with_root(&query) {
+                Some(suggested) => {
+                    prop_assert!(!query.starts_with('$'));
+                    prop_assert!(suggested.starts_with('$'));
+                    prop_assert!(suggested.ends_with(query.trim_start_matches('.')));
+                }
+                None => prop_assert!(query.starts_with('$')),
+            }
+        }
     }
 
     #[test]
