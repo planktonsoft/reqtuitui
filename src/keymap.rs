@@ -725,6 +725,20 @@ impl Keymap {
             .find(|row| row.context == context && row.action == action)
     }
 
+    /// Every key some row binds, once each, in the table's order, with the help of the
+    /// first row that binds it.
+    pub fn keys(&self) -> Vec<(Key, &'static str)> {
+        let mut keys: Vec<(Key, &'static str)> = vec![];
+        for row in &self.rows {
+            for key in &row.keys {
+                if !keys.iter().any(|(k, _)| k == key) {
+                    keys.push((*key, row.help));
+                }
+            }
+        }
+        keys
+    }
+
     /// The rows of `context`, in the help's order.
     pub fn in_context(&self, context: Context) -> impl Iterator<Item = &Row> {
         self.rows.iter().filter(move |row| row.context == context)
