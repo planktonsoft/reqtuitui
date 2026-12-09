@@ -41,10 +41,10 @@ impl fmt::Display for FilterError {
 
 /// `query` with the `$` root it lacks, read the way jq and JavaScript paths are written:
 /// `.a` and `[0]` hang off the root as they are, a bare `a` is a member of it. `None` when
-/// `query` already starts at the root.
+/// `query` already starts at the root, or is empty and has no path to fix.
 fn with_root(query: &str) -> Option<String> {
     match query.chars().next() {
-        Some('$') => None,
+        None | Some('$') => None,
         Some('.' | '[') => Some(format!("${query}")),
         _ => Some(format!("$.{query}")),
     }
@@ -180,6 +180,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_query_gets_no_suggestion() {
+        // "$." would not parse either; the empty line is the parser's to explain.
+        assert_eq!(with_root(""), None);
+        let message = Filter::parse("").unwrap_err().to_string();
+        assert!(
+            message.starts_with(r#"JSONPath "": at position "#),
+            "{message}"
+        );
+    }
+
     proptest! {
         #[test]
         fn the_root_is_suggested_only_where_it_is_missing(query in "\\PC{0,12}") {
@@ -189,7 +200,7 @@ mod tests {
                     prop_assert!(suggested.starts_with('$'));
                     prop_assert!(suggested.ends_with(query.trim_start_matches('.')));
                 }
-                None => prop_assert!(query.starts_with('$')),
+                None => prop_assert!(query.is_empty() || query.starts_with('$')),
             }
         }
     }
