@@ -381,7 +381,8 @@ fn parse_line(line: &str, now: i64) -> Result<StoredCookie, String> {
     if !bare_host {
         return Err(format!("invalid host {host:?}: expected a host name only"));
     }
-    parse_set_cookie(set_cookie.trim(), &url, now).map_err(|e| e.to_string())
+    parse_set_cookie(set_cookie.trim(), &url, now)
+        .map_err(|e| format!("invalid cookie for {host:?}: {e}"))
 }
 
 /// Why a `Set-Cookie` header with bytes that are not visible ASCII was not stored.
@@ -647,6 +648,10 @@ mod tests {
         let err = CookieJar::from_lines(["api.e.com a=1; Domain=other.com"], NOW).unwrap_err();
         assert_eq!(err.line, 1);
         assert!(err.to_string().contains("Domain=other.com"), "{err}");
+        assert!(
+            err.reason.starts_with("invalid cookie for \"api.e.com\": "),
+            "names the host: {err}"
+        );
 
         for bad in ["bad/host a=1", "user@host a=1", "host?q a=1", "[::1 a=1"] {
             let err = CookieJar::from_lines([bad], NOW).unwrap_err();
