@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
 ### Added
 - Key check (#54): `reqtuitui keys` shows every key reqtuitui uses, your rebinds included, ticks each as the terminal sends it, and prints the ones that never arrived with a row for the README's new table of terminals (tmux checked so far). The README lists the keys to use when one doesn't arrive. Key releases from the kitty keyboard protocol are dropped, so no key acts twice, and on Windows a character typed with AltGr (reported as Ctrl+Alt) is typed in text fields instead of being taken as a shortcut.
 - Save a response (#53): **`s`** in the response pane, or **`F7`** from any pane, saves the response body to a file, byte for byte, binary bodies included. The path offered comes from the URL and the `Content-Type` (`posts-1.json`), in the folder reqtuitui started in, and can be edited; `~/` is the home folder. A file already there is replaced only after a yes; a failed write shows the path and the reason. A body in a charset other than UTF-8 is now decoded as its `Content-Type` says, as before, while its bytes are kept for saving.
