@@ -160,8 +160,9 @@ fn wheel(target: Target, pick: fn(&(Focus, Action, Action)) -> Action) -> Vec<Do
 /// The last click on a sidebar row: which row, and when.
 pub type LastClick = Option<(usize, u64)>;
 
-/// Whether a click on `row` at `ms` is the second of a double click after `last`, and the
-/// click to remember next: none after a double click, so a third click starts afresh.
+/// The double-click outcome of a click on `row` at `ms` after `last`: whether it is the
+/// second click, with the click to remember next (none after a double click, so a third
+/// click starts afresh).
 pub fn double_click(last: LastClick, row: usize, ms: u64) -> (bool, LastClick) {
     let double = last.is_some_and(|(at_row, at_ms)| {
         at_row == row && ms.saturating_sub(at_ms) <= DOUBLE_CLICK_MS

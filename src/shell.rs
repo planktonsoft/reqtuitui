@@ -677,14 +677,14 @@ pub fn disable_input_modes(
     mouse.and(keys).and(paste)
 }
 
-/// Has the terminal `out` writes to report the mouse to the app (`on`) or keep it for
-/// selecting text, and records in `mouse` which, once the terminal took it.
+/// Sets whether the terminal `out` writes to reports the mouse to the app (`on`) or keeps it
+/// for selecting text; `mouse` holds the setting the terminal last took.
 pub fn capture_mouse(out: &mut impl io::Write, mouse: &AtomicBool, on: bool) -> Result<(), String> {
-    let set = match on {
-        true => execute!(out, EnableMouseCapture),
-        false => execute!(out, DisableMouseCapture),
+    let (set, turn) = match on {
+        true => (execute!(out, EnableMouseCapture), "turn on"),
+        false => (execute!(out, DisableMouseCapture), "turn off"),
     };
-    set.map_err(|e| e.to_string())?;
+    set.map_err(|e| format!("{turn} {MOUSE}: {e}"))?;
     mouse.store(on, Ordering::Relaxed);
     Ok(())
 }
@@ -1967,9 +1967,15 @@ mod tests {
         assert!(!mouse.load(Ordering::Relaxed));
         assert_eq!(
             capture_mouse(&mut Refusing(0), &mouse, true),
-            Err("terminal closed".into())
+            Err("turn on mouse capture: terminal closed".into())
         );
         assert!(!mouse.load(Ordering::Relaxed), "not taken, so still off");
+        mouse.store(true, Ordering::Relaxed);
+        assert_eq!(
+            capture_mouse(&mut Refusing(0), &mouse, false),
+            Err("turn off mouse capture: terminal closed".into())
+        );
+        assert!(mouse.load(Ordering::Relaxed), "not taken, so still on");
     }
 
     #[test]

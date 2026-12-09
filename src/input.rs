@@ -1303,20 +1303,16 @@ fn next_focus(focus: &Focus) -> Focus {
 fn toggle_mouse(app: &mut App) -> Vec<Effect> {
     app.mouse = !app.mouse;
     app.last_click = None;
-    let (ok, failed) = match app.mouse {
-        true => ("Mouse on", "turn the mouse on"),
-        false => (
-            "Mouse off: drag to select text as usual",
-            "turn the mouse off",
-        ),
+    let ok = match app.mouse {
+        true => "Mouse on",
+        false => "Mouse off: drag to select text as usual",
     };
-    vec![Effect {
-        io: Io::CaptureMouse(app.mouse),
-        then: Then::Report {
-            ok: ok.to_string(),
-            failed,
-        },
-    }]
+    // The shell's error names the direction, so one prefix serves both.
+    vec![Effect::report(
+        Io::CaptureMouse(app.mouse),
+        ok,
+        "❌ Mouse: ",
+    )]
 }
 
 fn cycle_focus(app: &mut App) -> Vec<Effect> {
@@ -5486,14 +5482,14 @@ mod tests {
         assert_report(
             &off,
             "Mouse off: drag to select text as usual",
-            "turn the mouse off",
+            "❌ Mouse: ",
         );
         assert!(!app.mouse);
         assert_eq!(app.last_click, None);
         app.env_popup_open = true;
         let on = only(step(&mut app, key(KeyCode::F(9))));
         assert!(matches!(on.io, Io::CaptureMouse(true)));
-        assert_report(&on, "Mouse on", "turn the mouse on");
+        assert_report(&on, "Mouse on", "❌ Mouse: ");
         assert!(app.mouse, "F9 works in popups too");
     }
 }
