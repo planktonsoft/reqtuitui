@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn a_database_that_cannot_be_opened_keeps_its_cause() {
         let dir = TempDir::new();
-        let _held = unlocked(|| StorageManager::new(&dir.db().display().to_string())).unwrap();
+        let _held = StorageManager::new(&dir.db().display().to_string()).unwrap();
         let err = refuse_unmoved(&dir.db(), true, &EnvFiles::default()).unwrap_err();
         assert!(
             err.to_string().contains("(is reqtuitui running?): "),
@@ -455,7 +455,7 @@ mod tests {
     }
 
     fn old_db(dir: &TempDir, requests: bool, envs: bool) {
-        let storage = unlocked(|| StorageManager::new(&dir.db().display().to_string())).unwrap();
+        let storage = StorageManager::new(&dir.db().display().to_string()).unwrap();
         if requests {
             storage
                 .save_collection(&Collection {
