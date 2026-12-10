@@ -371,6 +371,28 @@ With `--json`, every request sent prints one JSON object on its own line, as it 
 
 (shown wrapped). `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
 
+### Listing requests and environments
+
+`reqtuitui list` shows what there is to send, for you or for a coding agent choosing a request: every request of the `.http` files (by default those in `./http`, as the app keeps them), and the environments in the env files beside them. It sends nothing.
+
+```sh
+reqtuitui list
+reqtuitui list api/users.http --json
+```
+
+```text
+http/users.http
+  login: POST https://{{host}}/login  needs host, password, user
+  me: GET https://{{host}}/me  reads login  needs host
+environments in http
+  dev: host, user, password (private)
+  prod: host
+```
+
+Each request shows its name (what goes after `#` in `send`, `export` and `load`), method and URL as written, the requests it `reads` a response from, and the variables it `needs` an environment to set: every `{{name}}` in its URL, headers and body except request variables, built-ins like `{{$uuid}}`, and globals an inline handler in the same file sets with `client.global.set("name", ...)`. Environments show their variables' names, marked `(private)` when they come from `http-client.private.env.json`; values are never shown.
+
+With `--json`, the list is one object: `{"version":1,"files":[{"file":…,"requests":[{"name":…,"method":…,"url":…,"reads":[…],"needs":[…]}]}],"environments":[{"folder":…,"environments":[{"name":…,"variables":[{"name":…,"private":true}]}]}]}`. A request or env file that can't be read is listed with an `error` in its place. A later version only adds fields. `list` exits 0 when everything was read, 1 when a request or env file couldn't be, and 2 when a path doesn't exist.
+
 ### Smoke load in CI
 
 `reqtuitui load` sends one request of a `.http` file at a fixed rate for a fixed time, and fails when it slows down or errors:

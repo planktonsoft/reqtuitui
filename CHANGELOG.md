@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `reqtuitui list [<files or folders>] [--json]` lists the requests of `.http` files (`./http` by default) with each one's method, URL as written, the requests it reads a response from and the variables it needs from an environment, then the environments beside them with their variables' names, private ones marked and values never shown (#119). Made for coding agents choosing what to send; `--json` prints one versioned object.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added
