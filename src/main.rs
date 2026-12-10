@@ -26,6 +26,8 @@ mod key_events;
 mod keymap;
 mod keys_cli;
 mod line_search;
+mod list;
+mod list_cli;
 mod load;
 mod load_cli;
 mod models;
@@ -89,20 +91,30 @@ async fn main() -> ExitCode {
 
 /// The exit status of the command `args` name, if it is one that runs without the terminal
 /// UI: `run` sends requests for CI, `send` sends one and prints its response, `export`
-/// prints one as an oha command, `load` sends one at a fixed rate and reports, `import`
+/// prints one as an oha command, `list` lists the requests and
+/// environments for a person or agent choosing what to send, `load` sends one at a fixed rate and reports, `import`
 /// imports a Postman collection into ./http, `keys` checks which keys the terminal sends.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
+    let (first, rest) = args.split_first()?;
+    match first.as_str() {
+        "run" => Some(run_cli::main(rest).await),
+        "send" => Some(send_cli::main(rest).await),
+        "export" => Some(export_cli::main(rest).await),
+        "load" => Some(load_cli::main(rest).await),
+        _ => offline_subcommand(first, rest),
+    }
+}
+
+/// The exit status of the command `first` names, if it is one that sends nothing.
+fn offline_subcommand(first: &str, rest: &[String]) -> Option<ExitCode> {
     let places = import_cli::Places {
         root: Path::new(WORKSPACE_ROOT),
         db: Path::new(DB_PATH),
     };
-    match args.split_first() {
-        Some((first, rest)) if first == "run" => Some(run_cli::main(rest).await),
-        Some((first, rest)) if first == "send" => Some(send_cli::main(rest).await),
-        Some((first, rest)) if first == "export" => Some(export_cli::main(rest).await),
-        Some((first, rest)) if first == "load" => Some(load_cli::main(rest).await),
-        Some((first, rest)) if first == "import" => Some(import_cli::main(rest, &places)),
-        Some((first, rest)) if first == "keys" => Some(keys_cli::main(rest)),
+    match first {
+        "list" => Some(list_cli::main(rest)),
+        "import" => Some(import_cli::main(rest, &places)),
+        "keys" => Some(keys_cli::main(rest)),
         _ => None,
     }
 }
@@ -248,6 +260,11 @@ mod tests {
         args.iter().map(|a| a.to_string()).collect()
     }
 
+    #[test]
+    fn list_reads_the_folder_the_app_keeps_requests_in() {
+        assert_eq!(list::DEFAULT_PATH, WORKSPACE_ROOT);
+    }
+
     #[tokio::test]
     async fn run_send_and_import_are_commands_and_anything_else_starts_the_app() {
         assert_eq!(
@@ -264,6 +281,10 @@ mod tests {
         );
         assert_eq!(
             subcommand(&words(&["load", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["list", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(

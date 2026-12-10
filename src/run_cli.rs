@@ -130,7 +130,7 @@ pub fn named_environment(
 }
 
 /// The folder the env files are looked for in: `path` if it is one, else its parent.
-fn env_dir(path: &Path) -> PathBuf {
+pub(crate) fn env_dir(path: &Path) -> PathBuf {
     match path.is_dir() {
         true => path.to_path_buf(),
         false => path
@@ -141,7 +141,10 @@ fn env_dir(path: &Path) -> PathBuf {
 }
 
 /// The text of `given`, which must exist, or else of `default`, if it exists.
-fn env_text(given: Option<&Path>, default: &Path) -> Result<Option<String>, Box<dyn Error>> {
+pub(crate) fn env_text(
+    given: Option<&Path>,
+    default: &Path,
+) -> Result<Option<String>, Box<dyn Error>> {
     match given {
         Some(path) => Ok(Some(
             fs::read_to_string(path).map_err(|e| read_error(path, e))?,
