@@ -47,7 +47,7 @@ pub enum Command {
     Run(Options),
 }
 
-/// The files to run and how to run them.
+/// How to run the given .http files.
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
     /// Files and folders, in the order given; never empty.
@@ -283,7 +283,7 @@ pub enum Outcome {
 /// A response to a request, with what its handlers made of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
-    /// Method and URL, as sent.
+    /// Method and URL, as written in the .http file (variables not filled in).
     pub target: String,
     pub status: u16,
     pub duration_ms: u128,
