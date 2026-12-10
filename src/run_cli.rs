@@ -48,16 +48,31 @@ pub async fn main(args: &[String]) -> ExitCode {
 
 /// The exit status of running every request `options` names: 0 if all passed, else 1.
 async fn start(options: Options) -> Result<u8, Box<dyn Error>> {
-    let files = read_files(&options.paths)?;
-    let env = environment(&options)?;
     let execute = shell::http_executor(Arc::new(HttpManager::new()?));
-    let runs = run_files(&files, env.as_ref(), &execute, &mut io::stdout().lock()).await?;
-    finish(&runs, options.report.as_ref())
+    run_with(&options, &execute, &mut io::stdout().lock()).await
 }
 
-/// Ends a run with its summary line and `report`, returning the exit status of `runs`.
-fn finish(runs: &[RequestRun], report: Option<&run::Report>) -> Result<u8, Box<dyn Error>> {
-    println!("{}", run::summary(runs));
+/// The exit status of running every request `options` names with `execute`, printing each
+/// to `out`: 0 if all passed, else 1.
+pub(crate) async fn run_with(
+    options: &Options,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    out: &mut impl Write,
+) -> Result<u8, Box<dyn Error>> {
+    let files = read_files(&options.paths)?;
+    let env = environment(options)?;
+    let runs = run_files(&files, env.as_ref(), execute, out).await?;
+    finish(&runs, options.report.as_ref(), out)
+}
+
+/// Ends a run with its summary line on `out` and `report`, returning the exit status of
+/// `runs`.
+fn finish(
+    runs: &[RequestRun],
+    report: Option<&run::Report>,
+    out: &mut impl Write,
+) -> Result<u8, Box<dyn Error>> {
+    writeln!(out, "{}", run::summary(runs)).map_err(|e| format!("write the summary: {e}"))?;
     if let Some(report) = report {
         write_report(&report.file, &run::report(report.format, runs))?;
     }

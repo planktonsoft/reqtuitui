@@ -51,6 +51,8 @@ mod save_response;
 mod send;
 mod send_cli;
 mod shell;
+#[cfg(test)]
+mod skill_docs;
 mod storage;
 #[cfg(test)]
 mod test_support;

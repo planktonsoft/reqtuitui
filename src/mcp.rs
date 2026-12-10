@@ -87,6 +87,7 @@ const TOOLS: [Spec; 3] = [
     },
 ];
 
+/// The arguments of the two lists: the files and folders to read.
 fn paths_schema() -> JsonObject {
     object(json!({
         "type": "object",
@@ -101,6 +102,7 @@ fn paths_schema() -> JsonObject {
     }))
 }
 
+/// The arguments of `send_request`: the file, the request and the environment.
 fn send_schema() -> JsonObject {
     object(json!({
         "type": "object",
@@ -127,6 +129,7 @@ pub fn tools() -> Vec<Tool> {
     TOOLS.iter().map(tool).collect()
 }
 
+/// `spec` as a client is told it, with the hints that say whether it reaches the network.
 fn tool(spec: &Spec) -> Tool {
     // Sending is neither read-only nor closed-world: it reaches whatever host the file
     // names. Sending twice sends twice, but changes no file, so it is not destructive.
@@ -150,6 +153,7 @@ pub enum Call {
     SendRequest(send::Options),
 }
 
+/// The arguments a list tool was called with.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathsArgs {
@@ -157,6 +161,7 @@ struct PathsArgs {
     paths: Vec<String>,
 }
 
+/// The arguments `send_request` was called with.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
@@ -214,7 +219,9 @@ pub fn environments(listed: Value) -> Value {
 pub fn sent(lines: &str) -> Result<Value, String> {
     let sent = lines
         .lines()
-        .map(|line| serde_json::from_str(line).map_err(|e| format!("read what was sent: {e}")))
+        .map(|line| {
+            serde_json::from_str(line).map_err(|e| format!("read what was sent from {line:?}: {e}"))
+        })
         .collect::<Result<Vec<Value>, String>>()?;
     Ok(json!({"sent": sent}))
 }
@@ -345,7 +352,7 @@ mod tests {
         assert!(
             sent("not json\n")
                 .unwrap_err()
-                .starts_with("read what was sent: ")
+                .starts_with("read what was sent from \"not json\": ")
         );
     }
 
