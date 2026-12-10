@@ -1,0 +1,11 @@
+{
+  "name": "reqtuitui",
+  "description": "Teaches coding agents to write .http requests reqtuitui reads, and to list, send, test and load them with the reqtuitui CLI and MCP server.",
+  "author": {
+    "name": "planktonsoft",
+    "url": "https://github.com/planktonsoft"
+  },
+  "homepage": "https://github.com/planktonsoft/reqtuitui",
+  "repository": "https://github.com/planktonsoft/reqtuitui",
+  "keywords": ["http", "rest", "api", "testing", "jetbrains-http-client"]
+}

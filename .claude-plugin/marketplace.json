@@ -1,0 +1,17 @@
+{
+  "name": "reqtuitui",
+  "owner": {
+    "name": "planktonsoft",
+    "url": "https://github.com/planktonsoft"
+  },
+  "description": "reqtuitui's agent skill, as an installable Claude Code plugin.",
+  "plugins": [
+    {
+      "name": "reqtuitui",
+      "source": "./plugin",
+      "description": "Teaches coding agents to write .http requests reqtuitui reads, and to list, send, test and load them with the reqtuitui CLI and MCP server.",
+      "category": "development",
+      "keywords": ["http", "rest", "api", "testing", "jetbrains-http-client"]
+    }
+  ]
+}
