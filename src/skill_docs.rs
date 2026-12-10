@@ -311,6 +311,11 @@ async fn window_answer(project: &Project, ask: &remote::Ask) -> Result<remote::A
     remote_socket::write_line(&mut agent, &remote::ask_line(ask))
         .await
         .map_err(|e| format!("ask the window: {e}"))?;
+    // The agent has said all it will: closing its side lets a window that heard nothing
+    // answer at once rather than wait forever.
+    tokio::io::AsyncWriteExt::shutdown(&mut agent)
+        .await
+        .map_err(|e| format!("finish asking the window: {e}"))?;
     window.serve(to_window).await;
     let line = remote_socket::read_line(agent).await;
     let line = line.map_err(|e| format!("read the window's answer: {e}"))?;
