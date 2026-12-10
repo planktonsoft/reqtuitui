@@ -226,6 +226,18 @@ mod tests {
             std::fs::write(&file, "").unwrap();
             let at = file.join("p.sock");
             assert!(listen(&at).await.is_err(), "its folder is a file");
+            let taken = dir.0.join("taken.sock");
+            std::fs::create_dir_all(taken.join("inside")).unwrap();
+            let err = listen(&taken)
+                .await
+                .err()
+                .expect("a folder is in its place");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::IsADirectory,
+                "not removed: {err}"
+            );
+            assert!(taken.join("inside").exists());
             assert!(connect(&at).await.is_err());
         }
     }
