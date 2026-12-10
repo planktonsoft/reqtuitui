@@ -60,6 +60,7 @@ mod unix {
         }
     }
 
+    /// Whether `e` says no window listens at the socket's place.
     fn is_nobody_there(e: &io::Error) -> bool {
         matches!(
             e.kind(),
@@ -90,7 +91,7 @@ mod unix {
         }))
     }
 
-    /// Makes `folder`, if need be, and has only its owner open it.
+    /// Gives `folder` owner-only access, making it first if it is missing.
     fn owners_folder(folder: &Path) -> io::Result<()> {
         fs::create_dir_all(folder)?;
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
