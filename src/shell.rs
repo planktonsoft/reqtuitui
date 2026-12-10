@@ -943,7 +943,7 @@ mod tests {
     #[test]
     fn first_open_creates_default_environment_and_sample_workspace() {
         let dir = TempDir::new();
-        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
         assert_eq!(app.environments[0].name, "Local Dev");
         assert!(storage.get_all_environments().unwrap().is_empty());
         assert!(
@@ -966,7 +966,7 @@ mod tests {
     fn reopen_restores_saved_state() {
         let dir = TempDir::new();
         {
-            let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+            let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
             let CollectionItem::Folder(folder) = &mut app.root_collection.items[0] else {
                 panic!("the sample's folder")
             };
@@ -1102,7 +1102,7 @@ mod tests {
     fn the_databases_old_workspace_moves_to_files_once() {
         let dir = TempDir::new();
         let old = {
-            let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
             storage.save_collection(&app.root_collection).unwrap();
             app.root_collection
         };
@@ -1169,7 +1169,7 @@ mod tests {
     fn the_databases_environments_move_to_the_private_env_file_once() {
         let dir = TempDir::new();
         {
-            let (storage, _app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
             storage
                 .save_environment(&old_environment("dev", true))
                 .unwrap();
@@ -1201,7 +1201,7 @@ mod tests {
         std::fs::create_dir_all(dir.ws()).unwrap();
         std::fs::write(&file, "{}").unwrap(); // made by hand, readable by all
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (_storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (_storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let mut env = app.environments[0].clone();
         env.variables[0].private = true;
         workspace.save_environments(&[env]).unwrap();
@@ -1213,7 +1213,7 @@ mod tests {
     fn env_files_win_over_the_database_and_a_broken_one_stops_startup() {
         let dir = TempDir::new();
         {
-            let (storage, _app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+            let (storage, _app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
             storage
                 .save_environment(&old_environment("old", false))
                 .unwrap();
@@ -1252,7 +1252,7 @@ mod tests {
     fn http_files_win_over_the_databases_old_workspace() {
         let dir = TempDir::new();
         {
-            let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
             storage.save_collection(&app.root_collection).unwrap();
         }
         std::fs::write(dir.ws().join("requests.http"), "### Mine\nGET /mine\n").unwrap();
@@ -1276,7 +1276,7 @@ mod tests {
     fn an_old_workspace_files_cannot_hold_opens_from_the_database() {
         let dir = TempDir::new();
         {
-            let (storage, mut app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+            let (storage, mut app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
             let twin = app.root_collection.items[0].clone();
             app.root_collection.items.push(twin);
             storage.save_collection(&app.root_collection).unwrap();
@@ -1304,7 +1304,7 @@ mod tests {
     fn a_failed_move_to_files_stops_startup() {
         let dir = TempDir::new();
         {
-            let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
             storage.save_collection(&app.root_collection).unwrap();
         }
         // A file where the folder's directory must go.
@@ -1326,7 +1326,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
 
         assert_eq!(
             app.status_message.as_deref(),
@@ -1343,7 +1343,7 @@ mod tests {
     #[test]
     fn open_fails_when_database_is_locked() {
         let dir = TempDir::new();
-        let _first = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let _first = open(&dir.path(), &dir.ws()).unwrap();
         assert!(
             open(&dir.path(), &dir.ws()).is_err(),
             "sled allows one process per database"
@@ -1353,7 +1353,7 @@ mod tests {
     #[tokio::test]
     async fn perform_records_and_reads_request_history() {
         let dir = TempDir::new();
-        let (storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let history = dir.history();
         let (worker, _requests) = mpsc::channel(1);
         let shell = Shell {
@@ -1382,7 +1382,7 @@ mod tests {
     #[tokio::test]
     async fn perform_writes_a_response_to_the_path_typed() {
         let dir = TempDir::new();
-        let (storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let history = dir.history();
         let shell = Shell {
@@ -1418,7 +1418,7 @@ mod tests {
     #[tokio::test]
     async fn perform_saves_copies_and_sends() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, mut requests) = mpsc::channel(4);
         let history = dir.history();
         let shell = Shell {
@@ -1507,7 +1507,7 @@ mod tests {
     #[tokio::test]
     async fn perform_copies_curl_filled_from_the_environment_and_the_jar() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let history = dir.history();
         let shell = Shell {
@@ -1555,7 +1555,7 @@ mod tests {
     #[tokio::test]
     async fn perform_reports_copy_failure_and_stopped_worker() {
         let dir = TempDir::new();
-        let (storage, app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, requests) = mpsc::channel(1);
         drop(requests);
         let history = dir.history();
@@ -1583,7 +1583,7 @@ mod tests {
     #[tokio::test]
     async fn run_effects_records_results_and_stops_on_fatal_error() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, requests) = mpsc::channel(1);
         let history = dir.history();
         let shell = Shell {
@@ -1615,7 +1615,7 @@ mod tests {
     #[tokio::test]
     async fn run_loop_applies_keys_and_worker_messages_until_quit() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (results, mut messages) = mpsc::channel(4);
         let history = dir.history();
@@ -1670,7 +1670,7 @@ mod tests {
     #[tokio::test]
     async fn run_loop_stops_on_key_source_error() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (_results, mut messages) = mpsc::channel(1);
         let history = dir.history();
@@ -1742,7 +1742,7 @@ mod tests {
     #[tokio::test]
     async fn the_screen_is_drawn_whole_after_the_editor_had_it() {
         let dir = TempDir::new();
-        let (storage, mut app, workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (storage, mut app, workspace) = open(&dir.path(), &dir.ws()).unwrap();
         let (worker, _requests) = mpsc::channel(1);
         let (_results, mut messages) = mpsc::channel(1);
         let history = dir.history();
