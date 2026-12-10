@@ -58,7 +58,7 @@ fn exit_code(loaded: Result<u8, Box<dyn Error>>) -> ExitCode {
 
 /// The exit status of loading the request `options` names with `execute`, reported to `out`
 /// and `err`: 0 when every threshold held, else 1.
-async fn start<E>(
+pub(crate) async fn start<E>(
     options: &Options,
     execute: &E,
     out: &mut impl Write,

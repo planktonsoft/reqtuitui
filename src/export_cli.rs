@@ -83,7 +83,7 @@ fn exit_code(exported: Result<u8, Box<dyn Error>>) -> ExitCode {
 ///
 /// The requests it reads from are sent with `execute`, and its tokens fetched with
 /// `tokens`. Returns 0 when exported, or 1 after reporting to `err` what failed.
-async fn start(
+pub(crate) async fn start(
     options: &Options,
     execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
     tokens: &impl Fn(ApiRequest, Option<Environment>) -> Tokens,

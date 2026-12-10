@@ -417,6 +417,25 @@ Other clients take the same command in their MCP config, for example `.cursor/mc
 {"mcpServers": {"reqtuitui": {"command": "reqtuitui", "args": ["mcp"]}}}
 ```
 
+### An agent skill for coding agents
+
+The [`reqtuitui` skill](plugin/skills/reqtuitui/SKILL.md) teaches a coding agent to write `.http` requests reqtuitui reads, which command to run for what, and what each one prints and exits with. A test checks every example in it against the app, so it stays true to the version it ships with.
+
+In Claude Code, add this repository as a plugin marketplace and install the plugin:
+
+```sh
+claude plugin marketplace add planktonsoft/reqtuitui
+claude plugin install reqtuitui@reqtuitui
+```
+
+(or `/plugin marketplace add planktonsoft/reqtuitui` and `/plugin install reqtuitui@reqtuitui` inside a session). The skill loads when a task touches `.http` files or an API to call.
+
+Other agents read the same files: copy the [`plugin/skills/reqtuitui`](plugin/skills/reqtuitui) folder into the project (`.claude/skills/`, `.agents/skills/` or wherever your agent looks), or add a line to the project's `AGENTS.md`:
+
+```markdown
+HTTP requests live in `http/*.http`; before writing or sending one, read `.agents/skills/reqtuitui/SKILL.md`.
+```
+
 ### Smoke load in CI
 
 `reqtuitui load` sends one request of a `.http` file at a fixed rate for a fixed time, and fails when it slows down or errors:

@@ -1,0 +1,116 @@
+# The .http format reqtuitui reads
+
+reqtuitui reads the JetBrains HTTP Client format, plus VS Code REST Client's request variables. Files live in `http/` (folders nest); environments in `http/http-client.env.json` and `http/http-client.private.env.json`.
+
+## A request
+
+```http http/users.http
+### create user
+POST {{host}}/users?notify=true
+Content-Type: application/json
+Accept: application/json
+
+{"name": "Ada", "email": "ada@example.com"}
+
+### list users
+GET {{host}}/users
+```
+
+- `###` starts a request; the text after it is its name, which `send`, `load` and `export` take after `#`. Without one, a `# @name login` line names it.
+- Then the request line (`METHOD url`), header lines, a blank line, and the body.
+- Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS. Any other (`TRACE`) makes the request unreadable: `list` shows it with an `error`.
+- Comments are lines starting with `#` or `//`.
+
+## Variables
+
+`{{name}}` is filled from, in order: a global a handler set (`client.global.set`), then the environment chosen with `--env`. A `{{name}}` nothing fills stops that request in `run`, `send`, `load` and `export`.
+
+Each env file maps an environment's name to its variables. A variable in both files takes the private value:
+
+```json http/http-client.env.json
+{"dev": {"host": "http://localhost:8080", "token": ""}, "prod": {"host": "https://api.example.com", "token": ""}}
+```
+
+```json http/http-client.private.env.json
+{"dev": {"token": "dev-token"}, "prod": {"token": "prod-token"}}
+```
+
+Env files are found next to the file sent (or in the folder run). Dynamic variables such as `{{$uuid}}` and `{{$timestamp}}` are not supported and stop the request; `{{$auth.token("id")}}` is the one built-in (see Auth).
+
+## Chaining: request variables
+
+A request reads the latest response of another request in the same file by name:
+
+```http http/session.http
+### login
+POST {{host}}/login
+
+### me
+GET {{host}}/me
+Authorization: Bearer {{login.response.body.$.token}}
+X-Trace: {{login.response.headers.X-Trace-Id}}
+```
+
+- `{{login.response.body.*}}` is the whole body; `{{login.response.body.$.data[0].id}}` the first JSONPath match in a JSON body; `{{login.response.headers.Name}}` a header, in any case.
+- `send http/session.http#me` sends `login` first, then `me`. Give requests one-word names: a `.` in a name ends it here, and a space needs quoting on the command line.
+- JetBrains' `ijhttp` sends request variables as text. For files both tools run, capture with a handler instead (below).
+
+## Response handlers
+
+JavaScript in `> {% %}` after a request runs when its response arrives:
+
+```http http/checked.http
+### login
+POST {{host}}/login
+
+> {%
+  client.global.set("token", response.body.token);
+  client.test("logged in", () => {
+    client.assert(response.status === 200, "status was " + response.status);
+    client.assert(response.headers.valueOf("Content-Type").includes("json"), "not JSON");
+  });
+%}
+
+### me
+GET {{host}}/me
+Authorization: Bearer {{token}}
+```
+
+- `client.global.set(name, value)` fills `{{name}}` in later requests of the same run, ahead of the environment. Also `get`, `isEmpty`, `clear`, `clearAll`.
+- `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. A failed test fails the request (exit 1).
+- `client.log(...)` lines come back in the output's `logs`.
+- `response.status`, `response.body` (parsed when JSON, else text), `response.headers.valueOf(name)` and `valuesOf(name)`, `response.contentType.mimeType` and `charset`.
+- `list` leaves a global a handler sets out of `needs`, as no environment has to set it. `send` only has it when the request that sets it is sent too: name that one, or send the whole file.
+
+Not supported: handlers in a separate file (`> ./script.js`), pre-request scripts (`< {% %}`), and saving a response to a file (`>> file`).
+
+## Auth
+
+Auth is an `Authorization` header, with its values in `{{variables}}`:
+
+```http http/auth.http
+### bearer
+GET {{host}}/me
+Authorization: Bearer {{token}}
+
+### basic
+GET {{host}}/me
+Authorization: Basic {{user}} {{password}}
+
+### oauth2
+GET {{host}}/me
+Authorization: Bearer {{$auth.token("my-api")}}
+```
+
+`Basic user password` is sent base64-encoded, as JetBrains does. `{{$auth.token("my-api")}}` fetches an OAuth2 client-credentials token with the config `my-api` under `Security.Auth` in the environment, with the client secret in the private file:
+
+```json http/http-client.env.json
+{"dev": {"host": "http://localhost:8080", "user": "me", "Security": {"Auth": {"my-api": {
+  "Type": "OAuth2", "Grant Type": "Client Credentials",
+  "Token URL": "https://idp.example.com/oauth/token",
+  "Client ID": "my-app", "Client Secret": "{{client_secret}}", "Scope": "read"}}}}}
+```
+
+```json http/http-client.private.env.json
+{"dev": {"token": "dev-token", "password": "the-password", "client_secret": "the-secret"}}
+```
