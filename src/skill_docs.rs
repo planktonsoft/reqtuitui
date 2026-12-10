@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::app::UiMessage;
 use crate::cookies::CookieJar;
 use crate::export_cli::Tokens;
 use crate::models::{ApiRequest, ApiResponse, Environment};
 use crate::shell::Execution;
 use crate::{env_file, export, export_cli, list, list_cli, load, load_cli, mcp, run, run_cli};
-use crate::{send, send_cli};
+use crate::{remote, remote_serve, remote_socket, send, send_cli};
 
 const SKILL: &str = include_str!("../plugin/skills/reqtuitui/SKILL.md");
 const FORMAT: &str = include_str!("../plugin/skills/reqtuitui/http-format.md");
@@ -177,7 +178,8 @@ impl Drop for Project {
 
 /// A server that answers every request with 200 and a token.
 fn fake()
--> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static {
+-> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + Sync + 'static
+{
     |req: ApiRequest, _env, _jar| -> Execution {
         Box::pin(async move {
             Ok(ApiResponse {
@@ -211,18 +213,26 @@ async fn ran(project: &Project, words: &[String]) -> (Result<u8, String>, String
     let args = project.rebased(&with_paths(words));
     let mut printed: Printed = (vec![], vec![]);
     let code = match words[0].as_str() {
-        "send" => sent(&args, &mut printed).await,
-        "run" => run_all(&args, &mut printed).await,
-        "load" => loaded(&args, &mut printed).await,
-        "export" => exported(&args, &mut printed).await,
         "list" => listed(&args, &mut printed),
-        other => Err(format!("no command {other}")),
+        "remote" => remoted(project, &args, &mut printed).await,
+        sender => sending(sender, &args, &mut printed).await,
     };
     let (out, err) = printed;
     (
         code,
         String::from_utf8(out).unwrap() + &String::from_utf8(err).unwrap(),
     )
+}
+
+/// Runs the command `name` that sends to the fake server, with `args`.
+async fn sending(name: &str, args: &[String], printed: &mut Printed) -> Result<u8, String> {
+    match name {
+        "send" => sent(args, printed).await,
+        "run" => run_all(args, printed).await,
+        "load" => loaded(args, printed).await,
+        "export" => exported(args, printed).await,
+        other => Err(format!("no command {other}")),
+    }
 }
 
 /// The words after the command in `words`, with the folder `list` reads by default named,
@@ -235,6 +245,7 @@ fn with_paths(words: &[String]) -> Vec<String> {
     args
 }
 
+/// Runs `send` with `args`, sending to the fake server.
 async fn sent(args: &[String], (out, _): &mut Printed) -> Result<u8, String> {
     let send::Command::Send(o) = send::parse_args(args)? else {
         return Err("send: help".into());
@@ -242,6 +253,7 @@ async fn sent(args: &[String], (out, _): &mut Printed) -> Result<u8, String> {
     send_cli::start(&o, &fake(), out).await.map_err(shown)
 }
 
+/// Runs `run` with `args`, sending to the fake server.
 async fn run_all(args: &[String], (out, _): &mut Printed) -> Result<u8, String> {
     let run::Command::Run(o) = run::parse_args(args)? else {
         return Err("run: help".into());
@@ -249,6 +261,7 @@ async fn run_all(args: &[String], (out, _): &mut Printed) -> Result<u8, String> 
     run_cli::run_with(&o, &fake(), out).await.map_err(shown)
 }
 
+/// Runs `load` with `args`, sending to the fake server.
 async fn loaded(args: &[String], (out, err): &mut Printed) -> Result<u8, String> {
     let load::Command::Load(o) = load::parse_args(args)? else {
         return Err("load: help".into());
@@ -256,6 +269,7 @@ async fn loaded(args: &[String], (out, err): &mut Printed) -> Result<u8, String>
     load_cli::start(&o, &fake(), out, err).await.map_err(shown)
 }
 
+/// Runs `export` with `args`, filling in from the fake server.
 async fn exported(args: &[String], (out, err): &mut Printed) -> Result<u8, String> {
     let export::Command::Oha(o) = export::parse_args(args)? else {
         return Err("export: help".into());
@@ -265,11 +279,55 @@ async fn exported(args: &[String], (out, err): &mut Printed) -> Result<u8, Strin
         .map_err(shown)
 }
 
+/// Runs `list` with `args`.
 fn listed(args: &[String], (out, _): &mut Printed) -> Result<u8, String> {
     let list::Command::List(o) = list::parse_args(args)? else {
         return Err("list: help".into());
     };
     list_cli::print(&o, out).map_err(shown)
+}
+
+/// Runs `remote` with `args` against a window open on `project`, which sends to the fake
+/// server and shows whatever it is asked to.
+async fn remoted(project: &Project, args: &[String], (out, _): &mut Printed) -> Result<u8, String> {
+    let remote::Command::Ask(ask) = remote::parse_args(args)? else {
+        return Err("remote: help".into());
+    };
+    let answer = window_answer(project, &ask).await?;
+    out.extend(answer.output.as_bytes());
+    answer.error.map_or(Ok(answer.exit), Err)
+}
+
+/// The answer of a window open on `project` to `ask`.
+async fn window_answer(project: &Project, ask: &remote::Ask) -> Result<remote::Answer, String> {
+    let root = project.0.join("http").canonicalize();
+    let root = root.map_err(|e| format!("find the project's http folder: {e}"))?;
+    let window = remote_serve::Window {
+        ui: showing_all(),
+        root,
+        execute: fake(),
+    };
+    let (mut agent, to_window) = tokio::io::duplex(1 << 20);
+    remote_socket::write_line(&mut agent, &remote::ask_line(ask))
+        .await
+        .map_err(|e| format!("ask the window: {e}"))?;
+    window.serve(to_window).await;
+    let line = remote_socket::read_line(agent).await;
+    let line = line.map_err(|e| format!("read the window's answer: {e}"))?;
+    remote::read_answer(&line.unwrap_or_default())
+}
+
+/// What a window tells its screen, which shows every request it is asked to.
+fn showing_all() -> tokio::sync::mpsc::Sender<UiMessage> {
+    let (ui, mut told) = tokio::sync::mpsc::channel(100);
+    tokio::spawn(async move {
+        while let Some(message) = told.recv().await {
+            if let UiMessage::Agent(remote::Event::Show(_, _, reply)) = message {
+                reply.answer(Ok(()));
+            }
+        }
+    });
+    ui
 }
 
 /// `text` with the project's folder taken out of the paths it prints, as the docs show them.
@@ -383,7 +441,7 @@ async fn every_command_in_the_skill_runs_and_passes_against_a_fake_server() {
     let names: BTreeSet<&str> = all.iter().map(|w| w[0].as_str()).collect();
     assert_eq!(
         names,
-        BTreeSet::from(["export", "list", "load", "run", "send"]),
+        BTreeSet::from(["export", "list", "load", "remote", "run", "send"]),
         "every command is shown at least once"
     );
     for words in &all {

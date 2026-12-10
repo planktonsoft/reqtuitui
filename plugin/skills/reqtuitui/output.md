@@ -7,6 +7,7 @@ Every `--json` object carries `"version": 1`. A later version only adds fields, 
 | Command | 0 | 1 | 2 |
 |---|---|---|---|
 | `send` | every request sent passed | a request was not answered, or a test failed | nothing sent: bad options, no such file, request or environment |
+| `remote send` | as `send` | as `send` | as `send`, or no reqtuitui window is open in this directory |
 | `run` | every request passed | a request or test failed | the run could not start |
 | `load` | every threshold held | a threshold broke, or a request it reads from failed | the load could not start |
 | `export oha` | the command was printed | a request it reads from failed | the request could not be filled in |
