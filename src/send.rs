@@ -48,8 +48,10 @@ pub enum Command {
     Send(Options),
 }
 
-/// The request to send and how.
-#[derive(Debug, Default, PartialEq)]
+/// The request to send and how. An agent's ask to a window carries it as JSON
+/// ([`crate::remote`]), so a new option only adds a field.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Options {
     pub file: PathBuf,
     /// The request's name; `None` sends every request of the file.

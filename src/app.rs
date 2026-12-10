@@ -139,6 +139,8 @@ pub enum UiMessage {
     RequestCompleted(String, Result<ApiResponse, String>),
     /// What request `id`'s response handlers did.
     HandlersRan(String, HandlerOutcome),
+    /// Something an agent did through the window.
+    Agent(crate::remote::Event),
 }
 
 /// The sidebar's request search: the query typed so far and the row selected before it
@@ -255,6 +257,9 @@ pub struct App<'a> {
     pub vim_editor: Option<Focus>,
     /// Whether the status line has said that Vim's register can't reach the system clipboard.
     pub vim_clipboard_warned: bool,
+
+    /// The agents driving the window from outside, for the status bar.
+    pub agents: crate::remote::Agents,
 }
 
 impl<'a> App<'a> {
@@ -325,6 +330,7 @@ impl<'a> App<'a> {
             vim: Vim::default(), // Starts in Normal mode when enabled
             vim_editor: None,
             vim_clipboard_warned: false,
+            agents: crate::remote::Agents::default(),
         };
 
         app.sync_ui_to_selected_node();

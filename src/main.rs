@@ -39,6 +39,10 @@ mod oha_export;
 mod parser;
 mod postman;
 mod query;
+mod remote;
+mod remote_cli;
+mod remote_serve;
+mod remote_socket;
 mod response_viewer;
 mod run;
 mod run_cli;
@@ -94,9 +98,10 @@ async fn main() -> ExitCode {
 /// The exit status of the command `args` name, if it is one that runs without the terminal
 /// UI: `run` sends requests for CI, `send` sends one and prints its response, `export`
 /// prints one as an oha command, `load` sends one at a fixed rate and reports, `mcp` serves
-/// `list` and `send` to a coding agent, `list` lists the requests and environments for a
-/// person or agent choosing what to send, `import` imports a Postman collection into
-/// ./http, `keys` checks which keys the terminal sends.
+/// `list` and `send` to a coding agent, `remote` lets one drive an open window, `list`
+/// lists the requests and environments for a person or agent choosing what to send,
+/// `import` imports a Postman collection into ./http, `keys` checks which keys the
+/// terminal sends.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
     let (first, rest) = args.split_first()?;
     match first.as_str() {
@@ -104,7 +109,16 @@ async fn subcommand(args: &[String]) -> Option<ExitCode> {
         "send" => Some(send_cli::main(rest).await),
         "export" => Some(export_cli::main(rest).await),
         "load" => Some(load_cli::main(rest).await),
+        _ => agent_subcommand(first, rest).await,
+    }
+}
+
+/// The exit status of the command `first` names, if it is one for coding agents or one
+/// that sends nothing.
+async fn agent_subcommand(first: &str, rest: &[String]) -> Option<ExitCode> {
+    match first {
         "mcp" => Some(mcp_cli::main(rest).await),
+        "remote" => Some(remote_cli::main(rest).await),
         _ => offline_subcommand(first, rest),
     }
 }
@@ -141,6 +155,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);
     let (worker_results, mut from_worker) = mpsc::channel::<UiMessage>(100);
     let executor = shell::http_executor(http);
+    listen_for_agents(worker_results.clone(), executor.clone());
     tokio::spawn(shell::run_worker(worker_requests, worker_results, executor));
 
     // Panics if the terminal can't be set up; also restores the terminal on any later panic.
@@ -176,6 +191,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     ratatui::restore();
     result
 }
+
+/// Has the window listen for agents driving it from outside (`reqtuitui remote`), telling
+/// it on `ui` what they ask and send with `execute`. A window that can't listen still
+/// works, and its status line says why agents can't reach it.
+#[cfg(unix)]
+fn listen_for_agents(ui: mpsc::Sender<UiMessage>, execute: impl remote_serve::Executor) {
+    let project = std::env::current_dir()
+        .and_then(|dir| dir.canonicalize())
+        .map_err(|e| format!("find the current directory: {e}"));
+    let place = project
+        .clone()
+        .and_then(|project| remote_cli::place_for(&project));
+    let root = project.unwrap_or_default().join(WORKSPACE_ROOT);
+    let root = root.canonicalize().unwrap_or(root);
+    let window = remote_serve::Window { ui, root, execute };
+    tokio::spawn(remote_serve::listen(place, window));
+}
+
+/// No window listens for agents on this platform yet.
+#[cfg(not(unix))]
+fn listen_for_agents(_ui: mpsc::Sender<UiMessage>, _execute: impl remote_serve::Executor) {}
 
 /// The input modes as they are now: the mouse can be turned on and off while the app runs,
 /// and what the editor, the exit and a panic turn off must be what is on at the time.
@@ -289,6 +325,10 @@ mod tests {
         );
         assert_eq!(
             subcommand(&words(&["mcp", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["remote", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(

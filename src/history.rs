@@ -164,13 +164,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// The folder name for a project's history: its last path part, for people browsing the
 /// data directory, then a hash of the whole path, so two projects with one name differ.
-/// FNV-1a, because it is stable across Rust versions, unlike `DefaultHasher`.
 pub fn project_dir_name(project: &str) -> String {
-    let hash = project
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+    let hash = path_hash(project);
     let last = project
         .rsplit(['/', '\\'])
         .find(|part| !part.is_empty())
@@ -186,6 +181,16 @@ pub fn project_dir_name(project: &str) -> String {
         })
         .collect();
     format!("{slug}-{hash:016x}")
+}
+
+/// A hash of the path `project` that names it in the user's data directory. FNV-1a,
+/// because it is stable across Rust versions, unlike `DefaultHasher`.
+pub fn path_hash(project: &str) -> u64 {
+    project
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 #[cfg(test)]

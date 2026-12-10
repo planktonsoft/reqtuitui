@@ -12,6 +12,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Zen Mode:** Full-screen zoom for the Params, Headers and Body editors to focus on editing.
 - **Your own editor:** `F6` opens the params, headers or body in `$VISUAL` or `$EDITOR`. See [Editing in your own editor](#editing-in-your-own-editor).
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
+- **Agents in the loop:** A coding agent can send requests through your open window with `reqtuitui remote`, or with `reqtuitui mcp`'s tools, while you watch. See [Letting an agent drive the open window](#letting-an-agent-drive-the-open-window).
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
 - **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
@@ -416,6 +417,25 @@ Other clients take the same command in their MCP config, for example `.cursor/mc
 ```json
 {"mcpServers": {"reqtuitui": {"command": "reqtuitui", "args": ["mcp"]}}}
 ```
+
+While a reqtuitui window is open in the same directory, `send_request` sends through it, so you watch each request and its response there (see the next section). With no window open, it sends on its own.
+
+### Letting an agent drive the open window
+
+An open reqtuitui window listens for agents run from the same directory, so a coding agent can send a request while you watch it go out and come back in the window. Only your own user on the same machine can reach it: it listens on a Unix socket in a folder of your data directory (`~/.local/share/reqtuitui/remote` on Linux) that only you can open, and nothing listens on the network.
+
+```sh
+reqtuitui remote send http/api.http#me --env dev --json   # as `reqtuitui send` does, shown in the window
+reqtuitui remote select http/api.http#me                  # select it in the sidebar
+reqtuitui remote show http/api.http#me                    # show the request
+reqtuitui remote show --response http/api.http#me         # show its latest response
+```
+
+`remote send` takes `send`'s options, prints what `send` prints and exits as it does: 0 when everything passed, 1 when a request or test failed, 2 when nothing could be sent. It sends as `send` does, with its own cookies and the environment you name, not the window's. The window moves to each request as it is sent and shows its response, tests and history as if you had sent it.
+
+The window shows what the agent asked on the status bar (`🤖 agent: send http/api.http#me (dev) → done`). It doesn't move while you are busy in it, with a popup, a search or a zoomed editor open, or with edits to the selected request not yet in it (`Ctrl+S` saves them; `Enter` in the URL bar keeps the URL): a send still goes out and its response waits for you under its request, and `select` and `show` exit 2 saying why. An agent never changes a request; to change one, it edits the `.http` file. The window doesn't read changed files until you restart it, and it says so when an agent names a request it doesn't have.
+
+`remote` exits 2 when no window is open in the directory. On Windows it isn't supported yet, and the window doesn't listen.
 
 ### Smoke load in CI
 

@@ -723,9 +723,19 @@ fn status_bar(app: &App) -> Paragraph<'static> {
         Some(env) => (cert_warning(&env.name, message), true),
         None => (message.to_string(), false),
     };
+    let text = with_badge(crate::remote::badge(&app.agents), text);
     Paragraph::new(text)
         .style(app.theme.status(warning))
         .wrap(Wrap { trim: false })
+}
+
+/// The status bar's `text` after the agents' badge, when an agent has asked something.
+fn with_badge(badge: Option<String>, text: String) -> String {
+    match (badge, text.is_empty()) {
+        (None, _) => text,
+        (Some(badge), true) => badge,
+        (Some(badge), false) => format!("{badge} │ {text}"),
+    }
 }
 
 /// The focus style for the focused pane's border, default otherwise.

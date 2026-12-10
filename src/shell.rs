@@ -2173,7 +2173,9 @@ mod tests {
                 UiMessage::RequestCompleted(id, result) => {
                     completed.insert(id, result.map(|r| r.body));
                 }
-                UiMessage::HandlersRan(..) => panic!("no handlers were sent"),
+                UiMessage::HandlersRan(..) | UiMessage::Agent(_) => {
+                    panic!("only requests were sent")
+                }
             }
         }
         assert_eq!(started, ["a", "b"]);
