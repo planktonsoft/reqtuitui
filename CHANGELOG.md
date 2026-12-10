@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
 ### Added
 - `reqtuitui load <file>#<name> --rate 50/s --duration 30s` sends one request of a `.http` file at a fixed rate for a fixed time, after the requests it reads from, and reports latency percentiles (p50 to max) and the error rate (#42). Each request is timed from when it was due. `--p95 300ms`, `--max-errors 1%` and the other thresholds fail the run with exit 1; `--max-in-flight` (256 by default) caps the requests waiting at once and counts those skipped; `--json` prints the report as one versioned object.
 
