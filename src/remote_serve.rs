@@ -537,11 +537,11 @@ GET http://h/fail
                 "{why}"
             );
 
-            // Short, as a socket's path has a length limit.
-            let place = std::env::temp_dir().join(format!(
-                "rq-{}.sock",
-                &uuid::Uuid::new_v4().to_string()[..8]
-            ));
+            // Short, as a socket's path has a length limit; in a folder of its own, as the
+            // window makes its socket's folder owner-only.
+            let folder =
+                std::env::temp_dir().join(format!("rq-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+            let place = folder.join("w.sock");
             let listening = tokio::spawn(listen(Ok(place.clone()), window.clone()));
             let ask = Ask::Send(Options {
                 file: file.clone(),
@@ -552,6 +552,7 @@ GET http://h/fail
                 if let Some(answer) = crate::remote_cli::ask_window(&place, &ask).await.unwrap() {
                     break answer;
                 }
+                assert!(!listening.is_finished(), "the window stopped listening");
                 tokio::task::yield_now().await;
             };
             assert_eq!(answer.exit, 0, "{answer:?}");
@@ -566,6 +567,7 @@ GET http://h/fail
             listening.abort();
             listening.await.ok();
             assert!(!place.exists(), "the socket goes with the window");
+            std::fs::remove_dir_all(&folder).expect("remove the socket's folder");
         })
         .await
     }
