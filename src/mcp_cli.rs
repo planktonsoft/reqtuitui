@@ -201,6 +201,71 @@ mod tests {
         }
     }
 
+    const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Set for the copy of this test binary that serves `main` on its own stdin and stdout.
+    const SERVE_STDIO: &str = "REQTUITUI_TEST_SERVE_STDIO";
+
+    /// Serves `main(&[])` on the process's real stdin and stdout, in the copy the test below
+    /// starts; does nothing in a normal test run.
+    #[tokio::test]
+    async fn serve_main_on_stdio_for_the_test_below() {
+        if std::env::var(SERVE_STDIO).is_ok() {
+            std::process::exit(match main(&[]).await == ExitCode::SUCCESS {
+                true => 0,
+                false => 2,
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn main_serves_on_stdin_and_stdout_until_the_client_leaves() {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp_cli::tests::serve_main_on_stdio_for_the_test_below",
+            ])
+            .args(["--nocapture", "--test-threads", "1"])
+            .env(SERVE_STDIO, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}}});
+        stdin
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        // The test harness prints its own words first, the answer's line too: it is the
+        // first JSON object.
+        let answer = loop {
+            let next = tokio::time::timeout(ANSWER_WITHIN, lines.next_line());
+            let line = next
+                .await
+                .expect("an answer in time")
+                .unwrap()
+                .expect("an answer");
+            let json = line.find('{').map_or("", |start| &line[start..]);
+            if let Ok(message) = serde_json::from_str::<Value>(json) {
+                break message;
+            }
+        };
+        assert_eq!(answer["id"], 1);
+        assert_eq!(answer["result"]["serverInfo"]["name"], "reqtuitui");
+        drop(stdin);
+        let status = tokio::time::timeout(ANSWER_WITHIN, child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
     /// A client talking to a server over a pipe, as an agent does over stdio.
     struct Client {
         to_server: DuplexStream,
@@ -251,10 +316,11 @@ mod tests {
             self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
                 .await;
             loop {
-                let line = self
-                    .from_server
-                    .next_line()
+                // A server that panics answers nothing; fail instead of waiting forever.
+                let next = tokio::time::timeout(ANSWER_WITHIN, self.from_server.next_line());
+                let line = next
                     .await
+                    .expect("an answer in time")
                     .unwrap()
                     .expect("an answer");
                 let message: Value = serde_json::from_str(&line).expect("only protocol on stdout");

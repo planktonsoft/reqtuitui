@@ -49,7 +49,7 @@ struct Spec {
     description: &'static str,
     /// Whether it only reads files; a tool that doesn't reaches the network.
     read_only: bool,
-    arguments: fn() -> Value,
+    arguments: fn() -> JsonObject,
 }
 
 const TOOLS: [Spec; 3] = [
@@ -86,8 +86,8 @@ const TOOLS: [Spec; 3] = [
     },
 ];
 
-fn paths_schema() -> Value {
-    json!({
+fn paths_schema() -> JsonObject {
+    object(json!({
         "type": "object",
         "properties": {
             "paths": {
@@ -97,11 +97,11 @@ fn paths_schema() -> Value {
             },
         },
         "additionalProperties": false,
-    })
+    }))
 }
 
-fn send_schema() -> Value {
-    json!({
+fn send_schema() -> JsonObject {
+    object(json!({
         "type": "object",
         "properties": {
             "file": {"type": "string", "description": "the .http file, relative to the project"},
@@ -110,7 +110,15 @@ fn send_schema() -> Value {
         },
         "required": ["file"],
         "additionalProperties": false,
-    })
+    }))
+}
+
+/// `value`, a JSON object literal, as a map.
+fn object(value: Value) -> JsonObject {
+    match value {
+        Value::Object(map) => map,
+        other => unreachable!("a schema is an object literal, not {other}"),
+    }
 }
 
 /// The tools, as a client lists them.
@@ -119,9 +127,6 @@ pub fn tools() -> Vec<Tool> {
 }
 
 fn tool(spec: &Spec) -> Tool {
-    let Value::Object(schema) = (spec.arguments)() else {
-        unreachable!("every schema is an object");
-    };
     // Sending is neither read-only nor closed-world: it reaches whatever host the file
     // names. Sending twice sends twice, but changes no file, so it is not destructive.
     let hints = ToolAnnotations::with_title(spec.title)
@@ -129,7 +134,7 @@ fn tool(spec: &Spec) -> Tool {
         .destructive(false)
         .idempotent(spec.read_only)
         .open_world(!spec.read_only);
-    Tool::new(spec.name, spec.description, Arc::new(schema)).annotate(hints)
+    Tool::new(spec.name, spec.description, Arc::new((spec.arguments)())).annotate(hints)
 }
 
 // -----------------------------------------
