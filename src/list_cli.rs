@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
+use crate::errors;
 use crate::list::{self, Command, EnvFolder, FileEntry, Options};
 use crate::run_cli::{env_dir, env_text, read_error};
 use crate::workspace_dir;
@@ -26,7 +27,7 @@ pub fn main(args: &[String]) -> ExitCode {
         Ok(Command::List(options)) => match print(&options, &mut io::stdout().lock()) {
             Ok(code) => ExitCode::from(code),
             Err(e) => {
-                eprintln!("reqtuitui list: {e}");
+                eprintln!("reqtuitui list: {}", errors::chain(e.as_ref()));
                 ExitCode::from(CANNOT_LIST)
             }
         },
@@ -39,7 +40,7 @@ pub fn main(args: &[String]) -> ExitCode {
 
 /// Prints the list `options` asks for to `out`; the status is 1 when something in it could
 /// not be read, else 0.
-fn print(options: &Options, out: &mut impl Write) -> Result<u8, Box<dyn Error>> {
+pub(crate) fn print(options: &Options, out: &mut impl Write) -> Result<u8, Box<dyn Error>> {
     let files = read_files(&options.paths)?;
     let envs = env_folders(&options.paths);
     let text = match options.json {
@@ -88,6 +89,7 @@ fn env_folder(dir: &Path) -> EnvFolder {
     }
 }
 
+/// The environments in the shared and private env files of `dir`.
 fn read_envs(dir: &Path) -> Result<Vec<list::EnvEntry>, Box<dyn Error>> {
     let shared = env_text(None, &dir.join(SHARED_FILE))?;
     let private = env_text(None, &dir.join(PRIVATE_FILE))?;

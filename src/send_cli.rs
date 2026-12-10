@@ -55,7 +55,7 @@ fn exit_code(sent: Result<u8, Box<dyn Error>>) -> ExitCode {
 
 /// Sends what `options` asks for with `execute`, printing to `out`: the exit status, 0 if
 /// every request sent passed, else 1.
-async fn start(
+pub(crate) async fn start(
     options: &Options,
     execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
     out: &mut impl Write,
