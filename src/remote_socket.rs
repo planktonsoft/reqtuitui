@@ -135,13 +135,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_line_goes_across_and_a_closed_connection_reads_none() {
-        let (mut a, b) = tokio::io::duplex(64);
-        write_line(&mut a, "{\"x\":1}").await.unwrap();
-        drop(a);
-        assert_eq!(read_line(b).await.unwrap().as_deref(), Some("{\"x\":1}\n"));
-        let (a, b) = tokio::io::duplex(64);
-        drop(a);
-        assert_eq!(read_line(b).await.unwrap(), None);
+        crate::test_support::within(async {
+            let (mut a, b) = tokio::io::duplex(64);
+            write_line(&mut a, "{\"x\":1}").await.unwrap();
+            drop(a);
+            assert_eq!(read_line(b).await.unwrap().as_deref(), Some("{\"x\":1}\n"));
+            let (a, b) = tokio::io::duplex(64);
+            drop(a);
+            assert_eq!(read_line(b).await.unwrap(), None);
+        })
+        .await
     }
 
     #[cfg(unix)]
@@ -171,42 +174,48 @@ mod tests {
 
         #[tokio::test]
         async fn only_the_owner_reaches_the_socket_and_it_goes_with_the_window() {
-            let dir = TempDir::new();
-            let at = dir.0.join("remote").join("p.sock");
-            assert!(connect(&at).await.unwrap().is_none());
-            let listener = listen(&at).await.unwrap().expect("nobody listens yet");
-            assert_eq!(mode(&dir.0.join("remote")), 0o700);
-            assert_eq!(mode(&at), 0o600);
+            crate::test_support::within(async {
+                let dir = TempDir::new();
+                let at = dir.0.join("remote").join("p.sock");
+                assert!(connect(&at).await.unwrap().is_none());
+                let listener = listen(&at).await.unwrap().expect("nobody listens yet");
+                assert_eq!(mode(&dir.0.join("remote")), 0o700);
+                assert_eq!(mode(&at), 0o600);
 
-            let (client, server) = tokio::join!(connect(&at), listener.accept());
-            let (mut client, server) = (client.unwrap().unwrap(), server.unwrap());
-            write_line(&mut client, "ask").await.unwrap();
-            assert_eq!(read_line(server).await.unwrap().as_deref(), Some("ask\n"));
+                let (client, server) = tokio::join!(connect(&at), listener.accept());
+                let (mut client, server) = (client.unwrap().unwrap(), server.unwrap());
+                write_line(&mut client, "ask").await.unwrap();
+                assert_eq!(read_line(server).await.unwrap().as_deref(), Some("ask\n"));
 
-            assert!(listen(&at).await.unwrap().is_none(), "one window per place");
-            drop(listener);
-            assert!(!at.exists());
-            assert!(connect(&at).await.unwrap().is_none());
+                assert!(listen(&at).await.unwrap().is_none(), "one window per place");
+                drop(listener);
+                assert!(!at.exists());
+                assert!(connect(&at).await.unwrap().is_none());
+            })
+            .await
         }
 
         #[tokio::test]
         async fn a_socket_left_behind_is_replaced() {
-            let dir = TempDir::new();
-            let at = dir.0.join("p.sock");
-            std::fs::create_dir_all(&dir.0).unwrap();
-            let left = std::os::unix::net::UnixListener::bind(&at).unwrap();
-            drop(left);
-            assert!(at.exists());
-            assert!(
-                connect(&at).await.unwrap().is_none(),
-                "nobody answers there"
-            );
-            let listener = listen(&at)
-                .await
-                .unwrap()
-                .expect("the old socket is replaced");
-            let (client, server) = tokio::join!(connect(&at), listener.accept());
-            assert!(client.unwrap().is_some() && server.is_ok());
+            crate::test_support::within(async {
+                let dir = TempDir::new();
+                let at = dir.0.join("p.sock");
+                std::fs::create_dir_all(&dir.0).unwrap();
+                let left = std::os::unix::net::UnixListener::bind(&at).unwrap();
+                drop(left);
+                assert!(at.exists());
+                assert!(
+                    connect(&at).await.unwrap().is_none(),
+                    "nobody answers there"
+                );
+                let listener = listen(&at)
+                    .await
+                    .unwrap()
+                    .expect("the old socket is replaced");
+                let (client, server) = tokio::join!(connect(&at), listener.accept());
+                assert!(client.unwrap().is_some() && server.is_ok());
+            })
+            .await
         }
 
         #[tokio::test]

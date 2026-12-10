@@ -166,14 +166,10 @@ impl<E: Executor> Window<E> {
         let execute =
             |request: ApiRequest, env, jar| self.forwarded(file.as_deref(), request, env, jar);
         let mut out = vec![];
-        let sent = send_cli::start(options, &execute, &mut out).await;
-        let output = String::from_utf8_lossy(&out).into_owned();
-        match sent {
-            Ok(exit) => Answer::done(exit, output),
-            Err(e) => Answer {
-                output,
-                ..Answer::failed(errors::chain(e.as_ref()))
-            },
+        // A send fails only before it prints anything: no such file, request or environment.
+        match send_cli::start(options, &execute, &mut out).await {
+            Ok(exit) => Answer::done(exit, String::from_utf8_lossy(&out).into_owned()),
+            Err(e) => Answer::failed(errors::chain(e.as_ref())),
         }
     }
 
@@ -301,31 +297,34 @@ GET http://h/fail
         line: &str,
         shown: Result<(), String>,
     ) -> (Answer, Vec<String>) {
-        let (mut agent, server) = tokio::io::duplex(1 << 16);
-        remote_socket::write_line(&mut agent, line).await.unwrap();
-        let mut events = vec![];
-        let mut hear = |message: UiMessage| {
-            let UiMessage::Agent(event) = message else {
-                panic!("only agents' events")
+        crate::test_support::within(async {
+            let (mut agent, server) = tokio::io::duplex(1 << 16);
+            remote_socket::write_line(&mut agent, line).await.unwrap();
+            let mut events = vec![];
+            let mut hear = |message: UiMessage| {
+                let UiMessage::Agent(event) = message else {
+                    panic!("only agents' events")
+                };
+                events.push(word(&event));
+                if let Event::Show(_, _, reply) = event {
+                    reply.answer(shown.clone());
+                }
             };
-            events.push(word(&event));
-            if let Event::Show(_, _, reply) = event {
-                reply.answer(shown.clone());
+            let serving = window.serve(server);
+            tokio::pin!(serving);
+            loop {
+                tokio::select! {
+                    () = &mut serving => break,
+                    Some(message) = told.recv() => hear(message),
+                }
             }
-        };
-        let serving = window.serve(server);
-        tokio::pin!(serving);
-        loop {
-            tokio::select! {
-                () = &mut serving => break,
-                Some(message) = told.recv() => hear(message),
+            while let Ok(message) = told.try_recv() {
+                hear(message);
             }
-        }
-        while let Ok(message) = told.try_recv() {
-            hear(message);
-        }
-        let line = remote_socket::read_line(agent).await.unwrap().unwrap();
-        (remote::read_answer(&line).unwrap(), events)
+            let line = remote_socket::read_line(agent).await.unwrap().unwrap();
+            (remote::read_answer(&line).unwrap(), events)
+        })
+        .await
     }
 
     fn send_line(file: &Path, name: &str, json: bool) -> String {
@@ -491,100 +490,109 @@ GET http://h/fail
 
     #[tokio::test]
     async fn a_bad_or_missing_ask_is_answered_with_why() {
-        let dir = TempDir::new();
-        let (window, mut ui) = window(&dir, Sent::default());
-        let (answer, events) = asked(&window, &mut ui, "hello", Ok(())).await;
-        assert!(
-            answer
-                .error
-                .unwrap()
-                .starts_with("read the ask \"hello\\n\": ")
-        );
-        assert_eq!(events, ["connected", "disconnected"]);
+        crate::test_support::within(async {
+            let dir = TempDir::new();
+            let (window, mut ui) = window(&dir, Sent::default());
+            let (answer, events) = asked(&window, &mut ui, "hello", Ok(())).await;
+            assert!(
+                answer
+                    .error
+                    .unwrap()
+                    .starts_with("read the ask \"hello\\n\": ")
+            );
+            assert_eq!(events, ["connected", "disconnected"]);
 
-        let (mut agent, server) = tokio::io::duplex(1024);
-        tokio::io::AsyncWriteExt::shutdown(&mut agent)
-            .await
-            .unwrap();
-        window.serve(server).await;
-        let line = remote_socket::read_line(agent).await.unwrap().unwrap();
-        assert_eq!(
-            remote::read_answer(&line).unwrap().error.as_deref(),
-            Some("no ask came")
-        );
+            let (mut agent, server) = tokio::io::duplex(1024);
+            tokio::io::AsyncWriteExt::shutdown(&mut agent)
+                .await
+                .unwrap();
+            window.serve(server).await;
+            let line = remote_socket::read_line(agent).await.unwrap().unwrap();
+            assert_eq!(
+                remote::read_answer(&line).unwrap().error.as_deref(),
+                Some("no ask came")
+            );
+        })
+        .await
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn the_window_listens_and_says_why_when_it_cannot() {
-        let dir = TempDir::new();
-        let file = dir.put("http/api.http", API);
-        let (window, mut ui) = window(&dir, Sent::default());
-        let unavailable = |ui: &mut mpsc::Receiver<UiMessage>| match ui.try_recv() {
-            Ok(UiMessage::Agent(Event::Note(Note::Unavailable(why)))) => why,
-            _ => panic!("not told why"),
-        };
-        listen(Err("find the user's data directory".into()), window.clone()).await;
-        assert_eq!(unavailable(&mut ui), "find the user's data directory");
-        let in_a_file = file.join("p.sock");
-        listen(Ok(in_a_file.clone()), window.clone()).await;
-        let why = unavailable(&mut ui);
-        assert!(
-            why.starts_with(&format!("listen at {}: ", in_a_file.display())),
-            "{why}"
-        );
+        crate::test_support::within(async {
+            let dir = TempDir::new();
+            let file = dir.put("http/api.http", API);
+            let (window, mut ui) = window(&dir, Sent::default());
+            let unavailable = |ui: &mut mpsc::Receiver<UiMessage>| match ui.try_recv() {
+                Ok(UiMessage::Agent(Event::Note(Note::Unavailable(why)))) => why,
+                _ => panic!("not told why"),
+            };
+            listen(Err("find the user's data directory".into()), window.clone()).await;
+            assert_eq!(unavailable(&mut ui), "find the user's data directory");
+            let in_a_file = file.join("p.sock");
+            listen(Ok(in_a_file.clone()), window.clone()).await;
+            let why = unavailable(&mut ui);
+            assert!(
+                why.starts_with(&format!("listen at {}: ", in_a_file.display())),
+                "{why}"
+            );
 
-        // Short, as a socket's path has a length limit.
-        let place = std::env::temp_dir().join(format!(
-            "rq-{}.sock",
-            &uuid::Uuid::new_v4().to_string()[..8]
-        ));
-        let listening = tokio::spawn(listen(Ok(place.clone()), window.clone()));
-        let ask = Ask::Send(Options {
-            file: file.clone(),
-            name: Some("login".into()),
-            ..Options::default()
-        });
-        let answer = loop {
-            if let Some(answer) = crate::remote_cli::ask_window(&place, &ask).await.unwrap() {
-                break answer;
+            // Short, as a socket's path has a length limit.
+            let place = std::env::temp_dir().join(format!(
+                "rq-{}.sock",
+                &uuid::Uuid::new_v4().to_string()[..8]
+            ));
+            let listening = tokio::spawn(listen(Ok(place.clone()), window.clone()));
+            let ask = Ask::Send(Options {
+                file: file.clone(),
+                name: Some("login".into()),
+                ..Options::default()
+            });
+            let answer = loop {
+                if let Some(answer) = crate::remote_cli::ask_window(&place, &ask).await.unwrap() {
+                    break answer;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(answer.exit, 0, "{answer:?}");
+            listen(Ok(place.clone()), window.clone()).await;
+            let mut why = String::new();
+            while let Ok(message) = ui.try_recv() {
+                if let UiMessage::Agent(Event::Note(Note::Unavailable(said))) = message {
+                    why = said;
+                }
             }
-            tokio::task::yield_now().await;
-        };
-        assert_eq!(answer.exit, 0, "{answer:?}");
-        listen(Ok(place.clone()), window.clone()).await;
-        let mut why = String::new();
-        while let Ok(message) = ui.try_recv() {
-            if let UiMessage::Agent(Event::Note(Note::Unavailable(said))) = message {
-                why = said;
-            }
-        }
-        assert_eq!(why, "another reqtuitui window in this directory takes them");
-        listening.abort();
-        listening.await.ok();
-        assert!(!place.exists(), "the socket goes with the window");
+            assert_eq!(why, "another reqtuitui window in this directory takes them");
+            listening.abort();
+            listening.await.ok();
+            assert!(!place.exists(), "the socket goes with the window");
+        })
+        .await
     }
 
     #[tokio::test]
     async fn a_window_that_closed_cannot_show() {
-        let dir = TempDir::new();
-        let file = dir.put("http/api.http", API);
-        let (ui, told) = mpsc::channel(100);
-        drop(told);
-        let window = Window {
-            ui,
-            root: dir.0.join("http"),
-            execute: fake(Sent::default()),
-        };
-        let (mut agent, server) = tokio::io::duplex(1 << 16);
-        remote_socket::write_line(&mut agent, &show_line(&file, "me", Pane::Request))
-            .await
-            .unwrap();
-        window.serve(server).await;
-        let line = remote_socket::read_line(agent).await.unwrap().unwrap();
-        assert_eq!(
-            remote::read_answer(&line).unwrap().error.as_deref(),
-            Some("the window closed")
-        );
+        crate::test_support::within(async {
+            let dir = TempDir::new();
+            let file = dir.put("http/api.http", API);
+            let (ui, told) = mpsc::channel(100);
+            drop(told);
+            let window = Window {
+                ui,
+                root: dir.0.join("http"),
+                execute: fake(Sent::default()),
+            };
+            let (mut agent, server) = tokio::io::duplex(1 << 16);
+            remote_socket::write_line(&mut agent, &show_line(&file, "me", Pane::Request))
+                .await
+                .unwrap();
+            window.serve(server).await;
+            let line = remote_socket::read_line(agent).await.unwrap().unwrap();
+            assert_eq!(
+                remote::read_answer(&line).unwrap().error.as_deref(),
+                Some("the window closed")
+            );
+        })
+        .await
     }
 }

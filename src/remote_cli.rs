@@ -83,9 +83,17 @@ fn print(answer: &Answer, out: &mut impl Write, err: &mut impl Write) -> u8 {
 }
 
 /// The answer of the window listening at `place` to `ask`; `None` when no window
-/// listens there.
-#[cfg(unix)]
+/// listens there, as on platforms where none can yet.
 pub async fn ask_window(place: &Path, ask: &Ask) -> Result<Option<Answer>, String> {
+    #[cfg(unix)]
+    return asked_over_socket(place, ask).await;
+    #[cfg(not(unix))]
+    return Ok(None);
+}
+
+/// [`ask_window`] over the Unix socket at `place`.
+#[cfg(unix)]
+async fn asked_over_socket(place: &Path, ask: &Ask) -> Result<Option<Answer>, String> {
     let at = || place.display().to_string();
     let Some(mut stream) = remote_socket::connect(place)
         .await
@@ -101,12 +109,6 @@ pub async fn ask_window(place: &Path, ask: &Ask) -> Result<Option<Answer>, Strin
         .map_err(|e| format!("read the answer of the window at {}: {e}", at()))?
         .ok_or("the window closed before it answered")?;
     remote::read_answer(&line).map(Some)
-}
-
-/// No window can listen on this platform yet.
-#[cfg(not(unix))]
-pub async fn ask_window(_place: &Path, _ask: &Ask) -> Result<Option<Answer>, String> {
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -224,96 +226,102 @@ mod tests {
 
         #[tokio::test]
         async fn an_ask_reaches_the_window_and_its_answer_comes_back() {
-            let dir = temp_dir();
-            let place = dir.0.join("remote/p.sock");
-            let file = dir.0.join("http/api.http");
-            std::fs::write(&file, "### me\nGET http://h/me\n").unwrap();
-            assert_eq!(
-                answer_from(
-                    &place,
-                    &Ask::Show {
-                        file: file.clone(),
-                        name: "me".into(),
-                        pane: Pane::Request
-                    }
-                )
-                .await
-                .error
-                .as_deref(),
-                Some(
-                    "no reqtuitui window is open in this directory; start one with `reqtuitui` here"
-                )
-            );
+            crate::test_support::within(async {
+                let dir = temp_dir();
+                let place = dir.0.join("remote/p.sock");
+                let file = dir.0.join("http/api.http");
+                std::fs::write(&file, "### me\nGET http://h/me\n").unwrap();
+                assert_eq!(
+                    answer_from(
+                        &place,
+                        &Ask::Show {
+                            file: file.clone(),
+                            name: "me".into(),
+                            pane: Pane::Request
+                        }
+                    )
+                    .await
+                    .error
+                    .as_deref(),
+                    Some(
+                        "no reqtuitui window is open in this directory; start one with `reqtuitui` here"
+                    )
+                );
 
-            let listener = remote_socket::listen(&place).await.unwrap().unwrap();
-            let (ui, mut told) = mpsc::channel(100);
-            let window = Window {
-                ui,
-                root: dir.0.join("http"),
-                execute: |req: crate::models::ApiRequest, _env, _jar| -> Execution {
-                    Box::pin(async move {
-                        Ok(ApiResponse {
-                            status_code: 204,
-                            headers: vec![],
-                            body: String::new(),
-                            duration_ms: 1,
-                            url: req.url,
-                            raw: None,
+                let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+                let (ui, mut told) = mpsc::channel(100);
+                let window = Window {
+                    ui,
+                    root: dir.0.join("http"),
+                    execute: |req: crate::models::ApiRequest, _env, _jar| -> Execution {
+                        Box::pin(async move {
+                            Ok(ApiResponse {
+                                status_code: 204,
+                                headers: vec![],
+                                body: String::new(),
+                                duration_ms: 1,
+                                url: req.url,
+                                raw: None,
+                            })
                         })
-                    })
-                },
-            };
-            tokio::spawn(async move {
-                let stream = listener.accept().await.unwrap();
-                window.serve(stream).await;
-            });
-            // The window shows what it is asked to.
-            tokio::spawn(async move {
-                while let Some(UiMessage::Agent(event)) = told.recv().await {
-                    if let Event::Show(_, _, reply) = event {
-                        reply.answer(Ok(()));
+                    },
+                };
+                tokio::spawn(async move {
+                    let stream = listener.accept().await.unwrap();
+                    window.serve(stream).await;
+                });
+                // The window shows what it is asked to.
+                tokio::spawn(async move {
+                    while let Some(UiMessage::Agent(event)) = told.recv().await {
+                        if let Event::Show(_, _, reply) = event {
+                            reply.answer(Ok(()));
+                        }
                     }
-                }
-            });
-            let send = Ask::Send(Options {
-                file,
-                name: Some("me".into()),
-                json: true,
-                ..Options::default()
-            });
-            let answer = answer_from(&place, &send).await;
-            assert_eq!(answer.exit, 0, "{answer:?}");
-            assert!(
-                answer.output.contains("\"status\":204"),
-                "{}",
-                answer.output
-            );
+                });
+                let send = Ask::Send(Options {
+                    file,
+                    name: Some("me".into()),
+                    json: true,
+                    ..Options::default()
+                });
+                let answer = answer_from(&place, &send).await;
+                assert_eq!(answer.exit, 0, "{answer:?}");
+                assert!(
+                    answer.output.contains("\"status\":204"),
+                    "{}",
+                    answer.output
+                );
+            })
+            .await
         }
 
         #[tokio::test]
         async fn a_window_that_hangs_up_or_answers_nonsense_is_said() {
-            let dir = temp_dir();
-            let place = dir.0.join("p.sock");
-            let listener = remote_socket::listen(&place).await.unwrap().unwrap();
-            let ask = Ask::Show {
-                file: "a".into(),
-                name: "b".into(),
-                pane: Pane::Request,
-            };
-            let (answer, _) = tokio::join!(ask_window(&place, &ask), async {
-                let mut stream = listener.accept().await.unwrap();
-                remote_socket::read_line(&mut stream).await.unwrap();
-            });
-            assert_eq!(answer, Err("the window closed before it answered".into()));
-            let (answer, _) = tokio::join!(ask_window(&place, &ask), async {
-                let mut stream = listener.accept().await.unwrap();
-                remote_socket::read_line(&mut stream).await.unwrap();
-                remote_socket::write_line(&mut stream, "nonsense")
-                    .await
-                    .unwrap();
-            });
-            let error = answer.unwrap_err();
-            assert!(error.starts_with("read the window's answer"), "{error}");
+            crate::test_support::within(async {
+                let dir = temp_dir();
+                let place = dir.0.join("p.sock");
+                let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+                let ask = Ask::Show {
+                    file: "a".into(),
+                    name: "b".into(),
+                    pane: Pane::Request,
+                };
+                let (answer, _) = tokio::join!(ask_window(&place, &ask), async {
+                    let mut stream = listener.accept().await.unwrap();
+                    remote_socket::read_line(&mut stream).await.unwrap();
+                });
+                assert_eq!(answer, Err("the window closed before it answered".into()));
+                let (answer, _) = tokio::join!(ask_window(&place, &ask), async {
+                    let mut stream = listener.accept().await.unwrap();
+                    remote_socket::read_line(&mut stream).await.unwrap();
+                    remote_socket::write_line(&mut stream, "nonsense")
+                        .await
+                        .unwrap();
+                });
+                let error = answer.unwrap_err();
+                assert!(error.starts_with("read the window's answer"), "{error}");
+            })
+            .await
         }
     }
 }
