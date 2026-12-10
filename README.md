@@ -12,6 +12,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Zen Mode:** Full-screen zoom for the Params, Headers and Body editors to focus on editing.
 - **Your own editor:** `F6` opens the params, headers or body in `$VISUAL` or `$EDITOR`. See [Editing in your own editor](#editing-in-your-own-editor).
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
+- **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
 - **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
 
@@ -371,6 +372,26 @@ With `--json`, every request sent prints one JSON object on its own line, as it 
 (shown wrapped). `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
 
 ### Smoke load in CI
+
+`reqtuitui load` sends one request of a `.http` file at a fixed rate for a fixed time, and fails when it slows down or errors:
+
+```sh
+reqtuitui load api/users.http#me --env ci --rate 50/s --duration 30s --p95 300ms --max-errors 1%
+# load me: GET https://{{host}}/me
+# 1500 scheduled at 50/s for 30s, 1500 sent, 50.0/s achieved
+# errors 0 (0.00%): 0 without an answer, 0 with status >= 400
+# latency: p50 41 ms, p90 88 ms, p95 120 ms, p99 210 ms, max 340 ms
+```
+
+- **What is sent:** as with [`send`](#sending-one-request-from-the-command-line), the requests it reads a response from (such as a login) are sent once first. Then the named request is sent with the same variables, token and cookies every time.
+- **Rate and time:** `--rate` (`50/s`, `600/m`) and `--duration` (`500ms`, `30s`, `2m`) are both required. Requests are sent on schedule whether or not earlier ones have answered, and each is timed from when it was due, so a slow server can't hide behind a queue.
+- **Errors:** a request with no answer, or an answer with status 400 or above. The first reason a request got no answer is printed to stderr.
+- **Thresholds:** `--p50`, `--p90`, `--p95`, `--p99`, `--max` bound the latency of the answered requests; `--max-errors` bounds the share of errors. Each threshold broken prints a `FAIL` line.
+- **The client's limit:** at most `--max-in-flight` requests (256 by default) wait for an answer at once. A request due while that many are waiting is skipped and counted, and the report says the client, not the server, was the limit.
+- **Output:** `--json` prints the report as one versioned JSON object, with latencies in milliseconds.
+- **Exit status:** 0 when every threshold held, 1 when one broke or a request it reads from failed, 2 when the load could not start (bad options, no such file, request or environment).
+
+#### With oha
 
 `reqtuitui export oha` prints the [oha](https://github.com/hatoo/oha) command that sends one request of a `.http` file, so a CI job can put that endpoint under a modest load and fail when it slows down or errors:
 

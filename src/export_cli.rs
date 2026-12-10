@@ -112,16 +112,23 @@ async fn start(
 
 /// What exporting a request takes: its file's name and requests, the requests it reads
 /// from, its index, and the environment.
-struct Plan {
-    name: String,
+pub(crate) struct Plan {
+    pub(crate) name: String,
     planned: Vec<(String, Result<ApiRequest, String>)>,
     before: Vec<usize>,
     target: usize,
-    env: Option<Environment>,
+    pub(crate) env: Option<Environment>,
+}
+
+impl Plan {
+    /// The request as its file writes it, before anything is filled in, if it could be read.
+    pub(crate) fn written(&self) -> Option<&ApiRequest> {
+        self.planned[self.target].1.as_ref().ok()
+    }
 }
 
 /// The plan for exporting the request `options` names, or why there can't be one.
-fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
+pub(crate) fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
     let name = options.file.display().to_string();
     let text =
         fs::read_to_string(&options.file).map_err(|e| run_cli::read_error(&options.file, e))?;
@@ -151,7 +158,7 @@ fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
 /// Sends what `plan`'s request reads from with `execute`, then fills it in: the request
 /// ready for its environment, or why it can't be, and the cookies set on the way; `None`,
 /// after reporting to `err`, when a request it reads from failed.
-async fn ready(
+pub(crate) async fn ready(
     plan: &Plan,
     execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
     err: &mut impl Write,

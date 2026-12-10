@@ -26,6 +26,8 @@ mod key_events;
 mod keymap;
 mod keys_cli;
 mod line_search;
+mod load;
+mod load_cli;
 mod models;
 mod mouse;
 mod oauth;
@@ -86,7 +88,8 @@ async fn main() -> ExitCode {
 }
 
 /// The exit status of the command `args` name, if it is one that runs without the terminal
-/// UI: `run` sends requests for CI, `send` sends one and prints its response, `import`
+/// UI: `run` sends requests for CI, `send` sends one and prints its response, `export`
+/// prints one as an oha command, `load` sends one at a fixed rate and reports, `import`
 /// imports a Postman collection into ./http, `keys` checks which keys the terminal sends.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
     let places = import_cli::Places {
@@ -97,6 +100,7 @@ async fn subcommand(args: &[String]) -> Option<ExitCode> {
         Some((first, rest)) if first == "run" => Some(run_cli::main(rest).await),
         Some((first, rest)) if first == "send" => Some(send_cli::main(rest).await),
         Some((first, rest)) if first == "export" => Some(export_cli::main(rest).await),
+        Some((first, rest)) if first == "load" => Some(load_cli::main(rest).await),
         Some((first, rest)) if first == "import" => Some(import_cli::main(rest, &places)),
         Some((first, rest)) if first == "keys" => Some(keys_cli::main(rest)),
         _ => None,
@@ -256,6 +260,10 @@ mod tests {
         );
         assert_eq!(
             subcommand(&words(&["export", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["load", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(
