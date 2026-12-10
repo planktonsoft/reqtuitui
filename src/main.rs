@@ -30,6 +30,8 @@ mod list;
 mod list_cli;
 mod load;
 mod load_cli;
+mod mcp;
+mod mcp_cli;
 mod models;
 mod mouse;
 mod oauth;
@@ -91,9 +93,10 @@ async fn main() -> ExitCode {
 
 /// The exit status of the command `args` name, if it is one that runs without the terminal
 /// UI: `run` sends requests for CI, `send` sends one and prints its response, `export`
-/// prints one as an oha command, `list` lists the requests and
-/// environments for a person or agent choosing what to send, `load` sends one at a fixed rate and reports, `import`
-/// imports a Postman collection into ./http, `keys` checks which keys the terminal sends.
+/// prints one as an oha command, `load` sends one at a fixed rate and reports, `mcp` serves
+/// `list` and `send` to a coding agent, `list` lists the requests and environments for a
+/// person or agent choosing what to send, `import` imports a Postman collection into
+/// ./http, `keys` checks which keys the terminal sends.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
     let (first, rest) = args.split_first()?;
     match first.as_str() {
@@ -101,6 +104,7 @@ async fn subcommand(args: &[String]) -> Option<ExitCode> {
         "send" => Some(send_cli::main(rest).await),
         "export" => Some(export_cli::main(rest).await),
         "load" => Some(load_cli::main(rest).await),
+        "mcp" => Some(mcp_cli::main(rest).await),
         _ => offline_subcommand(first, rest),
     }
 }
@@ -281,6 +285,10 @@ mod tests {
         );
         assert_eq!(
             subcommand(&words(&["load", "--help"])).await,
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            subcommand(&words(&["mcp", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
         assert_eq!(

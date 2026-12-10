@@ -741,7 +741,8 @@ pub type Execution = Pin<Box<dyn Future<Output = Result<ApiResponse, String>> + 
 /// Runs requests with `http`, for [`run_worker`].
 pub fn http_executor(
     http: Arc<HttpManager>,
-) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static {
+) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + Sync + 'static
+{
     move |req, env, jar| {
         let http = Arc::clone(&http);
         Box::pin(async move {

@@ -393,6 +393,30 @@ Each request shows its name (what goes after `#` in `send`, `export` and `load`)
 
 With `--json`, the list is one object: `{"version":1,"files":[{"file":…,"requests":[{"name":…,"method":…,"url":…,"reads":[…],"needs":[…]}]}],"environments":[{"folder":…,"environments":[{"name":…,"variables":[{"name":…,"private":true}]}]}]}`. A request or env file that can't be read is listed with an `error` in its place. A later version only adds fields. `list` exits 0 when everything was read, 1 when a request or env file couldn't be, and 2 when a path doesn't exist.
 
+### Tools for coding agents (MCP)
+
+`reqtuitui mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout, so a coding agent calls reqtuitui's commands as tools instead of parsing what they print. Start it in the project; it reads `./http` like the app.
+
+| Tool | Arguments | Answers |
+|---|---|---|
+| `list_requests` | `paths` (default `["http"]`) | what [`reqtuitui list --json`](#listing-requests-and-environments) prints |
+| `list_environments` | `paths` (default `["http"]`) | only its environments: names and variable names, never values |
+| `send_request` | `file`, `name`, `env` | `{"sent": [...]}`, the objects [`reqtuitui send --json`](#sending-one-request-from-the-command-line) prints, the requests it reads from first |
+
+The two lists only read files. `send_request` reaches the network with the environment's secrets, so it is marked as neither read-only nor closed-world, and clients that honour those hints (Claude Code does) ask you before each call. What stops a tool (no such file, request or environment, wrong arguments) comes back as a tool error with its cause. Nothing but the protocol goes to stdout.
+
+Add it to Claude Code, for the project you are in:
+
+```sh
+claude mcp add reqtuitui -- reqtuitui mcp
+```
+
+Other clients take the same command in their MCP config, for example `.cursor/mcp.json` or `.vscode/mcp.json`:
+
+```json
+{"mcpServers": {"reqtuitui": {"command": "reqtuitui", "args": ["mcp"]}}}
+```
+
 ### Smoke load in CI
 
 `reqtuitui load` sends one request of a `.http` file at a fixed rate for a fixed time, and fails when it slows down or errors:
