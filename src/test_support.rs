@@ -26,6 +26,14 @@ pub fn unlocked<T, E: Display>(open: impl Fn() -> Result<T, E>) -> Result<T, E> 
     }
 }
 
+/// What `work` comes to, failing the test if it takes over 10 s: a test of a socket that
+/// waits on an answer that never comes then fails instead of hanging.
+pub async fn within<F: std::future::Future>(work: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(10), work)
+        .await
+        .expect("finished within 10 s")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

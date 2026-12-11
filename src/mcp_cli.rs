@@ -2,6 +2,7 @@
 //! answering each call with what `reqtuitui list --json` or `reqtuitui send --json` prints.
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -21,6 +22,9 @@ use crate::list;
 use crate::list_cli;
 use crate::mcp::{self, Call};
 use crate::models::{ApiRequest, Environment};
+use crate::remote;
+use crate::remote_cli;
+use crate::send::Options;
 use crate::send_cli;
 use crate::shell::{self, Execution};
 
@@ -53,10 +57,14 @@ fn exit_code(served: Result<(), Box<dyn Error>>) -> ExitCode {
     }
 }
 
-/// Serves the tools on stdin and stdout, sending over the network, until the client leaves.
+/// Serves the tools on stdin and stdout until the client leaves, sending through the window
+/// open in this directory when there is one, else over the network.
 async fn serve_stdio() -> Result<(), Box<dyn Error>> {
     let execute = shell::http_executor(Arc::new(HttpManager::new()?));
-    serve(Server { execute }, tokio::io::stdin(), tokio::io::stdout()).await
+    // With no place to look for a window, every send goes over the network.
+    let window = remote_cli::here().ok();
+    let server = Server { execute, window };
+    serve(server, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 /// Serves `server` on `input` and `output` until the client leaves.
@@ -87,9 +95,11 @@ impl<E> Executor for E where
 {
 }
 
-/// The MCP server: sends with `execute`.
+/// The MCP server: sends through the window listening at `window` while one does, so the
+/// person there sees it, else with `execute`.
 struct Server<E> {
     execute: E,
+    window: Option<PathBuf>,
 }
 
 impl<E: Executor> ServerHandler for Server<E> {
@@ -127,14 +137,24 @@ impl<E: Executor> Server<E> {
         match call {
             Call::ListRequests(paths) => listed(paths),
             Call::ListEnvironments(paths) => listed(paths).map(mcp::environments),
-            Call::SendRequest(options) => {
-                let mut out = vec![];
-                send_cli::start(&options, &self.execute, &mut out)
-                    .await
-                    .map_err(|e| errors::chain(e.as_ref()))?;
-                mcp::sent(&String::from_utf8_lossy(&out))
+            Call::SendRequest(options) => mcp::sent(&self.sent(options).await?),
+        }
+    }
+
+    /// What `send --json` prints for `options`: sent through the window if one is open,
+    /// else with `execute`.
+    async fn sent(&self, options: Options) -> Result<String, String> {
+        if let Some(place) = &self.window {
+            let ask = remote::Ask::Send(options.clone());
+            if let Some(answer) = remote_cli::ask_window(place, &ask).await? {
+                return answer.error.map_or(Ok(answer.output), Err);
             }
         }
+        let mut out = vec![];
+        send_cli::start(&options, &self.execute, &mut out)
+            .await
+            .map_err(|e| errors::chain(e.as_ref()))?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 }
 
@@ -182,7 +202,7 @@ mod tests {
     type Sent = Arc<Mutex<Vec<String>>>;
 
     /// Answers every request with a token, naming the environment it was sent with.
-    fn fake(sent: Sent) -> impl Executor {
+    fn fake(sent: Sent) -> impl Executor + Clone {
         move |req: ApiRequest, env: Option<Environment>, _jar| -> Execution {
             let env = env.map_or("-".into(), |e| e.name);
             sent.lock()
@@ -276,11 +296,17 @@ mod tests {
     impl Client {
         /// Starts a server sending with `execute` and does the protocol's handshake.
         async fn start(execute: impl Executor) -> Self {
+            Self::start_with(execute, None).await
+        }
+
+        /// Starts a server sending through the window at `window` while one listens there,
+        /// else with `execute`, and does the protocol's handshake.
+        async fn start_with(execute: impl Executor, window: Option<PathBuf>) -> Self {
             let (to_server, server_in) = tokio::io::duplex(1 << 16);
             let (server_out, from_server) = tokio::io::duplex(1 << 16);
             // The serve error isn't Send; a failed serve shows as the answers never coming.
             tokio::spawn(async move {
-                serve(Server { execute }, server_in, server_out)
+                serve(Server { execute, window }, server_in, server_out)
                     .await
                     .map_err(|e| format!("serve: {e}"))
             });
@@ -429,6 +455,61 @@ mod tests {
         assert_eq!(objects[1]["version"], 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_request_goes_through_the_window_while_one_is_open() {
+        use crate::remote_serve::Window;
+        use crate::remote_socket;
+        let dir = TempDir::new(&[
+            ("api.http", API),
+            ("http-client.env.json", r#"{"dev": {"base": "v1"}}"#),
+        ]);
+        let place = PathBuf::from(dir.path("remote/p.sock"));
+        let (by_window, directly) = (Sent::default(), Sent::default());
+        let mut client = Client::start_with(fake(directly.clone()), Some(place.clone())).await;
+        let me = json!({"file": dir.path("api.http"), "name": "me", "env": "dev"});
+        assert_eq!(
+            client.call("send_request", me.clone()).await["isError"],
+            false
+        );
+        assert_eq!(directly.lock().unwrap().len(), 2, "no window yet");
+
+        let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+        let (ui, mut told) = tokio::sync::mpsc::channel(100);
+        let window = Window {
+            ui,
+            root: PathBuf::from(dir.path("")),
+            execute: fake(by_window.clone()),
+        };
+        tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            window.serve(stream).await;
+        });
+        tokio::spawn(async move { while told.recv().await.is_some() {} });
+        let answer = client.call("send_request", me).await;
+        assert_eq!(answer["isError"], false, "{answer}");
+        assert_eq!(answer["structuredContent"]["sent"][1]["name"], "me");
+        assert_eq!(by_window.lock().unwrap().len(), 2);
+        assert_eq!(
+            directly.lock().unwrap().len(),
+            2,
+            "sent by the window alone"
+        );
+
+        let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+        tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            remote_socket::read_line(&mut stream).await.unwrap();
+            let refused = crate::remote::Answer::failed("the window is busy".into());
+            let line = crate::remote::answer_line(&refused);
+            remote_socket::write_line(&mut stream, &line).await.unwrap();
+        });
+        let nobody = json!({"file": dir.path("api.http"), "name": "nobody"});
+        let answer = client.call("send_request", nobody).await;
+        assert_eq!(answer["isError"], true);
+        assert_eq!(answer["content"][0]["text"], "the window is busy");
+    }
+
     #[tokio::test]
     async fn what_stops_a_tool_is_a_tool_error_with_its_cause() {
         let dir = TempDir::new(&[("api.http", API)]);
@@ -477,6 +558,7 @@ mod tests {
         let served = serve(
             Server {
                 execute: fake(Sent::default()),
+                window: None,
             },
             server_in,
             server_out,

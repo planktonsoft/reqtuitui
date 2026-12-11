@@ -24,8 +24,9 @@ usage: reqtuitui mcp
 
 Runs a Model Context Protocol server on stdin and stdout for a coding agent, in the
 project it is started in. Its tools: list_requests and list_environments (as `reqtuitui
-list --json`), and send_request (as `reqtuitui send --json`). Add it to an agent as the
-command `reqtuitui mcp`; it prints nothing but the protocol.
+list --json`), and send_request (as `reqtuitui send --json`), which sends through the
+reqtuitui window open in the same directory, if any, so you watch it there. Add it to an
+agent as the command `reqtuitui mcp`; it prints nothing but the protocol.
 
 options:
   -h, --help  show this help";

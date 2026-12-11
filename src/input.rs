@@ -32,6 +32,7 @@ use crate::models::{
 };
 use crate::mouse::{self, Do, Gesture, Mouse, Target};
 use crate::query;
+use crate::remote::{self, Pane};
 use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::save_name;
 use crate::save_response::{self, Event as SaveEvent, SaveForm, Stage};
@@ -2033,7 +2034,110 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
             handlers_ran(app, id, outcome);
             vec![]
         }
+        UiMessage::Agent(event) => agent_event(app, event),
     }
+}
+
+// --- Agents ---
+
+/// Applies `event`, something an agent did through the window ([`crate::remote`]).
+///
+/// The rule: the window moves to the request an agent shows or sends, unless the user is
+/// busy there, with a popup, a search or a zoomed editor open or with edits to the selected
+/// request not yet put in it; asked only to show, the agent is told why not. A request sent
+/// for an agent is shown as if sent from the window, if the window has it under that name.
+fn agent_event(app: &mut App, event: remote::Event) -> Vec<Effect> {
+    use remote::Event;
+    match event {
+        Event::Note(note) => {
+            if let Some(said) = remote::note(&mut app.agents, note) {
+                set_status(app, said);
+            }
+            vec![]
+        }
+        Event::Show(at, pane, reply) => {
+            reply.answer(show_for_agent(app, &at, pane));
+            vec![]
+        }
+        Event::Started(at) => {
+            started_for_agent(app, &at);
+            vec![]
+        }
+        Event::Completed(at, result) => match window_request(app, &at) {
+            Some(id) => request_completed(app, id, result),
+            None => vec![],
+        },
+    }
+}
+
+/// Marks the request at `at` as sending, if the window has it, moving there if the user is
+/// not busy.
+fn started_for_agent(app: &mut App, at: &remote::Located) {
+    if let Some(id) = window_request(app, at) {
+        // Busy, the window stays; the response waits under its request.
+        show_for_agent(app, at, Pane::Request).ok();
+        request_started(app, id);
+    }
+}
+
+/// The window's id of the request at `at`, if the window has a request there by that name:
+/// a file changed since the window read it may hold another request at that place.
+fn window_request(app: &App, at: &remote::Located) -> Option<String> {
+    let id = at.id();
+    let (_, request) = history::find(&app.root_collection, &id)?;
+    (request.name == at.name).then_some(id)
+}
+
+/// Moves the window to the request at `at` and shows it in `pane`, or says why not.
+fn show_for_agent(app: &mut App, at: &remote::Located, pane: Pane) -> Result<(), String> {
+    let id = window_request(app, at).ok_or_else(|| {
+        format!(
+            "the window has no request {:?} in {}; restart it to read the file again",
+            at.name, at.file
+        )
+    })?;
+    if let Some(busy) = busy(app) {
+        return Err(format!("the window is busy: {busy}"));
+    }
+    let folders = remote::folders_to(&app.root_collection.items, &id).unwrap_or_default();
+    app.expanded_folders.extend(folders);
+    select_node(app, &id);
+    app.focus = match pane {
+        Pane::Sidebar => Focus::Sidebar,
+        Pane::Request => Focus::UrlBar,
+        Pane::Response => Focus::Response,
+    };
+    Ok(())
+}
+
+/// What the user is doing that moving the window would get in the way of, if anything.
+fn busy(app: &App) -> Option<&'static str> {
+    if POPUPS.iter().any(|(is_open, ..)| is_open(app)) {
+        Some("a popup or search is open")
+    } else if app.zoom_editor_open {
+        Some("an editor is zoomed")
+    } else if unsaved_edits(app) {
+        Some("the selected request has edits not yet put in it")
+    } else {
+        None
+    }
+}
+
+/// Whether the editors hold text the selected request does not, which moving away would
+/// drop.
+fn unsaved_edits(app: &App) -> bool {
+    let Some(request) = selected_request(app) else {
+        return false;
+    };
+    let kept = |r: &ApiRequest| {
+        (
+            r.url.clone(),
+            r.headers.clone(),
+            r.body.content.clone().unwrap_or_default(),
+        )
+    };
+    let editors = with_editor_text(app, request.clone()).map(|r| kept(&r));
+    editors != Ok(kept(&request))
 }
 
 /// Applies `outcome`, what request `id`'s response handlers did, to the app: their changes
@@ -4362,6 +4466,226 @@ mod tests {
 
         assert!(on_ui_message(&mut app, UiMessage::RequestStarted("r2".into())).is_empty());
         assert!(app.loading_requests.contains("r1") && app.loading_requests.contains("r2"));
+    }
+
+    // --- Agents ---
+
+    /// A file `a.http` with `login` and `me`, and `sub/b.http` with `list`, all folded.
+    fn agent_app() -> App<'static> {
+        let req = |id: &str, name: &str| {
+            CollectionItem::Request(request(id, name, HttpMethod::GET, BodyType::None))
+        };
+        let folder = |id: &str, items| {
+            CollectionItem::Folder(Folder {
+                id: id.into(),
+                name: id.into(),
+                items,
+            })
+        };
+        let root = Collection {
+            id: "root".into(),
+            name: "Root".into(),
+            description: None,
+            items: vec![
+                folder(
+                    "a.http",
+                    vec![req("a.http#0", "login"), req("a.http#1", "me")],
+                ),
+                folder(
+                    "sub/",
+                    vec![folder("sub/b.http", vec![req("sub/b.http#0", "list")])],
+                ),
+            ],
+        };
+        let mut app = App::new(root, vec![]);
+        app.status_message = None;
+        app
+    }
+
+    fn at(file: &str, index: usize, name: &str) -> remote::Located {
+        remote::Located {
+            file: file.into(),
+            index,
+            name: name.into(),
+        }
+    }
+
+    fn agent(app: &mut App, event: remote::Event) -> Vec<Effect> {
+        on_ui_message(app, UiMessage::Agent(event))
+    }
+
+    /// The window's answer to showing `at` in `pane`.
+    fn shown(app: &mut App, at: remote::Located, pane: Pane) -> Result<(), String> {
+        let (reply, mut answer) = remote::Reply::channel();
+        assert!(agent(app, remote::Event::Show(at, pane, reply)).is_empty());
+        answer.try_recv().expect("answered at once")
+    }
+
+    #[test]
+    fn an_agents_note_goes_to_the_status_bar_and_trouble_to_the_status_line() {
+        let mut app = agent_app();
+        let note = |note| remote::Event::Note(note);
+        agent(&mut app, note(remote::Note::Connected));
+        agent(&mut app, note(remote::Note::Asked("send a.http#me".into())));
+        assert_eq!(app.agents.connected, 1);
+        assert_eq!(app.agents.last.as_deref(), Some("send a.http#me"));
+        assert!(app.status_message.is_none());
+        agent(
+            &mut app,
+            note(remote::Note::Unavailable("address in use".into())),
+        );
+        assert_eq!(
+            status(&app),
+            "🤖 agents can't reach this window: address in use"
+        );
+    }
+
+    #[test]
+    fn showing_opens_the_folders_on_the_way_and_focuses_the_pane() {
+        let mut app = agent_app();
+        assert_eq!(
+            shown(&mut app, at("sub/b.http", 0, "list"), Pane::Response),
+            Ok(())
+        );
+        assert!(app.expanded_folders.contains("sub/"));
+        assert!(app.expanded_folders.contains("sub/b.http"));
+        assert_eq!(app.active_request_id.as_deref(), Some("sub/b.http#0"));
+        assert_eq!(app.focus, Focus::Response);
+        assert_eq!(
+            shown(&mut app, at("a.http", 1, "me"), Pane::Request),
+            Ok(())
+        );
+        assert_eq!(app.active_request_id.as_deref(), Some("a.http#1"));
+        assert_eq!(app.focus, Focus::UrlBar);
+        assert_eq!(
+            shown(&mut app, at("a.http", 0, "login"), Pane::Sidebar),
+            Ok(())
+        );
+        assert_eq!(selected_request(&app).unwrap().name, "login");
+        assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn a_request_the_window_has_not_got_by_that_name_is_not_shown() {
+        let mut app = agent_app();
+        let moved =
+            "the window has no request \"logout\" in a.http; restart it to read the file again";
+        assert_eq!(
+            shown(&mut app, at("a.http", 1, "logout"), Pane::Request),
+            Err(moved.into())
+        );
+        let gone = "the window has no request \"me\" in a.http; restart it to read the file again";
+        assert_eq!(
+            shown(&mut app, at("a.http", 5, "me"), Pane::Request),
+            Err(gone.into())
+        );
+        assert!(app.expanded_folders.is_empty());
+    }
+
+    #[test]
+    fn the_window_stays_where_the_user_is_busy() {
+        let busy = |prepare: fn(&mut App)| {
+            let mut app = agent_app();
+            shown(&mut app, at("a.http", 0, "login"), Pane::Request).unwrap();
+            prepare(&mut app);
+            let answer = shown(&mut app, at("a.http", 1, "me"), Pane::Response);
+            assert_eq!(app.active_request_id.as_deref(), Some("a.http#0"));
+            answer.unwrap_err()
+        };
+        assert_eq!(
+            busy(|app| app.help = Some(HelpView {
+                layers: vec![],
+                scroll: 0
+            })),
+            "the window is busy: a popup or search is open"
+        );
+        assert_eq!(
+            busy(|app| app.zoom_editor_open = true),
+            "the window is busy: an editor is zoomed"
+        );
+        let edits = "the window is busy: the selected request has edits not yet put in it";
+        assert_eq!(busy(|app| type_text(app, "x")), edits);
+        assert_eq!(
+            busy(|app| app.headers_input = TextArea::new(vec!["X-A: 1".into()])),
+            edits
+        );
+        assert_eq!(
+            busy(|app| app.headers_input = TextArea::new(vec!["no colon".into()])),
+            edits
+        );
+        assert_eq!(
+            busy(|app| app.body_input = TextArea::new(vec!["{\"a\": 1}".into()])),
+            edits
+        );
+    }
+
+    #[test]
+    fn edits_put_in_the_request_or_a_folder_selected_are_not_in_the_way() {
+        let mut app = agent_app();
+        shown(&mut app, at("a.http", 0, "login"), Pane::Request).unwrap();
+        type_text(&mut app, "/x");
+        commit_url(&mut app);
+        assert_eq!(
+            shown(&mut app, at("a.http", 1, "me"), Pane::Request),
+            Ok(())
+        );
+        app.selected_node_idx = 0;
+        app.sync_ui_to_selected_node();
+        assert!(selected_request(&app).is_none());
+        assert_eq!(
+            shown(&mut app, at("a.http", 1, "me"), Pane::Request),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_request_sent_for_an_agent_shows_as_if_sent_from_the_window() {
+        let mut app = agent_app();
+        assert!(agent(&mut app, remote::Event::Started(at("a.http", 1, "me"))).is_empty());
+        assert_eq!(app.active_request_id.as_deref(), Some("a.http#1"));
+        assert!(app.is_loading && app.loading_requests.contains("a.http#1"));
+        let effects = agent(
+            &mut app,
+            remote::Event::Completed(at("a.http", 1, "me"), Ok(response("ok", &[]))),
+        );
+        assert!(matches!(only(effects).io, Io::RecordHistory(..)));
+        assert_eq!(app.active_response.as_ref().unwrap().body, "ok");
+        assert!(!app.is_loading);
+    }
+
+    #[test]
+    fn a_request_sent_while_the_user_is_busy_is_stored_without_moving() {
+        let mut app = agent_app();
+        app.help = Some(HelpView {
+            layers: vec![],
+            scroll: 0,
+        });
+        agent(
+            &mut app,
+            remote::Event::Started(at("sub/b.http", 0, "list")),
+        );
+        assert!(app.loading_requests.contains("sub/b.http#0"));
+        assert!(app.expanded_folders.is_empty());
+        agent(
+            &mut app,
+            remote::Event::Completed(at("sub/b.http", 0, "list"), Ok(response("bg", &[]))),
+        );
+        assert_eq!(app.responses["sub/b.http#0"].body, "bg");
+    }
+
+    #[test]
+    fn a_request_sent_that_the_window_has_not_got_is_left_out() {
+        let mut app = agent_app();
+        let elsewhere = at("../fixtures/x.http", 0, "list");
+        assert!(agent(&mut app, remote::Event::Started(elsewhere.clone())).is_empty());
+        let effects = agent(
+            &mut app,
+            remote::Event::Completed(elsewhere, Ok(response("x", &[]))),
+        );
+        assert!(effects.is_empty());
+        assert!(app.loading_requests.is_empty() && app.responses.is_empty());
+        agent(&mut app, remote::Event::Started(at("a.http", 1, "renamed")));
+        assert!(app.loading_requests.is_empty());
     }
 
     #[test]

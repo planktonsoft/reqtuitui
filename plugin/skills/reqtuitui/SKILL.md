@@ -61,7 +61,10 @@ reqtuitui keeps HTTP requests as plain `.http` files (the JetBrains HTTP Client 
    | Check a whole file or folder passes, as in CI | `reqtuitui run http --env dev` |
    | Put one endpoint under a steady load with thresholds | `reqtuitui load http/api.http#me --env dev --rate 20/s --duration 10s --p95 300ms` |
    | Hand one request to the `oha` load tester | `reqtuitui export oha http/api.http#me --env dev` |
+   | Send while the user watches it in their open reqtuitui window | `reqtuitui remote send http/api.http#me --env dev --json` |
    | Call these as tools instead of a shell | `reqtuitui mcp` (an MCP server on stdio) |
+
+   `remote send` takes `send`'s options and prints and exits as `send` does, while the user's open window shows each request and response. It exits 2 when no window is open in this directory; use `send` then. `reqtuitui mcp` sends through an open window by itself.
 
    The text after `#` is the request's `###` name. `send`, `load` and `export` first send the requests the named one reads a response from (here `login`), and nothing else. Prefer `--json` whenever you read the output yourself; [the output reference](output.md) has every JSON shape and exit code. Done when the exit status is 0, or you have read why it isn't from the failing request's `error`, status or tests.
 
