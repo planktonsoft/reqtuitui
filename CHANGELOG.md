@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
 ### Added
 - An open window can be driven by a coding agent from the same directory while you watch (#122). `reqtuitui remote send <file>#<name>` sends as `reqtuitui send` does, with its options, output and exit status, and the window moves to each request sent and shows its response; `remote select` and `remote show [--response]` move the window to a request. The status bar shows what the agent asked. The window doesn't move while you are busy in it. It listens on a Unix socket only your user can open, never on the network; not yet on Windows. `reqtuitui mcp`'s `send_request` sends through the window when one is open.
 - An agent skill for coding agents, `plugin/skills/reqtuitui` (#121): how to write `.http` requests reqtuitui reads (variables, env files, request variables, handlers, auth), which command to run for what, and the exit codes and JSON each prints. Installable in Claude Code from this repository as a plugin marketplace; other agents read the same files. A test checks every example in it against the app: each request reads, each command runs and passes against a fake server, and the documented JSON has the fields the commands print.
