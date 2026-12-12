@@ -63,6 +63,8 @@ mod user_keys;
 mod variables;
 mod vim;
 mod vim_edit;
+#[cfg(windows)]
+mod windows;
 mod workspace;
 mod workspace_dir;
 
@@ -197,7 +199,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// Has the window listen for agents driving it from outside (`reqtuitui remote`), telling
 /// it on `ui` what they ask and send with `execute`. A window that can't listen still
 /// works, and its status line says why agents can't reach it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn listen_for_agents(ui: mpsc::Sender<UiMessage>, execute: impl remote_serve::Executor) {
     let project = std::env::current_dir()
         .and_then(|dir| dir.canonicalize())
@@ -212,7 +214,7 @@ fn listen_for_agents(ui: mpsc::Sender<UiMessage>, execute: impl remote_serve::Ex
 }
 
 /// No window listens for agents on this platform yet.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn listen_for_agents(_ui: mpsc::Sender<UiMessage>, _execute: impl remote_serve::Executor) {}
 
 /// The input modes as they are now: the mouse can be turned on and off while the app runs,

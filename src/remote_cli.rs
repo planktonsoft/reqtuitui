@@ -40,11 +40,16 @@ pub fn here() -> Result<PathBuf, String> {
     place_for(&project)
 }
 
-/// Where the window open in `project`, a canonical path, listens.
+/// Where the window open in `project`, a canonical path, listens: a socket in the user's
+/// data directory.
+#[cfg(not(windows))]
 pub fn place_for(project: &Path) -> Result<PathBuf, String> {
     let data = dirs::data_dir().ok_or("find the user's data directory")?;
     Ok(remote_socket::place(&data, project))
 }
+
+#[cfg(windows)]
+pub use crate::windows::pipe::place_for;
 
 /// The answer of the window at `place` to `ask`, or why there is none. Paths go as given:
 /// the window was started in this same directory, so reads them as `send` here would.
@@ -85,14 +90,14 @@ fn print(answer: &Answer, out: &mut impl Write, err: &mut impl Write) -> u8 {
 /// The answer of the window listening at `place` to `ask`; `None` when no window
 /// listens there, as on platforms where none can yet.
 pub async fn ask_window(place: &Path, ask: &Ask) -> Result<Option<Answer>, String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     return asked_over_socket(place, ask).await;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     return Ok(None);
 }
 
-/// [`ask_window`] over the Unix socket at `place`.
-#[cfg(unix)]
+/// [`ask_window`] over the socket or pipe at `place`.
+#[cfg(any(unix, windows))]
 async fn asked_over_socket(place: &Path, ask: &Ask) -> Result<Option<Answer>, String> {
     let at = || place.display().to_string();
     let Some(mut stream) = remote_socket::connect(place)
@@ -193,14 +198,16 @@ mod tests {
     fn the_window_here_is_named_for_this_directory() {
         let place = here().unwrap();
         let project = std::env::current_dir().unwrap().canonicalize().unwrap();
-        assert_eq!(
-            place,
-            remote_socket::place(&dirs::data_dir().unwrap(), &project)
-        );
+        #[cfg(not(windows))]
+        let expected = remote_socket::place(&dirs::data_dir().unwrap(), &project);
+        #[cfg(windows)]
+        let expected =
+            remote_socket::pipe_name(&crate::windows::security::current_user().unwrap(), &project);
+        assert_eq!(place, expected);
     }
 
-    #[cfg(unix)]
-    mod unix {
+    #[cfg(any(unix, windows))]
+    mod connected {
         use super::*;
         use crate::app::UiMessage;
         use crate::models::ApiResponse;
@@ -228,7 +235,7 @@ mod tests {
         async fn an_ask_reaches_the_window_and_its_answer_comes_back() {
             crate::test_support::within(async {
                 let dir = temp_dir();
-                let place = dir.0.join("remote/p.sock");
+                let place = crate::test_support::agent_place(&dir.0.join("remote"));
                 let file = dir.0.join("http/api.http");
                 std::fs::write(&file, "### me\nGET http://h/me\n").unwrap();
                 assert_eq!(
@@ -248,7 +255,7 @@ mod tests {
                     )
                 );
 
-                let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+                let mut listener = remote_socket::listen(&place).await.unwrap().unwrap();
                 let (ui, mut told) = mpsc::channel(100);
                 let window = Window {
                     ui,
@@ -299,8 +306,8 @@ mod tests {
         async fn a_window_that_hangs_up_or_answers_nonsense_is_said() {
             crate::test_support::within(async {
                 let dir = temp_dir();
-                let place = dir.0.join("p.sock");
-                let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+                let place = crate::test_support::agent_place(&dir.0);
+                let mut listener = remote_socket::listen(&place).await.unwrap().unwrap();
                 let ask = Ask::Show {
                     file: "a".into(),
                     name: "b".into(),

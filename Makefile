@@ -16,7 +16,7 @@ cov:
 
 crap:
 	cargo llvm-cov --workspace --lcov --output-path lcov.info
-	cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above
+	cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above --exclude 'src/windows/**'
 
 mutants:
 	cargo mutants --profile mutants

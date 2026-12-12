@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(objects[1]["version"], 1);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn send_request_goes_through_the_window_while_one_is_open() {
         use crate::remote_serve::Window;
@@ -464,7 +464,7 @@ mod tests {
             ("api.http", API),
             ("http-client.env.json", r#"{"dev": {"base": "v1"}}"#),
         ]);
-        let place = PathBuf::from(dir.path("remote/p.sock"));
+        let place = crate::test_support::agent_place(&PathBuf::from(dir.path("remote")));
         let (by_window, directly) = (Sent::default(), Sent::default());
         let mut client = Client::start_with(fake(directly.clone()), Some(place.clone())).await;
         let me = json!({"file": dir.path("api.http"), "name": "me", "env": "dev"});
@@ -474,7 +474,7 @@ mod tests {
         );
         assert_eq!(directly.lock().unwrap().len(), 2, "no window yet");
 
-        let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+        let mut listener = remote_socket::listen(&place).await.unwrap().unwrap();
         let (ui, mut told) = tokio::sync::mpsc::channel(100);
         let window = Window {
             ui,
@@ -496,7 +496,7 @@ mod tests {
             "sent by the window alone"
         );
 
-        let listener = remote_socket::listen(&place).await.unwrap().unwrap();
+        let mut listener = remote_socket::listen(&place).await.unwrap().unwrap();
         tokio::spawn(async move {
             let mut stream = listener.accept().await.unwrap();
             remote_socket::read_line(&mut stream).await.unwrap();

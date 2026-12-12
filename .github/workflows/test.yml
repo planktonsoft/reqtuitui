@@ -57,16 +57,16 @@ jobs:
       run: cargo llvm-cov --workspace --lcov --output-path lcov.info
 
     - name: CRAP Score Report
-      run: cargo crap --workspace --lcov lcov.info --threshold 8 --format markdown >> $GITHUB_STEP_SUMMARY
+      run: cargo crap --workspace --lcov lcov.info --threshold 8 --exclude 'src/windows/**' --format markdown >> $GITHUB_STEP_SUMMARY
 
-    # Same gate as `make crap` and the pre-commit hook.
+    # Same gate as `make crap` and the pre-commit hook. src/windows is not compiled here;
+    # the windows job measures it.
     - name: CRAP Gate
-      run: cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above
+      run: cargo crap --workspace --lcov lcov.info --threshold 8 --fail-above --exclude 'src/windows/**'
 
-  # The whole suite where Windows users run it, so a change that breaks Windows fails here
-  # before it merges. Coverage and the CRAP gate stay on Linux. No clippy here yet: the
-  # remote-control code is Unix-only until the Windows pipe lands, so on Windows it is all
-  # dead code; that change adds the Windows lint with it.
+  # The pipe agents reach a window through (src/windows, src/remote_socket.rs) and the
+  # rest of the crate built and tested where they run. The CRAP gate here covers
+  # src/windows alone, the code Linux never compiles; the test job gates the rest.
   windows:
     runs-on: windows-latest
 
@@ -75,11 +75,26 @@ jobs:
 
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, llvm-tools-preview
 
     - name: Rust Cache
       uses: Swatinem/rust-cache@v2
       with:
         shared-key: windows
 
-    - name: Run tests
-      run: cargo test
+    - name: Lint
+      run: cargo clippy --all-targets --all-features -- -D warnings
+
+    - name: Install cargo-llvm-cov and cargo-crap
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-llvm-cov,cargo-crap
+
+    - name: Run tests & Generate coverage
+      run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+
+    - name: CRAP Gate (Windows-only code)
+      # Every top-level file excluded leaves src/windows: if its coverage were not matched,
+      # its functions would count as untested and fail the gate, not pass it.
+      run: cargo crap --workspace --exclude 'src/*.rs' --lcov lcov.info --threshold 8 --fail-above

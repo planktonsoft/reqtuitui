@@ -1,7 +1,10 @@
 # main.rs is only wiring: it opens the terminal, spawns the worker and reads keys, so tests
 # cannot run it. Its logic lives in `shell::start`, `errors::exit_code` and the modules it
 # calls, which are tested; mutating main.rs only reports mutants no test can reach.
-exclude_globs = ["src/main.rs"]
+#
+# The Windows-only code (src/windows) is never compiled on Linux, where mutants run, so every mutant
+# in them would "survive"; the Windows CI job runs their tests instead.
+exclude_globs = ["src/main.rs", "src/windows/**"]
 
 # A machine busy with other builds slows the tests several-fold, and the default timeout,
 # measured on an idle baseline, then reports surviving mutants as timeouts.

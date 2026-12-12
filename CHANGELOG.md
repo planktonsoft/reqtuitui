@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Agents drive an open window on Windows too (#128), over a named pipe only your user can open and that other machines can't reach. The pipe is named for your user's SID and the project, and `reqtuitui remote` and `reqtuitui mcp` check that the pipe is served by your own user before they send anything.
+
 ### Fixed
 - On Windows, `reqtuitui run` and `reqtuitui list` print the paths of a folder's files with `\` throughout, instead of mixing in `/` (`api\a/c.http`).
 - On Windows, a request to a port nothing listens on now gets the "nothing is listening at that host and port" hint too. The hint used to look for Unix's error wording; it now looks at the kind of error.

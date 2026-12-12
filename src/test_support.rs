@@ -34,6 +34,18 @@ pub async fn within<F: std::future::Future>(work: F) -> F::Output {
         .expect("finished within 10 s")
 }
 
+/// A place for a test's window to listen, of its own: a socket in `folder` on Unix, a pipe
+/// with a fresh name on Windows, where pipes live in one namespace and not in a folder.
+pub fn agent_place(folder: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    return {
+        let _ = folder;
+        format!(r"\\.\pipe\reqtuitui-test-{}", uuid::Uuid::new_v4()).into()
+    };
+    #[cfg(not(windows))]
+    return folder.join("p.sock");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -422,7 +422,7 @@ While a reqtuitui window is open in the same directory, `send_request` sends thr
 
 ### Letting an agent drive the open window
 
-An open reqtuitui window listens for agents run from the same directory, so a coding agent can send a request while you watch it go out and come back in the window. Only your own user on the same machine can reach it: it listens on a Unix socket in a folder of your data directory (`~/.local/share/reqtuitui/remote` on Linux) that only you can open, and nothing listens on the network.
+An open reqtuitui window listens for agents run from the same directory, so a coding agent can send a request while you watch it go out and come back in the window. Only your own user on the same machine can reach it, and nothing listens on the network. On Linux and macOS it listens on a Unix socket in a folder of your data directory (`~/.local/share/reqtuitui/remote` on Linux) that only you can open. On Windows it listens on a named pipe that only your user can open and that other machines can't reach; as every user's pipes share one namespace, the pipe's name holds your user's SID, and an agent checks that the pipe is served by your own user before it sends anything.
 
 ```sh
 reqtuitui remote send http/api.http#me --env dev --json   # as `reqtuitui send` does, shown in the window
@@ -435,7 +435,7 @@ reqtuitui remote show --response http/api.http#me         # show its latest resp
 
 The window shows what the agent asked on the status bar (`🤖 agent: send http/api.http#me (dev) → done`). It doesn't move while you are busy in it, with a popup, a search or a zoomed editor open, or with edits to the selected request not yet in it (`Ctrl+S` saves them; `Enter` in the URL bar keeps the URL): a send still goes out and its response waits for you under its request, and `select` and `show` exit 2 saying why. An agent never changes a request; to change one, it edits the `.http` file. The window doesn't read changed files until you restart it, and it says so when an agent names a request it doesn't have.
 
-`remote` exits 2 when no window is open in the directory. On Windows it isn't supported yet, and the window doesn't listen.
+`remote` exits 2 when no window is open in the directory, or when the pipe for it on Windows is served by another user.
 
 ### An agent skill for coding agents
 
