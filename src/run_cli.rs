@@ -89,11 +89,12 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<(String, String)>, Box<dyn Error>
             if found.is_empty() {
                 return Err(format!("no .http files in {}", path.display()).into());
             }
-            files.extend(
-                found
-                    .into_iter()
-                    .map(|(file, text)| (path.join(file).display().to_string(), text)),
-            );
+            files.extend(found.into_iter().map(|(file, text)| {
+                (
+                    workspace_dir::file_path(path, &file).display().to_string(),
+                    text,
+                )
+            }));
         } else {
             let text = fs::read_to_string(path).map_err(|e| read_error(path, e))?;
             files.push((path.display().to_string(), text));
@@ -576,13 +577,16 @@ GET http://h/fail
         let names: Vec<String> = read_files(&[dir.0.join("api"), b.clone()])
             .unwrap()
             .into_iter()
-            .map(|(name, _)| {
-                name.strip_prefix(&dir.0.display().to_string())
-                    .unwrap()
-                    .to_string()
-            })
+            .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, ["/api/a/c.http", "/api/b.http", "/api/b.http"]);
+        let api = dir.0.join("api");
+        let c = api.join("a").join("c.http");
+        let shown = |path: &Path| path.display().to_string();
+        assert_eq!(
+            names,
+            [shown(&c), shown(&api.join("b.http")), shown(&b)],
+            "a folder's files with one separator throughout, a file as given"
+        );
 
         fs::create_dir_all(dir.0.join("none")).unwrap();
         let empty = read_files(&[dir.0.join("none")]).unwrap_err().to_string();

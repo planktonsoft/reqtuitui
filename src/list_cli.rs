@@ -59,7 +59,10 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<FileEntry>, Box<dyn Error>> {
         if path.is_dir() {
             let found = workspace_dir::scan(path)?;
             files.extend(found.iter().map(|(file, text)| {
-                list::file_entry(&path.join(file).display().to_string(), text)
+                list::file_entry(
+                    &workspace_dir::file_path(path, file).display().to_string(),
+                    text,
+                )
             }));
         } else {
             let text = fs::read_to_string(path).map_err(|e| read_error(path, e))?;

@@ -127,6 +127,9 @@ struct SendFailure {
     redirect: bool,
     /// The request was HTTPS and set its own `Host` header.
     host_over_https: bool,
+    /// The connection was refused: told by the error's kind, as each OS words it its own
+    /// way ("Connection refused" on Unix, "actively refused" on Windows).
+    refused: bool,
     /// The error and all its causes, as text.
     chain: String,
 }
@@ -155,7 +158,7 @@ const HINTS: &[(Matches, &str)] = &[
         "the host name could not be found (DNS); check the URL's host",
     ),
     (
-        |f| f.chain.contains("Connection refused"),
+        |f| f.refused,
         "nothing is listening at that host and port; is the server running?",
     ),
     (
@@ -164,6 +167,14 @@ const HINTS: &[(Matches, &str)] = &[
          turn certificate checks off in its environment (verifyHostCertificate: false)",
     ),
 ];
+
+/// Whether `error`, or any of its causes, is a refused connection.
+fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |e| e.source()).any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+    })
+}
 
 /// The plain-words reason for `failure`, if it is a well-known one.
 fn hint(failure: &SendFailure) -> Option<&'static str> {
@@ -424,6 +435,7 @@ impl HttpManager {
                 timeout: e.is_timeout(),
                 redirect: e.is_redirect(),
                 host_over_https,
+                refused: refused(&e),
                 chain: errors::chain(&e),
             };
             error(
@@ -931,7 +943,10 @@ mod tests {
 
         assert!(err.to_string().starts_with(&format!("send GET {url}: ")));
         let chain = crate::errors::chain(&err);
-        assert!(chain.contains("Connection refused"), "{chain}");
+        assert!(
+            chain.contains("refused"),
+            "the OS's own words are kept: {chain}"
+        );
         assert!(
             err.to_string().starts_with(&format!(
                 "send GET {url}: nothing is listening at that host and port"
@@ -945,6 +960,7 @@ mod tests {
             timeout: false,
             redirect: false,
             host_over_https: false,
+            refused: false,
             chain: chain.to_string(),
         }
     }
@@ -1022,6 +1038,38 @@ mod tests {
             Some("the server redirected too many times")
         );
         assert_eq!(hint(&failure("connection reset by peer")), None);
+        let refused = SendFailure {
+            refused: true,
+            ..failure("No connection could be made because the target machine actively refused it.")
+        };
+        assert!(hint(&refused).unwrap().starts_with("nothing is listening"));
+        assert_eq!(
+            hint(&failure("tcp connect error: Connection refused")),
+            None,
+            "the kind decides, not the words"
+        );
+    }
+
+    #[test]
+    fn a_refused_connection_is_found_among_the_causes() {
+        /// An error whose cause is `0`, as reqwest's and hyper's wrap the OS's.
+        #[derive(Debug)]
+        struct Wrapping(std::io::Error);
+        impl std::fmt::Display for Wrapping {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("client error (Connect)")
+            }
+        }
+        impl std::error::Error for Wrapping {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(super::refused(&refused()));
+        assert!(super::refused(&Wrapping(refused())), "found below the top");
+        let reset = Wrapping(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(!super::refused(&reset));
     }
 
     #[tokio::test]

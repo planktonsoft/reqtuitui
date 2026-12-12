@@ -45,6 +45,13 @@ fn context(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Wo
     }
 }
 
+/// The file [`scan`] names `name` (relative, `/`-separated) under `root`, with the
+/// platform's own separator throughout, so a path shown on Windows doesn't mix `\` and `/`.
+pub fn file_path(root: &Path, name: &str) -> PathBuf {
+    name.split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
 /// Every `.http` file under `root`, path (relative, `/`-separated) → text. Hidden
 /// directories are not entered. A missing `root` is an empty workspace: the first save
 /// creates it.
@@ -359,6 +366,16 @@ fn is_empty_dir(dir: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
     use crate::models::CollectionItem;
+
+    #[test]
+    fn a_scanned_name_becomes_a_path_part_by_part() {
+        let root = Path::new("root");
+        assert_eq!(
+            file_path(root, "a/b/c.http"),
+            root.join("a").join("b").join("c.http")
+        );
+        assert_eq!(file_path(root, "c.http"), root.join("c.http"));
+    }
 
     /// A directory that is deleted when dropped.
     struct TempDir(PathBuf);
