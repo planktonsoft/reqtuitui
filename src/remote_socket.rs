@@ -1,9 +1,10 @@
-//! Where a window listens for agents and how they reach it: a Unix socket in the user's data
-//! directory, in a folder only its owner can open, so only the same user on the same
-//! machine connects and nothing listens on the network.
+//! Where a window listens for agents and how they reach it, so only the same user on the
+//! same machine connects and nothing listens on the network.
 //!
-//! Windows has no such socket here yet: [`SUPPORTED`] is false there, the window does not
-//! listen, and `reqtuitui mcp` sends as it does without a window.
+//! On Unix it is a socket in the user's data directory, in a folder only its owner can
+//! open. On Windows it is a named pipe only its user can open; as every user's pipes share
+//! one namespace, its name holds the user's SID, and an agent checks that the pipe's
+//! server runs as its own user before it asks anything.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,15 +14,32 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use crate::remote;
 
 /// Whether this platform can drive a window from outside.
-pub const SUPPORTED: bool = cfg!(unix);
+pub const SUPPORTED: bool = cfg!(any(unix, windows));
 
 /// Where the window for the project at `project` (a canonical path) listens, under `data`,
 /// the user's data directory.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn place(data: &Path, project: &Path) -> PathBuf {
     let name = remote::listen_name(project);
     data.join("reqtuitui")
         .join("remote")
         .join(format!("{name}.sock"))
+}
+
+/// The named pipe the window for the project at `project` (a canonical path) listens on
+/// for the user whose SID is `sid`: named for both, as every user's pipes share one
+/// namespace.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pipe_name(sid: &str, project: &Path) -> PathBuf {
+    let name = remote::listen_name(project);
+    PathBuf::from(format!(r"\\.\pipe\reqtuitui-{sid}-{name}"))
+}
+
+/// The security descriptor, in Windows' SDDL, that lets only the user `sid` open a pipe:
+/// one entry giving that user all access, protected from entries inherited from elsewhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn owner_only(sid: &str) -> String {
+    format!("D:P(A;;GA;;;{sid})")
 }
 
 /// Reads one line from `stream`: an ask or an answer. `None` when the other side closed
@@ -107,7 +125,7 @@ mod unix {
 
     impl Listener {
         /// The next agent to connect.
-        pub async fn accept(&self) -> io::Result<UnixStream> {
+        pub async fn accept(&mut self) -> io::Result<UnixStream> {
             self.listener.accept().await.map(|(stream, _)| stream)
         }
     }
@@ -119,6 +137,9 @@ mod unix {
         }
     }
 }
+
+#[cfg(windows)]
+pub use crate::windows::pipe::{Listener, connect, listen};
 
 #[cfg(test)]
 mod tests {
@@ -132,6 +153,39 @@ mod tests {
             at,
             PathBuf::from(format!("/d/reqtuitui/remote/{name}.sock"))
         );
+    }
+
+    #[test]
+    fn a_pipe_is_named_for_its_user_and_project() {
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-512";
+        let name = remote::listen_name(Path::new(r"C:\work\api"));
+        assert_eq!(
+            pipe_name(sid, Path::new(r"C:\work\api")),
+            PathBuf::from(format!(r"\\.\pipe\reqtuitui-{sid}-{name}"))
+        );
+    }
+
+    #[test]
+    fn only_the_owner_may_open_the_pipe() {
+        assert_eq!(owner_only("S-1-5-21-7"), "D:P(A;;GA;;;S-1-5-21-7)");
+    }
+
+    proptest::proptest! {
+        /// Two users, or two projects, never share a pipe, and every name is one Windows
+        /// takes: in the pipe namespace and under its 256-character limit.
+        #[test]
+        fn pipe_names_part_users_and_projects(
+            a in "S-1-5-21(-[0-9]{1,10}){4}",
+            b in "S-1-5-21(-[0-9]{1,10}){4}",
+            p in "[a-z]{1,40}",
+            q in "[a-z]{1,40}",
+        ) {
+            let named = |sid: &str, project: &str| pipe_name(sid, &Path::new("/w").join(project));
+            proptest::prop_assert_eq!(named(&a, &p) == named(&b, &q), a == b && p == q);
+            let name = named(&a, &p).to_string_lossy().into_owned();
+            proptest::prop_assert!(name.starts_with(r"\\.\pipe\reqtuitui-"));
+            proptest::prop_assert!(name.len() < 256);
+        }
     }
 
     #[tokio::test]
@@ -179,7 +233,7 @@ mod tests {
                 let dir = TempDir::new();
                 let at = dir.0.join("remote").join("p.sock");
                 assert!(connect(&at).await.unwrap().is_none());
-                let listener = listen(&at).await.unwrap().expect("nobody listens yet");
+                let mut listener = listen(&at).await.unwrap().expect("nobody listens yet");
                 assert_eq!(mode(&dir.0.join("remote")), 0o700);
                 assert_eq!(mode(&at), 0o600);
 
@@ -209,7 +263,7 @@ mod tests {
                     connect(&at).await.unwrap().is_none(),
                     "nobody answers there"
                 );
-                let listener = listen(&at)
+                let mut listener = listen(&at)
                     .await
                     .unwrap()
                     .expect("the old socket is replaced");

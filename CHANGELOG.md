@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Agents drive an open window on Windows too (#128), over a named pipe only your user can open and that other machines can't reach. The pipe is named for your user's SID and the project, and `reqtuitui remote` and `reqtuitui mcp` check that the pipe is served by your own user before they send anything. A Windows CI job now runs the whole test suite.
+
 ## [0.9.0] - 2026-12-11
 
 ### Added

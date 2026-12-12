@@ -46,6 +46,21 @@ lto = "thin"
 inherits = "test"
 debug = "none"
 
+# The Win32 calls that keep a window's named pipe to its own user (src/windows/security.rs).
+# Already in the lock file through tokio.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+# Unsafe code stays in the one module that must call Win32 (src/windows/security.rs).
+[lints.rust]
+unsafe_code = "deny"
+
 [dev-dependencies]
 # Paused time, so load tests run their schedule without waiting it out.
 tokio = { version = "1.52.4", features = ["full", "test-util"] }

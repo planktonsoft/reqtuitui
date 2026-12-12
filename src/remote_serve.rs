@@ -41,17 +41,17 @@ pub struct Window<E> {
 
 /// Listens at `place` for agents while the window is open, serving each as it connects;
 /// tells the window why when it can't. Stops when the window closes.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub async fn listen<E: Executor>(place: Result<PathBuf, String>, window: Window<E>) {
     let why = match listening(place).await {
-        Ok(listener) => window.serve_all(&listener).await,
+        Ok(mut listener) => window.serve_all(&mut listener).await,
         Err(why) => why,
     };
     window.tell(Event::Note(Note::Unavailable(why))).await;
 }
 
-/// The window's socket at `place`, or why it can't have one.
-#[cfg(unix)]
+/// The window's socket or pipe at `place`, or why it can't have one.
+#[cfg(any(unix, windows))]
 async fn listening(place: Result<PathBuf, String>) -> Result<remote_socket::Listener, String> {
     let place = place?;
     match remote_socket::listen(&place).await {
@@ -64,8 +64,8 @@ async fn listening(place: Result<PathBuf, String>) -> Result<remote_socket::List
 impl<E: Executor> Window<E> {
     /// Serves each agent that connects to `listener`, each on its own task; returns why it
     /// stopped taking them.
-    #[cfg(unix)]
-    async fn serve_all(&self, listener: &remote_socket::Listener) -> String {
+    #[cfg(any(unix, windows))]
+    async fn serve_all(&self, listener: &mut remote_socket::Listener) -> String {
         loop {
             match listener.accept().await {
                 Ok(stream) => {
@@ -516,7 +516,7 @@ GET http://h/fail
         .await
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn the_window_listens_and_says_why_when_it_cannot() {
         crate::test_support::within(async {
@@ -529,11 +529,11 @@ GET http://h/fail
             };
             listen(Err("find the user's data directory".into()), window.clone()).await;
             assert_eq!(unavailable(&mut ui), "find the user's data directory");
-            let in_a_file = file.join("p.sock");
-            listen(Ok(in_a_file.clone()), window.clone()).await;
+            let unreachable = unreachable_place(&file);
+            listen(Ok(unreachable.clone()), window.clone()).await;
             let why = unavailable(&mut ui);
             assert!(
-                why.starts_with(&format!("listen at {}: ", in_a_file.display())),
+                why.starts_with(&format!("listen at {}: ", unreachable.display())),
                 "{why}"
             );
 
@@ -541,7 +541,7 @@ GET http://h/fail
             // window makes its socket's folder owner-only.
             let folder =
                 std::env::temp_dir().join(format!("rq-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-            let place = folder.join("w.sock");
+            let place = crate::test_support::agent_place(&folder);
             let listening = tokio::spawn(listen(Ok(place.clone()), window.clone()));
             let ask = Ask::Send(Options {
                 file: file.clone(),
@@ -566,10 +566,33 @@ GET http://h/fail
             assert_eq!(why, "another reqtuitui window in this directory takes them");
             listening.abort();
             listening.await.ok();
-            assert!(!place.exists(), "the socket goes with the window");
-            std::fs::remove_dir_all(&folder).expect("remove the socket's folder");
+            assert!(
+                crate::remote_cli::ask_window(&place, &ask)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the window's place goes with it"
+            );
+            #[cfg(unix)]
+            {
+                assert!(!place.exists(), "the socket file goes with the window");
+                std::fs::remove_dir_all(&folder).expect("remove the socket's folder");
+            }
         })
         .await
+    }
+
+    /// A place no window can listen at: under a file on Unix, a name too long for a pipe on
+    /// Windows.
+    #[cfg(any(unix, windows))]
+    fn unreachable_place(file: &Path) -> PathBuf {
+        #[cfg(unix)]
+        return file.join("p.sock");
+        #[cfg(windows)]
+        return {
+            let _ = file;
+            PathBuf::from(format!(r"\\.\pipe\{}", "x".repeat(300)))
+        };
     }
 
     #[tokio::test]
