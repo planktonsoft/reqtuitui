@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "reqtuitui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
