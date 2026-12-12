@@ -32,6 +32,18 @@ pub struct Snapshot {
     requests: HashMap<String, (String, usize)>,
 }
 
+impl Snapshot {
+    /// The snapshot, with the new folders `ids` to be written as one `.http` file each
+    /// rather than as directories: an import that lays requests out in files.
+    pub fn with_file_folders(mut self, ids: &[String]) -> Self {
+        for id in ids {
+            // No file to start from: `render` writes it fresh, then records where.
+            self.folders.insert(id.clone(), Origin::File(String::new()));
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Origin {
     Dir(String),
@@ -997,6 +1009,37 @@ Content-Type: application/json
         new.items.push(CollectionItem::Request(request("R", "/r")));
         let after = render(&tree, &after).unwrap();
         assert_eq!(texts(&after)["New/New.http"], "### R\nGET /r\n\n");
+    }
+
+    #[test]
+    fn a_new_folder_marked_as_a_file_is_written_as_one_and_reads_back_as_one() {
+        let mut tree = load("ws", BTreeMap::new()).0;
+        let mut api = Folder {
+            id: "api".into(),
+            name: "Api".into(),
+            items: vec![CollectionItem::Request(request("Health", "/health"))],
+        };
+        api.items.push(CollectionItem::Folder(Folder {
+            id: "pets".into(),
+            name: "pets".into(),
+            items: vec![CollectionItem::Request(request("List", "/pets"))],
+        }));
+        tree.items.push(CollectionItem::Folder(api));
+        let before = Snapshot::default().with_file_folders(&["pets".to_string()]);
+        let after = render(&tree, &before).unwrap();
+        assert_eq!(
+            texts(&after),
+            files(&[
+                ("Api/Api.http", "### Health\nGET /health\n\n"),
+                ("Api/pets.http", "### List\nGET /pets\n\n"),
+            ])
+        );
+        let (read, _, errors) = load("ws", texts(&after));
+        assert!(errors.is_empty());
+        assert_eq!(
+            shape(&read.items),
+            ["Api/", "  Health", "  pets/", "    List"]
+        );
     }
 
     #[test]

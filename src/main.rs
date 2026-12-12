@@ -36,6 +36,7 @@ mod models;
 mod mouse;
 mod oauth;
 mod oha_export;
+mod openapi;
 mod parser;
 mod postman;
 mod query;
@@ -104,8 +105,8 @@ async fn main() -> ExitCode {
 /// prints one as an oha command, `load` sends one at a fixed rate and reports, `mcp` serves
 /// `list` and `send` to a coding agent, `remote` lets one drive an open window, `list`
 /// lists the requests and environments for a person or agent choosing what to send,
-/// `import` imports a Postman collection into ./http, `keys` checks which keys the
-/// terminal sends.
+/// `import` imports a Postman collection or an OpenAPI description into ./http, `keys`
+/// checks which keys the terminal sends.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
     let (first, rest) = args.split_first()?;
     match first.as_str() {
