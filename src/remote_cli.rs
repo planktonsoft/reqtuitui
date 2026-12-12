@@ -48,14 +48,8 @@ pub fn place_for(project: &Path) -> Result<PathBuf, String> {
     Ok(remote_socket::place(&data, project))
 }
 
-/// Where the window open in `project`, a canonical path, listens: a pipe named for the
-/// current user.
 #[cfg(windows)]
-pub fn place_for(project: &Path) -> Result<PathBuf, String> {
-    let sid = crate::windows::security::current_user()
-        .map_err(|e| format!("find the current user's SID: {e}"))?;
-    Ok(remote_socket::pipe_name(&sid, project))
-}
+pub use crate::windows::pipe::place_for;
 
 /// The answer of the window at `place` to `ask`, or why there is none. Paths go as given:
 /// the window was started in this same directory, so reads them as `send` here would.

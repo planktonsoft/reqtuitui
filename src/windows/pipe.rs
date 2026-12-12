@@ -23,6 +23,13 @@ const ACCESS_DENIED: i32 = 5;
 const BUSY_TRIES: u32 = 50;
 const BUSY_WAIT: Duration = Duration::from_millis(20);
 
+/// Where the window open in `project`, a canonical path, listens: a pipe named for the
+/// current user.
+pub fn place_for(project: &Path) -> Result<PathBuf, String> {
+    let sid = security::current_user().map_err(|e| format!("find the current user's SID: {e}"))?;
+    Ok(remote_socket::pipe_name(&sid, project))
+}
+
 /// A connection to the window listening at `place`; `None` when none does. Fails when
 /// the pipe there is served by another user, so nothing is asked of their process.
 pub async fn connect(place: &Path) -> io::Result<Option<NamedPipeClient>> {
