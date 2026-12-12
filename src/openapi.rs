@@ -825,9 +825,9 @@ fn renamed_in_file(items: Vec<CollectionItem>) -> Vec<CollectionItem> {
 
 /// `name`, or `name 2`, `name 3`... if `taken` already has it.
 fn unique(name: String, taken: &mut HashSet<String>) -> String {
-    let free = candidates(&name)
+    let free = candidates(&name, taken.len())
         .find(|c| !taken.contains(c))
-        .expect("names are endless");
+        .expect("one of taken.len() + 1 names is free");
     taken.insert(free.clone());
     free
 }
@@ -835,15 +835,19 @@ fn unique(name: String, taken: &mut HashSet<String>) -> String {
 /// `name` as a file name not in `taken`, compared without case: two files whose names
 /// differ only in case are one file on macOS and Windows.
 fn unique_file(name: String, taken: &mut HashSet<String>) -> String {
-    let free = candidates(&name)
+    let free = candidates(&name, taken.len())
         .find(|c| !taken.contains(&c.to_lowercase()))
-        .expect("names are endless");
+        .expect("one of taken.len() + 1 names is free");
     taken.insert(free.to_lowercase());
     free
 }
 
-fn candidates(name: &str) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(name.to_string()).chain((2..).map(move |n| format!("{name} {n}")))
+/// `name`, `name 2`, `name 3`... as many as `taken` names plus one: one of them must be
+/// free, so a search through them ends.
+fn candidates(name: &str, taken: usize) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(name.to_string())
+        .chain((2..).map(move |n| format!("{name} {n}")))
+        .take(taken + 1)
 }
 
 // -----------------------------------------
@@ -1321,6 +1325,58 @@ mod tests {
         }
         assert_eq!(*at, Value::Null);
         assert_eq!(depth, MAX_DEPTH + 1);
+    }
+
+    /// How many objects deep `sample` goes through the field `a`.
+    fn levels(sample: &Value) -> usize {
+        match sample.get("a") {
+            Some(inner) => 1 + levels(inner),
+            None => 0,
+        }
+    }
+
+    #[test]
+    fn every_way_of_nesting_counts_toward_the_depth_limit() {
+        let nest = |wrap: &dyn Fn(Value) -> Value| {
+            let mut schema = json!({"type": "integer"});
+            for _ in 0..(2 * MAX_DEPTH) {
+                schema = wrap(schema);
+            }
+            schema
+        };
+        let property = |inner: Value| json!({"properties": {"a": inner}});
+        let sample = |doc: &Value, schema: &Value| levels(&Sampler::new(doc).sample(schema, 0));
+        assert_eq!(
+            sample(&Value::Null, &nest(&property)),
+            MAX_DEPTH + 1,
+            "a level per property"
+        );
+        let all_of = nest(&|inner| json!({"allOf": [property(inner)]}));
+        assert_eq!(
+            sample(&Value::Null, &all_of),
+            (MAX_DEPTH + 1) / 2,
+            "allOf is a level too"
+        );
+        let one_of = nest(&|inner| json!({"oneOf": [property(inner)]}));
+        assert_eq!(
+            sample(&Value::Null, &one_of),
+            (MAX_DEPTH + 1) / 2,
+            "so is oneOf"
+        );
+        let chain: Map<String, Value> = (0..2 * MAX_DEPTH)
+            .map(|n| {
+                (
+                    format!("R{n}"),
+                    property(json!({"$ref": format!("#/R{}", n + 1)})),
+                )
+            })
+            .collect();
+        let doc = Value::Object(chain);
+        assert_eq!(
+            sample(&doc, &json!({"$ref": "#/R0"})),
+            (MAX_DEPTH + 1) / 2,
+            "and a $ref"
+        );
     }
 
     #[test]
