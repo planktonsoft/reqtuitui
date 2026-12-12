@@ -195,7 +195,13 @@ mod tests {
         let dir = TempDir::new();
         let editor = shell(r#"echo changed > "$1"; exit 1"#);
         let error = edit("kept", "txt", &editor, &dir.path(), status).unwrap_err();
-        assert_eq!(error, "\"sh\" exit status: 1");
+        // How an exit status reads is the platform's own ("exit status: 1" on Unix,
+        // "exit code: 1" on Windows).
+        let failed = std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .status()
+            .unwrap();
+        assert_eq!(error, format!("\"sh\" {failed}"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
