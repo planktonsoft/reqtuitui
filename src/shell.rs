@@ -889,7 +889,9 @@ mod tests {
 
         let missing = dir.0.join("no-such-folder").join("x");
         let err = write_file(&missing, b"x", false).unwrap_err();
-        assert!(err.contains("No such file or directory"), "{err}");
+        // The OS's own words for it, which differ between platforms.
+        let not_there = std::fs::File::open(&missing).unwrap_err().to_string();
+        assert!(err.ends_with(&not_there), "keeps the cause: {err}");
         assert!(
             err.starts_with(&format!("open {}: ", missing.display())),
             "names the operation and the file: {err}"
@@ -1829,6 +1831,10 @@ mod tests {
         (result, log.into_inner())
     }
 
+    // Escape codes the writer gets: on Windows crossterm turns mouse capture on and off
+    // through the console API instead, and has no kitty key flags there (nor does the app
+    // ask for them, as `supports_keyboard_enhancement` says no).
+    #[cfg(not(windows))]
     #[test]
     fn the_editor_gets_the_terminal_as_a_shell_leaves_it_and_the_app_takes_it_back() {
         let (result, log) = hand_over(
@@ -1956,6 +1962,10 @@ mod tests {
         }
     }
 
+    // Escape codes the writer gets: on Windows crossterm turns mouse capture on and off
+    // through the console API instead, and has no kitty key flags there (nor does the app
+    // ask for them, as `supports_keyboard_enhancement` says no).
+    #[cfg(not(windows))]
     #[test]
     fn the_mouse_is_taken_and_let_go_and_recorded_only_when_the_terminal_took_it() {
         let mouse = AtomicBool::new(false);
@@ -1984,6 +1994,10 @@ mod tests {
         assert!(mouse.load(Ordering::Relaxed), "not taken, so still on");
     }
 
+    // Escape codes the writer gets: on Windows crossterm turns mouse capture on and off
+    // through the console API instead, and has no kitty key flags there (nor does the app
+    // ask for them, as `supports_keyboard_enhancement` says no).
+    #[cfg(not(windows))]
     #[test]
     fn mouse_capture_goes_on_last_and_comes_off_first() {
         let both = InputModes {
@@ -2025,6 +2039,10 @@ mod tests {
         assert_eq!(out, b"\x1b[?2004h\x1b[?2004l");
     }
 
+    // Escape codes the writer gets: on Windows crossterm turns mouse capture on and off
+    // through the console API instead, and has no kitty key flags there (nor does the app
+    // ask for them, as `supports_keyboard_enhancement` says no).
+    #[cfg(not(windows))]
     #[test]
     fn kitty_keys_go_on_after_paste_and_come_off_before_it() {
         let kitty = InputModes {
@@ -2038,8 +2056,10 @@ mod tests {
     }
 
     /// A terminal that takes `allowed` bytes and refuses any more.
+    #[cfg(not(windows))]
     struct Refusing(usize);
 
+    #[cfg(not(windows))]
     impl io::Write for Refusing {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             match self.0.checked_sub(buf.len()) {
@@ -2056,9 +2076,11 @@ mod tests {
     }
 
     /// A terminal that refuses only the kitty flags' pop.
+    #[cfg(not(windows))]
     #[derive(Default)]
     struct RefusingPop(Vec<u8>);
 
+    #[cfg(not(windows))]
     impl io::Write for RefusingPop {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if buf.ends_with(b"<1u") {
@@ -2072,6 +2094,10 @@ mod tests {
         }
     }
 
+    // Escape codes the writer gets: on Windows crossterm turns mouse capture on and off
+    // through the console API instead, and has no kitty key flags there (nor does the app
+    // ask for them, as `supports_keyboard_enhancement` says no).
+    #[cfg(not(windows))]
     #[test]
     fn a_refused_pop_still_turns_bracketed_paste_off() {
         let mut out = RefusingPop::default();
@@ -2089,6 +2115,10 @@ mod tests {
         assert_eq!(out.0, b"\x1b[?2004l");
     }
 
+    // Escape codes the writer gets: on Windows crossterm turns mouse capture on and off
+    // through the console API instead, and has no kitty key flags there (nor does the app
+    // ask for them, as `supports_keyboard_enhancement` says no).
+    #[cfg(not(windows))]
     #[test]
     fn a_terminal_that_refuses_a_mode_is_an_error_naming_it() {
         let kitty = InputModes {
