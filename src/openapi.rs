@@ -286,28 +286,12 @@ impl<'a> Reader<'a> {
         let mut query = vec![];
         let mut headers = vec![];
         for param in params {
-            let name = param
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let place = param.get("in").and_then(Value::as_str).unwrap_or_default();
-            let required = param
-                .get("required")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            match (place, required) {
-                ("path", _) => {}
-                (_, false) => self.optional += 1,
-                ("query", true) => query.push((name.to_string(), parameter_value(param))),
-                ("header", true)
-                    if !IGNORED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) =>
-                {
-                    headers.push((name.to_string(), parameter_value(param)))
-                }
-                ("header", true) => {}
-                (place, true) => {
-                    self.note(at, format!("required {place} parameter {name:?} left out"))
-                }
+            match placement(param) {
+                Placement::Query(pair) => query.push(pair),
+                Placement::Header(pair) => headers.push(pair),
+                Placement::Optional => self.optional += 1,
+                Placement::Skipped => {}
+                Placement::Noted(why) => self.note(at, why),
             }
         }
         (query, headers)
@@ -511,6 +495,44 @@ const NO_SERVER: &str = "http://localhost";
 /// Whether `a` and `b` are the same parameter: same name and place.
 fn same_parameter(a: &Value, b: &Value) -> bool {
     a.get("name") == b.get("name") && a.get("in") == b.get("in")
+}
+
+/// Where one parameter goes on a request.
+#[derive(Debug, PartialEq)]
+enum Placement {
+    Query((String, String)),
+    Header((String, String)),
+    /// Not required: counted, not sent.
+    Optional,
+    /// Already in the path, or a header the request sets itself.
+    Skipped,
+    /// Required, but nowhere a `.http` request can carry it.
+    Noted(String),
+}
+
+/// Where `param` goes: required query and header parameters are sent, path ones are already
+/// in the path, optional ones are counted, and required ones elsewhere are noted.
+fn placement(param: &Value) -> Placement {
+    let name = param
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let place = param.get("in").and_then(Value::as_str).unwrap_or_default();
+    let required = param
+        .get("required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pair = || (name.to_string(), parameter_value(param));
+    match (place, required) {
+        ("path", _) => Placement::Skipped,
+        (_, false) => Placement::Optional,
+        ("query", true) => Placement::Query(pair()),
+        ("header", true) if IGNORED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) => {
+            Placement::Skipped
+        }
+        ("header", true) => Placement::Header(pair()),
+        (place, true) => Placement::Noted(format!("required {place} parameter {name:?} left out")),
+    }
 }
 
 /// A parameter's value: its example, else its schema's example, default or first enum
@@ -1047,6 +1069,41 @@ mod tests {
 
     fn header<'r>(request: &'r ApiRequest, name: &str) -> Option<&'r str> {
         request.headers.get(name).map(String::as_str)
+    }
+
+    #[test]
+    fn each_parameter_has_one_placement() {
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let cases = [
+            (
+                json!({"name": "id", "in": "path", "required": true}),
+                Placement::Skipped,
+            ),
+            (json!({"name": "q", "in": "query"}), Placement::Optional),
+            (
+                json!({"name": "c", "in": "cookie", "required": false}),
+                Placement::Optional,
+            ),
+            (
+                json!({"name": "q", "in": "query", "required": true, "example": "x"}),
+                Placement::Query(pair("q", "x")),
+            ),
+            (
+                json!({"name": "X-Id", "in": "header", "required": true, "example": "7"}),
+                Placement::Header(pair("X-Id", "7")),
+            ),
+            (
+                json!({"name": "Accept", "in": "header", "required": true}),
+                Placement::Skipped,
+            ),
+            (
+                json!({"name": "s", "in": "cookie", "required": true}),
+                Placement::Noted("required cookie parameter \"s\" left out".into()),
+            ),
+        ];
+        for (param, expected) in cases {
+            assert_eq!(placement(&param), expected, "{param}");
+        }
     }
 
     #[test]
