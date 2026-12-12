@@ -1354,13 +1354,13 @@ mod tests {
         let all_of = nest(&|inner| json!({"allOf": [property(inner)]}));
         assert_eq!(
             sample(&Value::Null, &all_of),
-            (MAX_DEPTH + 1) / 2,
+            MAX_DEPTH.div_ceil(2),
             "allOf is a level too"
         );
         let one_of = nest(&|inner| json!({"oneOf": [property(inner)]}));
         assert_eq!(
             sample(&Value::Null, &one_of),
-            (MAX_DEPTH + 1) / 2,
+            MAX_DEPTH.div_ceil(2),
             "so is oneOf"
         );
         let chain: Map<String, Value> = (0..2 * MAX_DEPTH)
@@ -1374,7 +1374,7 @@ mod tests {
         let doc = Value::Object(chain);
         assert_eq!(
             sample(&doc, &json!({"$ref": "#/R0"})),
-            (MAX_DEPTH + 1) / 2,
+            MAX_DEPTH.div_ceil(2),
             "and a $ref"
         );
     }
