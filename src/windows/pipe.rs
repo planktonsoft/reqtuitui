@@ -26,8 +26,14 @@ const BUSY_WAIT: Duration = Duration::from_millis(20);
 /// Where the window open in `project`, a canonical path, listens: a pipe named for the
 /// current user.
 pub fn place_for(project: &Path) -> Result<PathBuf, String> {
-    let sid = security::current_user().map_err(|e| format!("find the current user's SID: {e}"))?;
+    let sid = my_sid().map_err(|e| format!("name the pipe for {}: {e}", project.display()))?;
     Ok(remote_socket::pipe_name(&sid, project))
+}
+
+/// The current user's SID, with what was being looked up when that fails.
+fn my_sid() -> io::Result<String> {
+    security::current_user()
+        .map_err(|e| io::Error::new(e.kind(), format!("find the current user's SID: {e}")))
 }
 
 /// A connection to the window listening at `place`; `None` when none does. Fails when
@@ -55,7 +61,7 @@ async fn opened(place: &Path) -> io::Result<Option<NamedPipeClient>> {
 
 /// `Ok` when the pipe `client` is connected to is served by a process of this user.
 fn served_by_me(client: &NamedPipeClient) -> io::Result<()> {
-    let me = security::current_user()?;
+    let me = my_sid()?;
     let server = security::pipe_server_user(client.as_raw_handle())
         .map_err(|e| io::Error::new(e.kind(), format!("find who serves the pipe: {e}")))?;
     if server == me {
@@ -78,7 +84,7 @@ pub struct Listener {
 /// Listens at `place`, on a pipe only this user can open and no other machine can
 /// reach; `None` when another window already listens there.
 pub async fn listen(place: &Path) -> io::Result<Option<Listener>> {
-    let sid = security::current_user()?;
+    let sid = my_sid()?;
     match instance(place, &sid, true) {
         Ok(waiting) => Ok(Some(Listener {
             waiting,
