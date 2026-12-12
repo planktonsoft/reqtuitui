@@ -157,7 +157,7 @@ mod tests {
         let (code, out) = listed(vec![api.clone()], false);
         assert_eq!(code, Ok(0));
         let a = api.join("a.http").display().to_string();
-        let b = api.join("sub/b.http").display().to_string();
+        let b = api.join("sub").join("b.http").display().to_string();
         assert_eq!(
             out,
             format!(
