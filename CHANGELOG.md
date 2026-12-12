@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `send`, `run`, `load`, `export` and `list` find the env files of a request below `./http` that has none beside it (#139): they look in the folders above it, up to `./http`, and read the shared and private files from the nearest folder holding either. Env files beside the request and `--env-file` / `--private-env-file` still come first, and files outside `./http` are looked up as before.
+
 ## [0.10.0] - 2026-12-12
 
 ### Added

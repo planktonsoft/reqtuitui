@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors;
 use crate::list::{self, Command, EnvFolder, FileEntry, Options};
-use crate::run_cli::{env_dir, env_text, read_error};
+use crate::run_cli::{self, env_dir, env_text, read_error};
 use crate::workspace_dir;
 
 /// Exit status when nothing could be listed: bad arguments, or a path that can't be read.
@@ -42,7 +42,7 @@ pub fn main(args: &[String]) -> ExitCode {
 /// not be read, else 0.
 pub(crate) fn print(options: &Options, out: &mut impl Write) -> Result<u8, Box<dyn Error>> {
     let files = read_files(&options.paths)?;
-    let envs = env_folders(&options.paths);
+    let envs = env_folders(&options.paths, Path::new(crate::WORKSPACE_ROOT));
     let text = match options.json {
         true => list::json(&files, &envs),
         false => list::text(&files, &envs).join("\n"),
@@ -72,15 +72,27 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<FileEntry>, Box<dyn Error>> {
     Ok(files)
 }
 
-/// The env files beside each of `paths`, one folder once, in the order first named.
-fn env_folders(paths: &[PathBuf]) -> Vec<EnvFolder> {
-    let mut folders: Vec<PathBuf> = vec![];
-    for dir in paths.iter().map(|p| env_dir(p)) {
-        if !folders.contains(&dir) {
-            folders.push(dir);
+/// The env files that serve each of `paths`, found as `send` and `run` find them below the
+/// workspace `root`: one folder once, in the order first named.
+fn env_folders(paths: &[PathBuf], root: &Path) -> Vec<EnvFolder> {
+    let mut folders: Vec<EnvFolder> = vec![];
+    for folder in paths.iter().map(|p| found_folder(p, root)) {
+        if !folders.iter().any(|f| f.folder == folder.folder) {
+            folders.push(folder);
         }
     }
-    folders.iter().map(|dir| env_folder(dir)).collect()
+    folders
+}
+
+/// The environments in the env files that serve `path`, or why they can't be found or read.
+fn found_folder(path: &Path, root: &Path) -> EnvFolder {
+    match run_cli::env_folder(path, root) {
+        Ok(dir) => env_folder(&dir),
+        Err(e) => EnvFolder {
+            folder: env_dir(path).display().to_string(),
+            environments: Err(format!("env files for {}: {e}", path.display())),
+        },
+    }
 }
 
 /// The environments in the env files of `dir`, or why they can't be read.
@@ -167,6 +179,34 @@ mod tests {
             )
         );
         assert!(!out.contains("localhost") && !out.contains("t0p"));
+    }
+
+    #[test]
+    fn a_file_deep_in_the_workspace_lists_the_env_files_above_it_once() {
+        let dir = TempDir::new(&[
+            ("http/api/a.http", ""),
+            ("http/api/pets/b.http", ""),
+            ("http/http-client.env.json", r#"{"dev": {"host": "h"}}"#),
+            ("other/c.http", ""),
+        ]);
+        let paths = [
+            dir.path("http/api/a.http"),
+            dir.path("http/api/pets/b.http"),
+            dir.path("other/c.http"),
+        ];
+        let folders = env_folders(&paths, &dir.path("http"));
+        let found: Vec<(String, usize)> = folders
+            .iter()
+            .map(|f| (f.folder.clone(), f.environments.as_ref().unwrap().len()))
+            .collect();
+        let root = dir.path("http").canonicalize().unwrap();
+        assert_eq!(
+            found,
+            [
+                (root.display().to_string(), 1),
+                (dir.path("other").display().to_string(), 0)
+            ]
+        );
     }
 
     #[test]
