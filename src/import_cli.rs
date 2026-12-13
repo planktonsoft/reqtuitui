@@ -1,6 +1,7 @@
-//! The shell of `reqtuitui import postman`: the file side of importing a Postman
-//! collection into the `./http` workspace. What the import becomes is decided in
-//! [`crate::postman`].
+//! The shell of `reqtuitui import postman` and `reqtuitui import openapi`: the file side
+//! of importing a Postman collection or an OpenAPI description into the `./http`
+//! workspace. What an import becomes is decided in [`crate::postman`] and
+//! [`crate::openapi`].
 
 use std::error::Error;
 use std::fmt;
@@ -10,19 +11,27 @@ use std::process::ExitCode;
 
 use crate::env_file::{self, EnvFiles};
 use crate::errors::{self, file_error};
-use crate::models::{CollectionItem, Environment};
-use crate::postman::{self, Imported};
+use crate::models::{CollectionItem, Environment, Folder};
+use crate::openapi;
+use crate::postman::{self, Note};
 use crate::storage::{StorageError, StorageManager};
-use crate::workspace;
+use crate::workspace::{self, Snapshot};
 use crate::workspace_dir::{self, Workspace};
 
 pub const USAGE: &str = "\
 usage: reqtuitui import postman <collection.json> [<environment.json>...]
+       reqtuitui import openapi <spec.yaml|spec.json>
 
-Imports a Postman Collection v2.1 export into ./http as one folder named after the
-collection, and Postman environment exports into ./http's env files (secrets into the
-git-ignored http-client.private.env.json). Nothing is overwritten: a folder or environment
-that already exists, or an environment given twice, stops the import. What could not be imported is listed.";
+postman: imports a Postman Collection v2.1 export into ./http as one folder named after
+the collection, and Postman environment exports into ./http's env files (secrets into the
+git-ignored http-client.private.env.json).
+
+openapi: imports an OpenAPI 3.0 or 3.1 description into ./http as one folder named after
+the API, with a .http file per tag, and an environment per server holding baseUrl (auth
+variables, empty, into http-client.private.env.json).
+
+Nothing is overwritten: a folder or environment that already exists, or an environment
+given twice, stops the import. What could not be imported is listed.";
 
 /// Exit status when nothing was imported.
 const NOT_IMPORTED: u8 = 2;
@@ -43,6 +52,9 @@ enum Command {
         collection: PathBuf,
         environments: Vec<PathBuf>,
     },
+    OpenApi {
+        spec: PathBuf,
+    },
 }
 
 /// Runs `reqtuitui import` with `args`, the words after `import`.
@@ -56,6 +68,7 @@ pub fn main(args: &[String], places: &Places) -> ExitCode {
             collection,
             environments,
         }) => finish(import(&collection, &environments, places)),
+        Ok(Command::OpenApi { spec }) => finish(import_openapi(&spec, places)),
         Err(e) => {
             eprintln!("reqtuitui import: {e}\n\n{USAGE}");
             NOT_IMPORTED
@@ -81,10 +94,11 @@ fn finish(result: Result<String, Box<dyn Error>>) -> u8 {
 /// The command `args` ask for, or why they can't be read.
 fn parse_args(args: &[String]) -> Result<Command, String> {
     match args {
-        [] => Err("say what to import: postman".into()),
+        [] => Err("say what to import: postman or openapi".into()),
         [flag, ..] if flag == "-h" || flag == "--help" => Ok(Command::Help),
         [kind, rest @ ..] if kind == "postman" => postman_args(rest),
-        [kind, ..] => Err(format!("can't import {kind:?}; only postman")),
+        [kind, rest @ ..] if kind == "openapi" => openapi_args(rest),
+        [kind, ..] => Err(format!("can't import {kind:?}; only postman or openapi")),
     }
 }
 
@@ -100,6 +114,22 @@ fn postman_args(args: &[String]) -> Result<Command, String> {
         collection: collection.into(),
         environments: environments.iter().map(PathBuf::from).collect(),
     })
+}
+
+fn openapi_args(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(Command::Help);
+    }
+    if let Some(option) = args.iter().find(|a| a.starts_with('-')) {
+        return Err(format!("unknown option {option}"));
+    }
+    match args {
+        [spec] => Ok(Command::OpenApi { spec: spec.into() }),
+        [] => Err("no spec file given".into()),
+        [_, extra, ..] => Err(format!(
+            "one spec file at a time; {extra:?} is one too many"
+        )),
+    }
 }
 
 /// Imports `collection` and `environments` into the workspace at `places`; the report.
@@ -119,16 +149,35 @@ fn import(
     }
     let envs = postman::with_collection_variables(envs, &imported.variables, &imported.folder.name);
     let target = Target::open(places)?;
-    if let Some(why) = postman::clash(
-        &target.tree_items,
-        &imported.folder.name,
-        &target.envs,
-        &envs,
-    ) {
-        return Err(why.into());
-    }
-    target.write(&imported, &envs)?;
-    Ok(postman::report(&imported, &envs, &notes))
+    let placed = Placed {
+        folder: &imported.folder,
+        file_folders: &[],
+        envs: &envs,
+        notes: &notes,
+    };
+    target.place(&placed, "Postman")
+}
+
+/// Imports the OpenAPI description at `spec` into the workspace at `places`; the report.
+/// Everything is read and checked before anything is written.
+fn import_openapi(spec: &Path, places: &Places) -> Result<String, Box<dyn Error>> {
+    let imported = in_file(spec, openapi::spec)?;
+    let placed = Placed {
+        folder: &imported.folder,
+        file_folders: &imported.file_folders,
+        envs: &imported.environments,
+        notes: &imported.notes,
+    };
+    Target::open(places)?.place(&placed, "the spec")
+}
+
+/// What an import puts in the workspace.
+struct Placed<'a> {
+    folder: &'a Folder,
+    /// The ids of the folders to write as one `.http` file each.
+    file_folders: &'a [String],
+    envs: &'a [Environment],
+    notes: &'a [Note],
 }
 
 /// What `read` makes of the text of `path`, with the path named in any error.
@@ -139,9 +188,10 @@ fn in_file<T>(path: &Path, read: impl Fn(&str) -> Result<T, String>) -> Result<T
 
 /// The workspace an import goes into, as it is now.
 struct Target {
-    workspace: Workspace,
+    root: PathBuf,
+    snapshot: Snapshot,
+    env_files: EnvFiles,
     tree: crate::models::Collection,
-    tree_items: Vec<CollectionItem>,
     envs: Vec<Environment>,
 }
 
@@ -157,21 +207,41 @@ impl Target {
         let (tree, snapshot, _unread) = workspace::load("My Workspace", files);
         Ok(Self {
             envs: env_files.environments(),
-            tree_items: tree.items.clone(),
-            workspace: Workspace::new(places.root.to_path_buf(), snapshot, env_files),
+            root: places.root.to_path_buf(),
+            snapshot,
+            env_files,
             tree,
         })
     }
 
+    /// Writes `placed` unless it would overwrite something; the report. `source` names
+    /// where to rename what clashes.
+    fn place(self, placed: &Placed, source: &str) -> Result<String, Box<dyn Error>> {
+        let clash = postman::clash(
+            &self.tree.items,
+            &placed.folder.name,
+            &self.envs,
+            placed.envs,
+            source,
+        );
+        if let Some(why) = clash {
+            return Err(why.into());
+        }
+        self.write(placed)?;
+        Ok(postman::report(placed.folder, placed.envs, placed.notes))
+    }
+
     /// Writes the imported folder, then the environments.
-    fn write(mut self, imported: &Imported, envs: &[Environment]) -> Result<(), Box<dyn Error>> {
+    fn write(mut self, placed: &Placed) -> Result<(), Box<dyn Error>> {
         self.tree
             .items
-            .push(CollectionItem::Folder(imported.folder.clone()));
-        self.workspace.save(&self.tree)?;
-        if !envs.is_empty() {
-            let all: Vec<Environment> = self.envs.iter().chain(envs).cloned().collect();
-            self.workspace.save_environments(&all)?;
+            .push(CollectionItem::Folder(placed.folder.clone()));
+        let snapshot = self.snapshot.with_file_folders(placed.file_folders);
+        let workspace = Workspace::new(self.root, snapshot, self.env_files);
+        workspace.save(&self.tree)?;
+        if !placed.envs.is_empty() {
+            let all: Vec<Environment> = self.envs.iter().chain(placed.envs).cloned().collect();
+            workspace.save_environments(&all)?;
         }
         Ok(())
     }
@@ -234,7 +304,7 @@ mod tests {
     use super::*;
     use crate::models::{ApiRequest, BodyType, Collection, EnvVariable, RequestBody};
     use crate::test_support::unlocked;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// A directory under the system temp dir, deleted when dropped.
     struct TempDir(PathBuf);
@@ -322,10 +392,10 @@ mod tests {
             Ok(Command::Help)
         );
         let errors = [
-            (vec![], "say what to import: postman"),
+            (vec![], "say what to import: postman or openapi"),
             (
                 vec!["insomnia", "x"],
-                "can't import \"insomnia\"; only postman",
+                "can't import \"insomnia\"; only postman or openapi",
             ),
             (vec!["postman"], "no collection file given"),
             (
@@ -336,6 +406,132 @@ mod tests {
         for (args, why) in errors {
             assert_eq!(parse_args(&words(&args)), Err(why.to_string()), "{args:?}");
         }
+    }
+
+    #[test]
+    fn arguments_name_one_spec() {
+        assert_eq!(
+            parse_args(&words(&["openapi", "api.yaml"])),
+            Ok(Command::OpenApi {
+                spec: "api.yaml".into()
+            })
+        );
+        assert_eq!(
+            parse_args(&words(&["openapi", "--help"])),
+            Ok(Command::Help)
+        );
+        let errors = [
+            (vec!["openapi"], "no spec file given"),
+            (vec!["openapi", "a.yaml", "-x"], "unknown option -x"),
+            (
+                vec!["openapi", "a.yaml", "b.yaml"],
+                "one spec file at a time; \"b.yaml\" is one too many",
+            ),
+        ];
+        for (args, why) in errors {
+            assert_eq!(parse_args(&words(&args)), Err(why.to_string()), "{args:?}");
+        }
+    }
+
+    const SPEC: &str = "openapi: 3.0.3
+info: {title: Pet Store}
+servers:
+  - {url: 'https://pets.example.com', description: prod}
+security: [{token: []}]
+components:
+  securitySchemes:
+    token: {type: http, scheme: bearer}
+paths:
+  /health:
+    get: {operationId: health, security: []}
+  /pets/{id}:
+    get: {operationId: getPet, tags: [pets]}
+    put:
+      operationId: putPet
+      tags: [pets]
+      requestBody:
+        content:
+          application/json: {example: {name: Rex}}
+";
+
+    fn import_spec(dir: &TempDir, spec: &Path) -> Result<String, String> {
+        let (root, db) = (dir.root(), dir.db());
+        let places = Places {
+            root: &root,
+            db: &db,
+        };
+        unlocked(|| import_openapi(spec, &places)).map_err(|e| errors::chain(e.as_ref()))
+    }
+
+    #[test]
+    fn a_spec_lands_as_a_folder_with_a_file_per_tag_and_an_environment_per_server() {
+        let dir = TempDir::new();
+        let spec = dir.put("pets.yaml", SPEC);
+        let report = import_spec(&dir, &spec).unwrap();
+        assert_eq!(
+            report,
+            "Imported 3 request(s) in 1 folder(s) into http/Pet Store\n\
+             Imported environment prod: 2 variable(s), 1 of them private"
+        );
+        let files: Vec<String> = dir.files().into_keys().collect();
+        assert_eq!(files, ["Pet Store/Pet Store.http", "Pet Store/pets.http"]);
+        assert_eq!(
+            dir.read("Pet Store/Pet Store.http"),
+            "### health\nGET {{baseUrl}}/health\n\n"
+        );
+        assert_eq!(
+            dir.read("Pet Store/pets.http"),
+            "### getPet\nGET {{baseUrl}}/pets/{{id}}\nAuthorization: Bearer {{token}}\n\n\
+             ### putPet\nPUT {{baseUrl}}/pets/{{id}}\nAuthorization: Bearer {{token}}\nContent-Type: application/json\n\n{\n  \"name\": \"Rex\"\n}\n\n"
+        );
+        let shared: Value = serde_json::from_str(&dir.read("http-client.env.json")).unwrap();
+        assert_eq!(
+            shared,
+            json!({"prod": {"baseUrl": "https://pets.example.com"}})
+        );
+        let private: Value =
+            serde_json::from_str(&dir.read("http-client.private.env.json")).unwrap();
+        assert_eq!(private, json!({"prod": {"token": ""}}));
+
+        let again = import_spec(&dir, &spec).unwrap_err();
+        assert!(
+            again.contains("a folder named \"Pet Store\" is already in ./http"),
+            "{again}"
+        );
+    }
+
+    #[test]
+    fn a_spec_whose_server_name_is_taken_writes_nothing_and_says_to_rename_it_in_the_spec() {
+        let dir = TempDir::new();
+        dir.put("http/http-client.env.json", r#"{"prod": {"baseUrl": "x"}}"#);
+        let spec = dir.put("pets.yaml", SPEC);
+        let err = import_spec(&dir, &spec).unwrap_err();
+        assert_eq!(
+            err,
+            "environment(s) prod already in ./http's env files; rename them in the spec or here first"
+        );
+        assert!(!dir.root().join("Pet Store").exists());
+    }
+
+    #[test]
+    fn a_spec_that_cannot_be_read_names_its_file() {
+        let dir = TempDir::new();
+        let spec = dir.put("old.json", r#"{"swagger": "2.0"}"#);
+        let err = import_spec(&dir, &spec).unwrap_err();
+        assert!(
+            err.starts_with(&format!("{}: this is a Swagger 2.0", spec.display())),
+            "{err}"
+        );
+        let (root, db) = (dir.root(), dir.db());
+        let places = Places {
+            root: &root,
+            db: &db,
+        };
+        let spec = dir.put("pets.yaml", SPEC).display().to_string();
+        assert_eq!(
+            main(&words(&["openapi", &spec]), &places),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]
@@ -387,9 +583,8 @@ mod tests {
             dir.read("Shop/Shop.http"),
             "### Login\nPOST {{base}}/login\nContent-Type: application/json\n\n{\"u\": 1}\n\n"
         );
-        let shared: serde_json::Value =
-            serde_json::from_str(&dir.read("http-client.env.json")).unwrap();
-        let private: serde_json::Value =
+        let shared: Value = serde_json::from_str(&dir.read("http-client.env.json")).unwrap();
+        let private: Value =
             serde_json::from_str(&dir.read("http-client.private.env.json")).unwrap();
         assert_eq!(shared, json!({"dev": {"base": "http://dev"}}));
         assert_eq!(private, json!({"dev": {"password": "pw", "apiKey": "k-1"}}));
@@ -409,8 +604,7 @@ mod tests {
         let dir = TempDir::new();
         let collection = dir.put("c.json", COLLECTION);
         import_into(&dir, &collection, &[]).unwrap();
-        let shared: serde_json::Value =
-            serde_json::from_str(&dir.read("http-client.env.json")).unwrap();
+        let shared: Value = serde_json::from_str(&dir.read("http-client.env.json")).unwrap();
         assert_eq!(shared, json!({"Shop": {"base": "http://shop"}}));
     }
 

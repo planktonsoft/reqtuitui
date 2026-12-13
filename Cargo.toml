@@ -34,6 +34,7 @@ cookie = "0.18"
 dirs = "6"
 boa_engine = "0.22.0"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+serde-saphyr = "3"
 
 # The profile that 'dist' will build with
 [profile.dist]

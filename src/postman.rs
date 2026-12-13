@@ -593,7 +593,7 @@ fn form_body(fields: &[Pair], notes: &mut Vec<String>) -> String {
 
 /// `text` percent-encoded for a form body, leaving `{{name}}` placeholders as they are so
 /// they are still filled in when sent.
-fn form_encode(text: &str) -> String {
+pub(crate) fn form_encode(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("{{") {
@@ -928,13 +928,15 @@ fn variable(key: &str, value: &Value, kind: &str) -> EnvVariable {
 // Placing the import
 // -----------------------------------------
 
-/// Why the import would overwrite something: a folder of `tree_items` with the collection's
-/// name, or an environment in `existing` with one of `new`'s names. Nothing is written then.
+/// Why the import would overwrite something: a folder of `tree_items` with the imported
+/// folder's name, or an environment in `existing` with one of `new`'s names. Nothing is
+/// written then. `source` names where to rename things: "Postman", "the spec".
 pub fn clash(
     tree_items: &[CollectionItem],
     folder: &str,
     existing: &[Environment],
     new: &[Environment],
+    source: &str,
 ) -> Option<String> {
     let folder_taken = tree_items.iter().any(|item| match item {
         CollectionItem::Folder(f) => f.name == folder,
@@ -948,7 +950,7 @@ pub fn clash(
     let twice = repeated_names(new);
     if !twice.is_empty() {
         return Some(format!(
-            "environment(s) {} given more than once; each would overwrite the last, so rename them in Postman first",
+            "environment(s) {} given more than once; each would overwrite the last, so rename them in {source} first",
             twice.join(", ")
         ));
     }
@@ -959,7 +961,7 @@ pub fn clash(
         .collect();
     (!taken.is_empty()).then(|| {
         format!(
-            "environment(s) {} already in ./http's env files; rename them in Postman or here first",
+            "environment(s) {} already in ./http's env files; rename them in {source} or here first",
             taken.join(", ")
         )
     })
@@ -991,11 +993,11 @@ pub fn counts(items: &[CollectionItem]) -> (usize, usize) {
 }
 
 /// The report of an import: what was written, then what was left out, one line each.
-pub fn report(imported: &Imported, envs: &[Environment], notes: &[Note]) -> String {
-    let (requests, folders) = counts(&imported.folder.items);
+pub fn report(folder: &Folder, envs: &[Environment], notes: &[Note]) -> String {
+    let (requests, folders) = counts(&folder.items);
     let mut lines = vec![format!(
         "Imported {requests} request(s) in {folders} folder(s) into http/{}",
-        imported.folder.name
+        folder.name
     )];
     for env in envs {
         let private = env.variables.iter().filter(|v| v.private).count();
@@ -1018,7 +1020,7 @@ pub fn report(imported: &Imported, envs: &[Environment], notes: &[Note]) -> Stri
 
 /// `name` as a folder name a `.http` workspace can hold: no `/`, `\`, line breaks or
 /// leading dot.
-fn folder_name(name: &str) -> String {
+pub(crate) fn folder_name(name: &str) -> String {
     let cleaned: String = one_line(name)
         .chars()
         .map(|c| {
@@ -1040,7 +1042,7 @@ fn folder_name(name: &str) -> String {
 }
 
 /// `name` on one line.
-fn one_line(name: &str) -> String {
+pub(crate) fn one_line(name: &str) -> String {
     name.split(['\n', '\r'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1061,7 +1063,7 @@ fn unique(name: String, taken: &mut HashSet<String>) -> String {
 }
 
 /// A JSON scalar as text; `null` and anything else is `None`.
-fn text(value: &Value) -> Option<String> {
+pub(crate) fn text(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -1460,16 +1462,16 @@ mod tests {
         let dev = || named_environment("dev", vec![]);
         let qa = || named_environment("qa", vec![]);
         assert_eq!(
-            clash(&tree, "Shop", &[], &[]).as_deref(),
+            clash(&tree, "Shop", &[], &[], "Postman").as_deref(),
             Some("a folder named \"Shop\" is already in ./http; rename or move it first")
         );
         assert_eq!(
-            clash(&tree, "r", &[dev()], &[qa()]),
+            clash(&tree, "r", &[dev()], &[qa()], "Postman"),
             None,
             "a request is not a folder"
         );
         assert_eq!(
-            clash(&tree, "New", &[dev(), qa()], &[qa(), dev()]).as_deref(),
+            clash(&tree, "New", &[dev(), qa()], &[qa(), dev()], "Postman").as_deref(),
             Some(
                 "environment(s) qa, dev already in ./http's env files; rename them in Postman or here first"
             )
@@ -1481,12 +1483,15 @@ mod tests {
         let env = |name: &str| named_environment(name, vec![]);
         let given = [env("dev"), env("qa"), env("dev"), env("dev"), env("qa")];
         assert_eq!(
-            clash(&[], "New", &[env("dev")], &given).as_deref(),
+            clash(&[], "New", &[env("dev")], &given, "Postman").as_deref(),
             Some(
                 "environment(s) dev, qa given more than once; each would overwrite the last, so rename them in Postman first"
             )
         );
-        assert_eq!(clash(&[], "New", &[], &[env("dev"), env("qa")]), None);
+        assert_eq!(
+            clash(&[], "New", &[], &[env("dev"), env("qa")], "Postman"),
+            None
+        );
     }
 
     #[test]
@@ -1502,13 +1507,13 @@ mod tests {
             ],
         );
         assert_eq!(
-            report(&imported, &[env], &imported.notes),
+            report(&imported.folder, &[env], &imported.notes),
             "Imported 1 request(s) in 1 folder(s) into http/Shop\n\
              Imported environment dev: 2 variable(s), 1 of them private\n\
              Not imported as-is (1):\n  Shop: \"x\" is neither a request nor a folder; left out"
         );
         assert_eq!(
-            report(&imported, &[], &[]),
+            report(&imported.folder, &[], &[]),
             "Imported 1 request(s) in 1 folder(s) into http/Shop"
         );
     }
