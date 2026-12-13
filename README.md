@@ -511,6 +511,21 @@ Run it in the directory you start reqtuitui in. It writes into `./http`:
 
 It then prints what it imported and every item it left out or changed, so nothing goes missing without a word: scripts (`pm.*` can't run here), form-data and file bodies, other auth types (OAuth 2, AWS, Digest...), methods a `.http` file can't send, disabled headers, parameters and variables, saved example responses, dynamic variables like `{{$guid}}`, and a literal password or token now written in a `.http` file (move it to a private env variable).
 
+### Importing from OpenAPI
+
+```bash
+reqtuitui import openapi petstore.yaml
+```
+
+Run it in the directory you start reqtuitui in. It reads an OpenAPI 3.0 or 3.1 description, JSON or YAML, from a file (to import one from a URL, download it first with `curl -o`), and writes into `./http`:
+
+- The API becomes one folder named after its title, with a `.http` file per tag. Each operation goes in the file of its first tag; untagged ones go in the folder's own file. A request is named after its `operationId`, or its method and path.
+- A request is `{{baseUrl}}` and the path, with path parameters as variables (`/pets/{{petId}}`). Required query and header parameters are filled with their example, default or first enum value, or else a `{{name}}` variable. A JSON body is the spec's example, or a sample built from its schema: every property, a placeholder by type (`"string"`, `0`, `false`, a date for `format: date`) and an enum's first value. `$ref`s inside the spec are followed, and a schema that refers to itself stops at `null`.
+- Each server becomes an environment holding `baseUrl`, its variables at their defaults, named after its description (else its URL). A request's Bearer, Basic or API-key auth becomes a header or query parameter holding a variable (`Authorization: Bearer {{bearerAuth}}`); those variables go, empty, into the git-ignored `http-client.private.env.json` for you to fill in. The app finds these env files in `./http`; `reqtuitui run` and `send` look beside the `.http` file, so pass `--env-file http/http-client.env.json --private-env-file http/http-client.private.env.json` to them.
+- Nothing is overwritten: if the folder or an environment name is already taken, nothing is written. A tag file whose name differs only in case from another, or matches the folder's own file, gets a number (`pets 2`), as macOS and Windows would see them as one file.
+
+It then prints what it imported and everything it left out: OAuth 2, OpenID Connect and other auth, non-JSON bodies, cookie parameters, `TRACE` operations, callbacks and webhooks, servers set on one path or operation, `$ref`s into other files, and a count of the optional parameters it didn't add. Swagger 2.0 isn't read; convert it to OpenAPI 3 first (`swagger2openapi`, or editor.swagger.io's *Edit* → *Convert to OpenAPI 3*).
+
 ### Themes
 
 Colours come from a theme. `dark` (the default) and `light` are built in; choose one in `config.toml` in reqtuitui's config folder (`~/.config/reqtuitui/` on Linux, `~/Library/Application Support/reqtuitui/` on macOS):

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `reqtuitui import openapi <spec>` imports an OpenAPI 3.0 or 3.1 description, JSON or YAML, into `./http` (#138). The API becomes one folder with a `.http` file per tag. Each operation is a request on `{{baseUrl}}`: path parameters as variables, required parameters filled with their example, and a JSON body from the example or a sample built from its schema. Each server becomes an environment holding `baseUrl`, and Bearer, Basic and API-key auth become headers or query parameters whose variables go, empty, into the private env file. Nothing is overwritten, and everything left out is listed.
+
 ## [0.10.0] - 2026-12-12
 
 ### Added
