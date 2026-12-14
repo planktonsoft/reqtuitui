@@ -284,8 +284,10 @@ fn moved(source: &impl Source, offset_ms: i64) -> i64 {
 
 /// A version 4 UUID from 128 random bits.
 fn uuid(source: &mut impl Source) -> String {
-    let bits = (u128::from(source.next()) << 64) | u128::from(source.next());
-    uuid::Builder::from_random_bytes(bits.to_be_bytes())
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&source.next().to_be_bytes());
+    bytes[8..].copy_from_slice(&source.next().to_be_bytes());
+    uuid::Builder::from_random_bytes(bytes)
         .into_uuid()
         .to_string()
 }
@@ -793,6 +795,36 @@ mod tests {
         assert_ne!(live.next(), live.next());
         assert_eq!(live.env("REQTUITUI_SURELY_UNSET_VARIABLE"), None);
         assert!(live.env("PATH").is_some());
+    }
+
+    /// Hands out the given bits in order.
+    struct Scripted(Vec<u64>);
+
+    impl Source for Scripted {
+        fn now_ms(&self) -> i64 {
+            0
+        }
+        fn next(&mut self) -> u64 {
+            self.0.remove(0)
+        }
+        fn env(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_uuid_is_its_random_bits_in_order_marked_version_4() {
+        let mut bits = Scripted(vec![0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]);
+        // Byte 6 takes the version (4) and byte 8 the variant (10xx) over the drawn bits.
+        assert_eq!(uuid(&mut bits), "01234567-89ab-4def-bedc-ba9876543210");
+    }
+
+    #[test]
+    fn the_unit_number_uses_the_top_53_bits() {
+        assert_eq!(unit(0), 0.0);
+        assert_eq!(unit(1 << 63), 0.5);
+        assert_eq!(unit(u64::MAX), 1.0 - f64::EPSILON / 2.0);
+        assert_eq!(unit((1 << 11) - 1), 0.0, "the low 11 bits don't count");
     }
 
     proptest! {
