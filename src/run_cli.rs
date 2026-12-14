@@ -169,21 +169,41 @@ pub(crate) fn env_folder(path: &Path, root: &Path) -> Result<PathBuf, Box<dyn Er
         return Ok(dir);
     }
     // Compared in canonical form, so `http/a/..` and `./http` are seen to be in `http`.
-    // A root that doesn't exist holds no env files, and leaves `dir` as it was.
-    let (Ok(canonical), Ok(root)) = (dir.canonicalize(), root.canonicalize()) else {
+    // A folder or root that doesn't exist holds no env files, and leaves `dir` as it was.
+    let (Some(canonical), Some(root)) = (existing(&dir)?, existing(root)?) else {
         return Ok(dir);
     };
-    for folder in search_folders(&canonical, &root) {
+    for (up, folder) in search_folders(&canonical, &root).into_iter().enumerate() {
         if has_env_file(&folder)? {
-            return Ok(folder);
+            return Ok(as_given(&dir, up, folder));
         }
     }
     Ok(dir)
 }
 
+/// The canonical form of `path`, or none when it doesn't exist.
+fn existing(path: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    match path.canonicalize() {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(file_error("resolve", path)(e).into()),
+    }
+}
+
+/// `folder`, which is `up` folders above `dir`, written the way `dir` was (`http`, not
+/// `/home/me/project/http`), so it reads like the paths given. Where going up `dir` by its
+/// words lands elsewhere (`a/..`, a link), it stays canonical. Only the form is chosen
+/// here: `folder` itself was found already.
+fn as_given(dir: &Path, up: usize, folder: PathBuf) -> PathBuf {
+    dir.ancestors()
+        .nth(up)
+        .filter(|above| above.canonicalize().is_ok_and(|c| c == folder))
+        .map_or(folder, Path::to_path_buf)
+}
+
 /// The folders env files are looked for in, nearest first: `dir` and each folder above it
 /// up to `root`, when `dir` is in `root`; else `dir` alone. Both are canonical paths.
-pub(crate) fn search_folders(dir: &Path, root: &Path) -> Vec<PathBuf> {
+fn search_folders(dir: &Path, root: &Path) -> Vec<PathBuf> {
     match dir.starts_with(root) {
         true => dir
             .ancestors()
@@ -737,17 +757,20 @@ GET http://h/fail
         let dir = TempDir::new();
         let file = dir.put("http/api/pets/a.http", "");
         let root = dir.0.join("http");
-        let canonical = |p: &Path| p.canonicalize().unwrap();
         let found = |path: &Path| env_folder(path, &root).unwrap();
 
         // None anywhere: the folder beside the file, as before.
         assert_eq!(found(&file), dir.0.join("http/api/pets"));
         dir.put("http/http-client.env.json", "{}");
-        assert_eq!(found(&file), canonical(&root), "the root itself counts");
+        assert_eq!(
+            found(&file),
+            root,
+            "the root itself counts, written as given"
+        );
         dir.put("http/api/http-client.private.env.json", "{}");
         assert_eq!(
             found(&file),
-            canonical(&dir.0.join("http/api")),
+            dir.0.join("http/api"),
             "the nearest folder holding either file"
         );
         dir.put("http/api/pets/http-client.env.json", "{}");
@@ -764,6 +787,25 @@ GET http://h/fail
         assert_eq!(found(&outside), dir.0.join("other"));
         let no_root = env_folder(&dir.0.join("http/api/x/c.http"), &dir.0.join("gone"));
         assert_eq!(no_root.unwrap(), dir.0.join("http/api/x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_shown_canonical_and_a_bad_root_is_an_error() {
+        let dir = TempDir::new();
+        dir.put("http/api/pets/a.http", "");
+        dir.put("http/api/http-client.env.json", "{}");
+        let root = dir.0.join("http");
+        std::os::unix::fs::symlink(dir.0.join("http/api/pets"), root.join("link")).unwrap();
+        // One folder above `link` by its words is `http`, but the env files are above `pets`.
+        let found = env_folder(&root.join("link/a.http"), &root).unwrap();
+        assert_eq!(found, dir.0.join("http/api").canonicalize().unwrap());
+
+        let looped = dir.0.join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let err = env_folder(&root.join("link/a.http"), &looped).unwrap_err();
+        let err = err.to_string();
+        assert!(err.starts_with("resolve ") && err.contains("loop"), "{err}");
     }
 
     #[test]

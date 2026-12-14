@@ -73,26 +73,28 @@ fn read_files(paths: &[PathBuf]) -> Result<Vec<FileEntry>, Box<dyn Error>> {
 }
 
 /// The env files that serve each of `paths`, found as `send` and `run` find them below the
-/// workspace `root`: one folder once, in the order first named.
+/// workspace `root`: one folder once, in the order first named, read once.
 fn env_folders(paths: &[PathBuf], root: &Path) -> Vec<EnvFolder> {
-    let mut folders: Vec<EnvFolder> = vec![];
-    for folder in paths.iter().map(|p| found_folder(p, root)) {
-        if !folders.iter().any(|f| f.folder == folder.folder) {
-            folders.push(folder);
+    let mut seen: Vec<PathBuf> = vec![];
+    let mut folders = vec![];
+    for path in paths {
+        match run_cli::env_folder(path, root) {
+            Ok(dir) => {
+                // `http` and `./http` are one folder. A folder that can't be resolved is
+                // its own key; reading it below reports what is wrong with it.
+                let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    folders.push(env_folder(&dir));
+                }
+            }
+            Err(e) => folders.push(EnvFolder {
+                folder: env_dir(path).display().to_string(),
+                environments: Err(format!("env files for {}: {e}", path.display())),
+            }),
         }
     }
     folders
-}
-
-/// The environments in the env files that serve `path`, or why they can't be found or read.
-fn found_folder(path: &Path, root: &Path) -> EnvFolder {
-    match run_cli::env_folder(path, root) {
-        Ok(dir) => env_folder(&dir),
-        Err(e) => EnvFolder {
-            folder: env_dir(path).display().to_string(),
-            environments: Err(format!("env files for {}: {e}", path.display())),
-        },
-    }
 }
 
 /// The environments in the env files of `dir`, or why they can't be read.
@@ -184,14 +186,16 @@ mod tests {
     #[test]
     fn a_file_deep_in_the_workspace_lists_the_env_files_above_it_once() {
         let dir = TempDir::new(&[
+            ("http/r.http", ""),
             ("http/api/a.http", ""),
             ("http/api/pets/b.http", ""),
             ("http/http-client.env.json", r#"{"dev": {"host": "h"}}"#),
             ("other/c.http", ""),
         ]);
         let paths = [
+            dir.path("http/r.http"),
             dir.path("http/api/a.http"),
-            dir.path("http/api/pets/b.http"),
+            dir.path("http/./api/pets/b.http"),
             dir.path("other/c.http"),
         ];
         let folders = env_folders(&paths, &dir.path("http"));
@@ -199,11 +203,10 @@ mod tests {
             .iter()
             .map(|f| (f.folder.clone(), f.environments.as_ref().unwrap().len()))
             .collect();
-        let root = dir.path("http").canonicalize().unwrap();
         assert_eq!(
             found,
             [
-                (root.display().to_string(), 1),
+                (dir.path("http").display().to_string(), 1),
                 (dir.path("other").display().to_string(), 0)
             ]
         );
