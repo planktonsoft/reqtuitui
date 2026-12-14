@@ -30,6 +30,7 @@ use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
 use crate::config;
 use crate::cookies::{CookieJar, unix_now};
 use crate::curl_export;
+use crate::dynamic;
 use crate::engine::HttpManager;
 use crate::env_file::{self, EnvFiles};
 use crate::errors;
@@ -472,6 +473,8 @@ impl Shell<'_> {
                 insecure,
             } => {
                 let sent = curl_export::filled(*request, env.as_ref(), &app.cookie_jar, unix_now());
+                // curl can't draw values, so the copy carries one of each.
+                let sent = dynamic::fill_request(sent, &mut dynamic::Live::now())?;
                 curl_export::command(&sent, insecure)
             }
             other => unreachable!("not a copy effect: {other:?}"),
@@ -746,6 +749,9 @@ pub fn http_executor(
     move |req, env, jar| {
         let http = Arc::clone(&http);
         Box::pin(async move {
+            // Drawn here, as each request goes out, so a load's every send and a run's
+            // every request get values of their own.
+            let (req, env) = dynamic::for_send(req, env, &mut dynamic::Live::now())?;
             http.execute(req, env.as_ref(), &jar)
                 .await
                 .map_err(|e| errors::chain(&e))

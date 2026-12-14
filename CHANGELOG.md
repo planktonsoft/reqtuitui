@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Dynamic variables (#142): `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$random.integer(1, 7)}}`, `{{$random.email}}` and the rest of JetBrains HTTP Client's `$random.*` (no faker names), plus REST Client's `$guid`, `$datetime iso8601|rfc1123`, `$randomInt min max`, offsets such as `-1 d` and `$processEnv`. Each occurrence gets a fresh value as the request goes out, in the app, `run`, `send`, `mcp`, and on every send of a `load`. A name reqtuitui doesn't know stops the request and says why.
 - `reqtuitui import openapi <spec>` imports an OpenAPI 3.0 or 3.1 description, JSON or YAML, into `./http` (#138). The API becomes one folder with a `.http` file per tag. Each operation is a request on `{{baseUrl}}`: path parameters as variables, required parameters filled with their example, and a JSON body from the example or a sample built from its schema. Each server becomes an environment holding `baseUrl`, and Bearer, Basic and API-key auth become headers or query parameters whose variables go, empty, into the private env file. Nothing is overwritten, and everything left out is listed.
 
 ### Changed

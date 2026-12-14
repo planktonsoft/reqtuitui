@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::dynamic;
 use crate::handler::HandlerOutcome;
 use crate::http_file;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment};
@@ -236,18 +237,25 @@ fn undefined(request: &ApiRequest, env: Option<&Environment>) -> Option<String> 
         .chain(body)
         .find_map(|text| {
             let filled = parser.parse_string(text, env);
-            // The engine fills auth tokens, and says itself when it can't.
+            // The engine fills auth tokens, and dynamic variables are drawn as the request
+            // goes out; one that can't be drawn is reported here, before anything is sent.
             variables::placeholders(&filled)
-                .find(|name| oauth::token_id(name).is_none())
+                .find(|name| oauth::token_id(name).is_none() && !is_drawn(name))
                 .map(String::from)
         })
 }
 
+/// Whether `name` is a dynamic variable that can be drawn when the request is sent.
+fn is_drawn(name: &str) -> bool {
+    matches!(dynamic::parse(name), Some(Ok(_)))
+}
+
 fn undefined_message(name: &str, env: Option<&Environment>) -> String {
     match env {
-        _ if name.starts_with('$') => {
-            format!("{{{{{name}}}}}: dynamic variables are not supported yet")
-        }
+        _ if name.starts_with('$') => match dynamic::parse(name) {
+            Some(Err(why)) => format!("{{{{{name}}}}}: {why}"),
+            _ => format!("{{{{{name}}}}}: not a dynamic variable reqtuitui knows"),
+        },
         Some(env) => format!(
             "{{{{{name}}}}} is not defined in environment '{}'",
             env.name
@@ -694,9 +702,19 @@ mod tests {
                 "{{side}} is not defined in environment 'dev'",
             ),
             (
-                request("http://h/{{$uuid}}", "1", None),
+                request("http://h/{{$nope}}", "1", None),
                 Some(&dev),
-                "{{$uuid}}: dynamic variables are not supported yet",
+                "{{$nope}}: not a dynamic variable reqtuitui knows",
+            ),
+            (
+                request("http://h", "{{$randomInt 1}}", None),
+                None,
+                "{{$randomInt 1}}: takes two bounds, from and to, or none",
+            ),
+            (
+                request("http://h/{{$auth.secret}}", "1", None),
+                Some(&dev),
+                "{{$auth.secret}}: not a dynamic variable reqtuitui knows",
             ),
             (
                 request("http://h", "{{a.response.body.*}}", None),
@@ -710,6 +728,14 @@ mod tests {
                 Some(why.to_string())
             );
         }
+    }
+
+    #[test]
+    fn a_dynamic_variable_is_left_to_be_drawn_as_the_request_goes_out() {
+        let req = request("http://h/{{$uuid}}", "{{ $random.integer(1, 7) }}", None);
+        let ready = prepare(req, &BTreeMap::new(), &no_response, None).unwrap();
+        assert_eq!(ready.url, "http://h/{{$uuid}}");
+        assert_eq!(ready.headers["X-A"], "{{ $random.integer(1, 7) }}");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::cookies::{CookieJar, unix_now};
 use crate::curl_export;
+use crate::dynamic;
 use crate::engine::HttpManager;
 use crate::errors;
 use crate::export::{self, Command};
@@ -95,8 +96,10 @@ pub(crate) async fn start(
     let Some((ready, jar)) = ready(&plan, execute, err).await? else {
         return Ok(1);
     };
-    let ready = ready.map_err(|why| format!("{}#{}: {why}", plan.name, asked_name(options)))?;
-    let env = plan.env;
+    // oha sends one request over and over, so the command carries one value of each.
+    let (ready, env) = ready
+        .and_then(|ready| dynamic::for_send(ready, plan.env, &mut dynamic::Live::now()))
+        .map_err(|why| format!("{}#{}: {why}", plan.name, asked_name(options)))?;
     let filled = curl_export::filled(ready, env.as_ref(), &jar, unix_now());
     match tokens(filled, env.clone()).await {
         Ok(filled) => {
