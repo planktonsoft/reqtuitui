@@ -108,25 +108,27 @@ pub fn read_error(path: &Path, source: io::Error) -> Box<dyn Error> {
     Box::new(file_error("read", path)(source))
 }
 
-/// The environment `--env` names, from the env files: those given, else the ones next to
-/// the first file (or in the first folder), as JetBrains' `ijhttp` finds them. No `--env`
-/// is no environment.
+/// The environment `--env` names, from the env files: those given, else the ones
+/// [`env_folder`] finds for the first file (or folder). No `--env` is no environment.
 fn environment(options: &Options) -> Result<Option<Environment>, Box<dyn Error>> {
     let files = EnvFiles {
         shared: options.env_file.as_deref(),
         private: options.private_env_file.as_deref(),
+        root: Path::new(crate::WORKSPACE_ROOT),
     };
     named_environment(options.env.as_deref(), files, &options.paths[0])
 }
 
-/// The env files given on the command line, if any.
+/// Where the env files come from: those given on the command line, if any, else the ones
+/// [`env_folder`] finds below `root`.
 pub struct EnvFiles<'a> {
     pub shared: Option<&'a Path>,
     pub private: Option<&'a Path>,
+    pub root: &'a Path,
 }
 
-/// The environment `name`, from `files`, else the env files next to `first` (a file or
-/// folder). No name is no environment.
+/// The environment `name`, from `files`, else the env files [`env_folder`] finds for
+/// `first` (a file or folder). No name is no environment.
 pub fn named_environment(
     name: Option<&str>,
     files: EnvFiles,
@@ -135,7 +137,7 @@ pub fn named_environment(
     let Some(name) = name else {
         return Ok(None);
     };
-    let dir = env_dir(first);
+    let dir = env_folder(first, files.root)?;
     let shared = env_text(files.shared, &dir.join(SHARED_FILE))?;
     let private = env_text(files.private, &dir.join(PRIVATE_FILE))?;
     let envs = env_file::parse(shared.as_deref(), private.as_deref())?.environments();
@@ -154,6 +156,73 @@ pub(crate) fn env_dir(path: &Path) -> PathBuf {
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
     }
+}
+
+/// The folder whose env files serve `path` (a file or folder): the one beside it when that
+/// holds either env file, else the nearest folder above it, up to the workspace `root`,
+/// that holds one (#139). Shared and private files are read as a pair from that one folder,
+/// as the app reads them. Where none holds one, or `path` is outside `root`, it is the
+/// folder beside `path`.
+pub(crate) fn env_folder(path: &Path, root: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = env_dir(path);
+    if has_env_file(&dir)? {
+        return Ok(dir);
+    }
+    // Compared in canonical form, so `http/a/..` and `./http` are seen to be in `http`.
+    // A folder or root that doesn't exist holds no env files, and leaves `dir` as it was.
+    let (Some(canonical), Some(root)) = (existing(&dir)?, existing(root)?) else {
+        return Ok(dir);
+    };
+    for (up, folder) in search_folders(&canonical, &root).into_iter().enumerate() {
+        if has_env_file(&folder)? {
+            return Ok(as_given(&dir, up, folder));
+        }
+    }
+    Ok(dir)
+}
+
+/// The canonical form of `path`, or none when it doesn't exist.
+fn existing(path: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    match path.canonicalize() {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(file_error("resolve", path)(e).into()),
+    }
+}
+
+/// `folder`, which is `up` folders above `dir`, written the way `dir` was (`http`, not
+/// `/home/me/project/http`), so it reads like the paths given. Where going up `dir` by its
+/// words lands elsewhere (`a/..`, a link), it stays canonical. Only the form is chosen
+/// here: `folder` itself was found already.
+fn as_given(dir: &Path, up: usize, folder: PathBuf) -> PathBuf {
+    dir.ancestors()
+        .nth(up)
+        .filter(|above| above.canonicalize().is_ok_and(|c| c == folder))
+        .map_or(folder, Path::to_path_buf)
+}
+
+/// The folders env files are looked for in, nearest first: `dir` and each folder above it
+/// up to `root`, when `dir` is in `root`; else `dir` alone. Both are canonical paths.
+fn search_folders(dir: &Path, root: &Path) -> Vec<PathBuf> {
+    match dir.starts_with(root) {
+        true => dir
+            .ancestors()
+            .take_while(|folder| folder.starts_with(root))
+            .map(Path::to_path_buf)
+            .collect(),
+        false => vec![dir.to_path_buf()],
+    }
+}
+
+/// Whether `dir` holds the shared or the private env file.
+fn has_env_file(dir: &Path) -> Result<bool, Box<dyn Error>> {
+    for name in [SHARED_FILE, PRIVATE_FILE] {
+        let path = dir.join(name);
+        if path.try_exists().map_err(file_error("look for", &path))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The text of `given`, which must exist, or else of `default`, if it exists.
@@ -681,6 +750,131 @@ GET http://h/fail
         assert_eq!(env_dir(&file), dir.0.join("api"));
         assert_eq!(env_dir(&dir.0.join("api")), dir.0.join("api"));
         assert_eq!(env_dir(Path::new("a.http")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn env_files_are_found_in_the_nearest_folder_up_to_the_workspace_root() {
+        let dir = TempDir::new();
+        let file = dir.put("http/api/pets/a.http", "");
+        let root = dir.0.join("http");
+        let found = |path: &Path| env_folder(path, &root).unwrap();
+
+        // None anywhere: the folder beside the file, as before.
+        assert_eq!(found(&file), dir.0.join("http/api/pets"));
+        dir.put("http/http-client.env.json", "{}");
+        assert_eq!(
+            found(&file),
+            root,
+            "the root itself counts, written as given"
+        );
+        dir.put("http/api/http-client.private.env.json", "{}");
+        assert_eq!(
+            found(&file),
+            dir.0.join("http/api"),
+            "the nearest folder holding either file"
+        );
+        dir.put("http/api/pets/http-client.env.json", "{}");
+        assert_eq!(
+            found(&file),
+            dir.0.join("http/api/pets"),
+            "the folder beside the file first, as given"
+        );
+        assert_eq!(found(&dir.0.join("http/api")), dir.0.join("http/api"));
+
+        // Outside the root, or with no root, only the folder beside it.
+        dir.put("http-client.env.json", "{}");
+        let outside = dir.put("other/b.http", "");
+        assert_eq!(found(&outside), dir.0.join("other"));
+        let no_root = env_folder(&dir.0.join("http/api/x/c.http"), &dir.0.join("gone"));
+        assert_eq!(no_root.unwrap(), dir.0.join("http/api/x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_shown_canonical_and_a_bad_root_is_an_error() {
+        let dir = TempDir::new();
+        dir.put("http/api/pets/a.http", "");
+        dir.put("http/api/http-client.env.json", "{}");
+        let root = dir.0.join("http");
+        std::os::unix::fs::symlink(dir.0.join("http/api/pets"), root.join("link")).unwrap();
+        // One folder above `link` by its words is `http`, but the env files are above `pets`.
+        let found = env_folder(&root.join("link/a.http"), &root).unwrap();
+        assert_eq!(found, dir.0.join("http/api").canonicalize().unwrap());
+
+        let looped = dir.0.join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let err = env_folder(&root.join("link/a.http"), &looped).unwrap_err();
+        let err = err.to_string();
+        assert!(err.starts_with("resolve ") && err.contains("loop"), "{err}");
+    }
+
+    #[test]
+    fn a_found_folder_gives_both_env_files_and_the_given_ones_still_win() {
+        let dir = TempDir::new();
+        let file = dir.put("http/api/a.http", "GET {{host}}\n");
+        dir.put("http/http-client.env.json", r#"{"dev": {"host": "h"}}"#);
+        dir.put(
+            "http/api/http-client.private.env.json",
+            r#"{"qa": {"host": "q"}}"#,
+        );
+        let root = dir.0.join("http");
+        let files = |shared| EnvFiles {
+            shared,
+            private: None,
+            root: &root,
+        };
+        let qa = named_environment(Some("qa"), files(None), &file).unwrap();
+        assert_eq!(qa.unwrap().variables[0].value, "q");
+        let dev = named_environment(Some("dev"), files(None), &file).unwrap_err();
+        assert!(
+            dev.to_string().ends_with("(found: qa)"),
+            "the shared file above the pair's folder is not read: {dev}"
+        );
+        let given = dir.put("given.json", r#"{"dev": {"host": "g"}}"#);
+        let dev = named_environment(Some("dev"), files(Some(&given)), &file).unwrap();
+        assert_eq!(dev.unwrap().variables[0].value, "g");
+    }
+
+    #[test]
+    fn the_folders_searched_run_from_the_folder_up_to_the_root() {
+        let root = Path::new("/w/http");
+        assert_eq!(
+            search_folders(Path::new("/w/http/a/b"), root),
+            [
+                PathBuf::from("/w/http/a/b"),
+                PathBuf::from("/w/http/a"),
+                PathBuf::from("/w/http")
+            ]
+        );
+        assert_eq!(search_folders(root, root), [root.to_path_buf()]);
+        assert_eq!(
+            search_folders(Path::new("/w/https/a"), root),
+            [PathBuf::from("/w/https/a")],
+            "a sibling whose name starts like the root is outside it"
+        );
+        assert_eq!(search_folders(Path::new("/w"), root), [PathBuf::from("/w")]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn search_folders_climb_one_level_at_a_time_and_stay_in_the_root(
+            root in proptest::collection::vec("[a-z]{1,3}", 1..4),
+            below in proptest::collection::vec("[a-z]{1,3}", 0..5),
+            outside in "[a-z]{1,3}",
+        ) {
+            let root: PathBuf = std::iter::once("/".to_string()).chain(root).collect();
+            let dir = below.iter().fold(root.clone(), |dir, name| dir.join(name));
+            let folders = search_folders(&dir, &root);
+            proptest::prop_assert_eq!(folders.len(), below.len() + 1);
+            proptest::prop_assert_eq!(&folders[0], &dir);
+            proptest::prop_assert_eq!(folders.last().unwrap(), &root);
+            for pair in folders.windows(2) {
+                proptest::prop_assert_eq!(pair[0].parent(), Some(pair[1].as_path()));
+            }
+            // A folder not in the root is searched alone.
+            let away = root.parent().unwrap().join(format!("{outside}~"));
+            proptest::prop_assert_eq!(search_folders(&away, &root), vec![away.clone()]);
+        }
     }
 
     #[test]

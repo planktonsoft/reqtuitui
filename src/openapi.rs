@@ -353,7 +353,7 @@ impl<'a> Reader<'a> {
     // -----------------------------------------
 
     /// The security schemes in `components.securitySchemes`, by their name in the spec.
-    fn schemes(&mut self) -> Vec<(String, Scheme)> {
+    fn schemes(&self) -> Vec<(String, Scheme)> {
         let schemes = self
             .doc
             .pointer("/components/securitySchemes")

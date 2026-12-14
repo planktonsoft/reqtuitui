@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::io::{self, Write};
+use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -144,6 +145,7 @@ pub(crate) fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
     let files = EnvFiles {
         shared: options.env_file.as_deref(),
         private: options.private_env_file.as_deref(),
+        root: Path::new(crate::WORKSPACE_ROOT),
     };
     let env = run_cli::named_environment(options.env.as_deref(), files, &options.file)?;
     Ok(Plan {

@@ -342,7 +342,7 @@ api/login.http
 
 - Files run in the order given; a folder runs its `.http` files by path, skipping hidden folders. Globals set by `client.global.set` last the whole run, and request variables read the request's own file, as in the TUI. Each run starts with an empty cookie jar.
 - A request passes when it was answered and its handlers ran without an error and with every test passing. A status such as 404 does not fail a request on its own: assert what you expect in a handler. A `{{name}}` that nothing fills in stops that request, where the TUI would send it as text.
-- `--env <name>` picks an environment from `http-client.env.json` and `http-client.private.env.json` next to the first file (or in the first folder), as JetBrains' `ijhttp` finds them; `--env-file` and `--private-env-file` give other files.
+- `--env <name>` picks an environment from `http-client.env.json` and `http-client.private.env.json` next to the first file (or in the first folder), as JetBrains' `ijhttp` finds them. For a file inside `./http` with neither beside it, reqtuitui looks in the folders above it, up to `./http`, and reads both from the nearest folder that holds either one, so `send http/api/pets.http` finds the env files the app keeps in `http/`. `--env-file` and `--private-env-file` give other files.
 - `--report junit` writes `reports/report.xml` (one test case per request and per test), `--report tap` writes `reports/report.tap`; `--report-file <path>` writes elsewhere.
 - Results go to stdout, problems that stop the run to stderr. The exit status is 0 when every request passed, 1 when any request or test failed, and 2 when the run could not start (bad arguments, a file that can't be read, an unknown environment).
 - URLs print as written in the file, so tokens filled into them stay out of CI logs.
@@ -374,7 +374,7 @@ With `--json`, every request sent prints one JSON object on its own line, as it 
 
 ### Listing requests and environments
 
-`reqtuitui list` shows what there is to send, for you or for a coding agent choosing a request: every request of the `.http` files (by default those in `./http`, as the app keeps them), and the environments in the env files beside them. It sends nothing.
+`reqtuitui list` shows what there is to send, for you or for a coding agent choosing a request: every request of the `.http` files (by default those in `./http`, as the app keeps them), and the environments in the env files that `send` and `run` would use for them. It sends nothing.
 
 ```sh
 reqtuitui list
@@ -521,7 +521,7 @@ Run it in the directory you start reqtuitui in. It reads an OpenAPI 3.0 or 3.1 d
 
 - The API becomes one folder named after its title, with a `.http` file per tag. Each operation goes in the file of its first tag; untagged ones go in the folder's own file. A request is named after its `operationId`, or its method and path.
 - A request is `{{baseUrl}}` and the path, with path parameters as variables (`/pets/{{petId}}`). Required query and header parameters are filled with their example, default or first enum value, or else a `{{name}}` variable. A JSON body is the spec's example, or a sample built from its schema: every property, a placeholder by type (`"string"`, `0`, `false`, a date for `format: date`) and an enum's first value. `$ref`s inside the spec are followed, and a schema that refers to itself stops at `null`.
-- Each server becomes an environment holding `baseUrl`, its variables at their defaults, named after its description (else its URL). A request's Bearer, Basic or API-key auth becomes a header or query parameter holding a variable (`Authorization: Bearer {{bearerAuth}}`); those variables go, empty, into the git-ignored `http-client.private.env.json` for you to fill in. The app finds these env files in `./http`; `reqtuitui run` and `send` look beside the `.http` file, so pass `--env-file http/http-client.env.json --private-env-file http/http-client.private.env.json` to them.
+- Each server becomes an environment holding `baseUrl`, its variables at their defaults, named after its description (else its URL). A request's Bearer, Basic or API-key auth becomes a header or query parameter holding a variable (`Authorization: Bearer {{bearerAuth}}`); those variables go, empty, into the git-ignored `http-client.private.env.json` for you to fill in. `reqtuitui send` and `run` find them there too, for any request below `./http`.
 - Nothing is overwritten: if the folder or an environment name is already taken, nothing is written. A tag file whose name differs only in case from another, or matches the folder's own file, gets a number (`pets 2`), as macOS and Windows would see them as one file.
 
 It then prints what it imported and everything it left out: OAuth 2, OpenID Connect and other auth, non-JSON bodies, cookie parameters, `TRACE` operations, callbacks and webhooks, servers set on one path or operation, `$ref`s into other files, and a count of the optional parameters it didn't add. Swagger 2.0 isn't read; convert it to OpenAPI 3 first (`swagger2openapi`, or editor.swagger.io's *Edit* → *Convert to OpenAPI 3*).
