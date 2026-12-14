@@ -541,7 +541,7 @@ Run it in the directory you start reqtuitui in. It writes into `./http`:
 - Each Postman environment export becomes an environment in the env files. Variables Postman marks *secret*, and those whose name says they are one (`password`, `token`, `apiKey`, `secret`...), go into the git-ignored `http-client.private.env.json`. The collection's own variables are added to every imported environment that doesn't set them; with no environment given, they make one named after the collection.
 - Nothing is overwritten: if the folder or an environment name is already taken, or two environment exports share a name, nothing is written. Collection v2.1 only (in Postman: *Export* → *Collection v2.1*).
 
-It then prints what it imported and every item it left out or changed, so nothing goes missing without a word: scripts (`pm.*` can't run here), form-data and file bodies, other auth types (OAuth 2, AWS, Digest...), methods a `.http` file can't send, disabled headers, parameters and variables, saved example responses, dynamic variables like `{{$guid}}`, and a literal password or token now written in a `.http` file (move it to a private env variable).
+It then prints what it imported and every item it left out or changed, so nothing goes missing without a word: scripts (`pm.*` can't run here), form-data and file bodies, other auth types (OAuth 2, AWS, Digest...), methods a `.http` file can't send, disabled headers, parameters and variables, saved example responses, dynamic variables reqtuitui can't draw, like `{{$randomFirstName}}`, and a literal password or token now written in a `.http` file (move it to a private env variable).
 
 ### Importing from OpenAPI
 

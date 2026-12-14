@@ -343,7 +343,8 @@ const MONTHS: [&str; 12] = [
 // -----------------------------------------
 
 /// `text` with every `{{$...}}` replaced by a fresh value from `source`, or why the first
-/// that can't be filled can't; other `{{placeholders}}` are left as they are.
+/// that can't be filled can't; other `{{placeholders}}` are left as they are. Times are
+/// read in UTC, and number ranges are half-open: `$randomInt 1 10` gives 1 to 9.
 pub fn fill(text: &str, source: &mut impl Source) -> Result<String, String> {
     let mut failure = None;
     let filled = placeholder().replace_all(text, |caps: &Captures| {
@@ -379,7 +380,7 @@ pub fn fill_request(mut req: ApiRequest, source: &mut impl Source) -> Result<Api
 
 /// `req` and `env` as they go out: with fresh values for their dynamic variables, or why
 /// one can't be filled. The engine fills the environment in later, so the environment's
-/// values are filled here too.
+/// values are filled here too. Times are UTC; number ranges include `from` but not `to`.
 pub fn for_send(
     req: ApiRequest,
     env: Option<Environment>,

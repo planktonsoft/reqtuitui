@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::dynamic;
 use crate::models::{
     ApiRequest, BodyType, CollectionItem, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
@@ -760,7 +761,7 @@ fn auth_param(auth: &Auth, key: &str) -> Option<String> {
         .and_then(|p| text(p.get("value")?))
 }
 
-/// Notes for the `{{$name}}` dynamic variables `request` uses.
+/// Notes for the `{{$name}}` dynamic variables `request` uses that reqtuitui can't draw.
 fn dynamic_variables(request: &ApiRequest) -> Vec<String> {
     let texts = std::iter::once(request.url.as_str())
         .chain(
@@ -772,7 +773,8 @@ fn dynamic_variables(request: &ApiRequest) -> Vec<String> {
         .chain(request.body.content.as_deref());
     let mut seen = vec![];
     for name in texts.flat_map(variables::placeholders) {
-        if name.starts_with('$') && !seen.iter().any(|s: &String| s == name) {
+        let drawn = matches!(dynamic::parse(name), Some(Ok(_)));
+        if name.starts_with('$') && !drawn && !seen.iter().any(|s: &String| s == name) {
             seen.push(name.to_string());
         }
     }
@@ -1354,7 +1356,7 @@ mod tests {
             "item": [
                 {"name": "f", "event": [{"listen": "test", "script": {"exec": "pm.y()"}}], "item": [
                     {"name": "r", "event": [{"listen": "other", "script": {"exec": ["z"]}}], "response": [{}, {}],
-                     "request": {"method": "GET", "url": "http://h/{{$guid}}", "header": "X-A: {{$guid}}\n \nX-B: {{$timestamp}}\nnot a header"}},
+                     "request": {"method": "GET", "url": "http://h/{{$randomCity}}", "header": "X-A: {{$randomCity}}\n \nX-B: {{$timestamp}}\nX-C: {{$randomFirstName}}\nnot a header"}},
                     {"name": "purge", "request": {"method": "PURGE", "url": "http://h/"}},
                     {"name": "cut", "request": {"method": "POST", "url": "http://h/", "body": {"mode": "raw", "raw": "a\n### b"}}},
                     {"name": "off", "request": {"url": "http://h/", "header": [{"key": "X-Off", "value": "1", "disabled": true}]}}
@@ -1369,8 +1371,8 @@ mod tests {
                 "Shop/f/r: other script left out: Postman scripts can't run here",
                 "Shop/f/r: 2 saved example response(s) left out",
                 "Shop/f/r: header line \"not a header\" left out: it has no `:`",
-                "Shop/f/r: uses {{$guid}}, a dynamic variable reqtuitui doesn't fill yet",
-                "Shop/f/r: uses {{$timestamp}}, a dynamic variable reqtuitui doesn't fill yet",
+                "Shop/f/r: uses {{$randomCity}}, a dynamic variable reqtuitui doesn't fill yet",
+                "Shop/f/r: uses {{$randomFirstName}}, a dynamic variable reqtuitui doesn't fill yet",
                 "Shop/f/purge: left out: method PURGE is not supported",
                 "Shop/f/cut: left out: a body line starts with `###` or `>`, which would end the request",
                 "Shop/f/off: disabled header \"X-Off\" left out",
@@ -1381,7 +1383,7 @@ mod tests {
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(names, ["r", "off"]);
-        assert_eq!(requests(&imported.folder.items)[0].headers.len(), 2);
+        assert_eq!(requests(&imported.folder.items)[0].headers.len(), 3);
     }
 
     #[test]

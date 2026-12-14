@@ -35,7 +35,7 @@ Each env file maps an environment's name to its variables. A variable in both fi
 {"dev": {"token": "dev-token"}, "prod": {"token": "prod-token"}}
 ```
 
-Env files are found next to the file sent (or in the folder run). Dynamic variables such as `{{$uuid}}` and `{{$timestamp}}` are not supported and stop the request; `{{$auth.token("id")}}` is the one built-in (see Auth).
+Env files are found next to the file sent (or in the folder run). Dynamic variables are drawn fresh on every send, also inside env values: `{{$uuid}}` (`$random.uuid`, `$guid`), `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$datetime iso8601}}` (or `rfc1123`, an offset like `-1 d`), `{{$randomInt 1 100}}` (`$random.integer(1, 100)`, 1 to 99), `{{$random.float(0, 1)}}`, `{{$random.alphabetic(8)}}`, `{{$random.alphanumeric(8)}}`, `{{$random.hexadecimal(8)}}`, `{{$random.email}}` and `{{$processEnv NAME}}`. Times are UTC. An unknown `{{$name}}` stops the request. `{{$auth.token("id")}}` is filled by Auth (see Auth).
 
 ## Chaining: request variables
 

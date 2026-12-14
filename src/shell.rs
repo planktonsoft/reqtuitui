@@ -472,9 +472,10 @@ impl Shell<'_> {
                 env,
                 insecure,
             } => {
-                let sent = curl_export::filled(*request, env.as_ref(), &app.cookie_jar, unix_now());
-                // curl can't draw values, so the copy carries one of each.
-                let sent = dynamic::fill_request(sent, &mut dynamic::Live::now())?;
+                // curl can't draw values, so the copy carries one of each. They are drawn
+                // first, as a send does, so env values and Basic auth carry them too.
+                let (request, env) = dynamic::for_send(*request, env, &mut dynamic::Live::now())?;
+                let sent = curl_export::filled(request, env.as_ref(), &app.cookie_jar, unix_now());
                 curl_export::command(&sent, insecure)
             }
             other => unreachable!("not a copy effect: {other:?}"),
@@ -1530,17 +1531,26 @@ mod tests {
         app.cookie_jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
         let mut request = sample_request("c1");
         request.url = "{{base}}/a".into();
+        request.headers = [("X-Id".into(), "{{id}}".into())].into();
         let env = crate::models::Environment {
             accept_invalid_certs: true,
             auth: Default::default(),
             id: "e".into(),
             name: "Dev".into(),
-            variables: vec![crate::models::EnvVariable {
-                key: "base".into(),
-                value: "https://example.com".into(),
-                enabled: true,
-                private: false,
-            }],
+            variables: vec![
+                crate::models::EnvVariable {
+                    key: "base".into(),
+                    value: "https://example.com".into(),
+                    enabled: true,
+                    private: false,
+                },
+                crate::models::EnvVariable {
+                    key: "id".into(),
+                    value: "n{{$randomInt 7 8}}".into(),
+                    enabled: true,
+                    private: false,
+                },
+            ],
         };
         let copy = Io::CopyFilledCurl {
             request: Box::new(request),
@@ -1555,7 +1565,12 @@ mod tests {
         let [text] = copied.as_slice() else {
             panic!("expected one copy, got {copied:?}");
         };
-        for want in ["https://example.com/a", "-H 'Cookie: sid=1'", "-k"] {
+        for want in [
+            "https://example.com/a",
+            "-H 'Cookie: sid=1'",
+            "-H 'X-Id: n7'",
+            "-k",
+        ] {
             assert!(text.contains(want), "{want} missing from {text}");
         }
     }

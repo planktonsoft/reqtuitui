@@ -251,11 +251,13 @@ fn is_drawn(name: &str) -> bool {
 }
 
 fn undefined_message(name: &str, env: Option<&Environment>) -> String {
-    match env {
-        _ if name.starts_with('$') => match dynamic::parse(name) {
+    if name.starts_with('$') {
+        return match dynamic::parse(name) {
             Some(Err(why)) => format!("{{{{{name}}}}}: {why}"),
             _ => format!("{{{{{name}}}}}: not a dynamic variable reqtuitui knows"),
-        },
+        };
+    }
+    match env {
         Some(env) => format!(
             "{{{{{name}}}}} is not defined in environment '{}'",
             env.name
