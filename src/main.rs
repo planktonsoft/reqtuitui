@@ -4,6 +4,7 @@ mod body_text;
 mod config;
 mod cookies;
 mod curl_export;
+mod dynamic;
 mod engine;
 mod env_file;
 mod errors;

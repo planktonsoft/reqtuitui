@@ -323,6 +323,38 @@ POST {{host}}/login
 
 Not supported yet: handlers in a separate file (`> ./script.js`), pre-request scripts (`< {% %}`), and saving a response to a file (`>> file`, which is skipped). Globals are not kept after reqtuitui closes.
 
+### Dynamic variables
+
+`{{$...}}` placeholders are filled with a fresh value as each request goes out, under the names JetBrains HTTP Client and VS Code REST Client use, so a test can make a unique user or order every run:
+
+```http
+### sign up
+POST {{host}}/users
+Content-Type: application/json
+
+{"id": "{{$uuid}}", "email": "{{$random.email}}", "age": {{$random.integer(18, 99)}}, "at": "{{$isoTimestamp}}"}
+```
+
+| Variable | Value |
+|---|---|
+| `$uuid`, `$random.uuid`, `$guid` | a random UUID (version 4) |
+| `$timestamp` | Unix seconds |
+| `$isoTimestamp` | `2026-12-14T09:30:05.123Z` (UTC) |
+| `$datetime iso8601`, `$datetime rfc1123` | `2026-12-14T09:30:05.123Z`, `Mon, 14 Dec 2026 09:30:05 GMT` |
+| `$randomInt`, `$random.integer` | an integer from 0 up to (not including) 1000 |
+| `$randomInt 1 7`, `$random.integer(1, 7)` | an integer from 1 up to (not including) 7 |
+| `$random.float`, `$random.float(0.5, 2)` | a number in the same kind of range |
+| `$random.alphabetic(8)`, `$random.alphanumeric(8)`, `$random.hexadecimal(8)` | 8 letters; letters, digits and `_`; lowercase hex digits |
+| `$random.email` | an address at `example.com` |
+| `$processEnv NAME` | the environment variable `NAME` of the reqtuitui process |
+
+- `$timestamp` and `$datetime` take an offset, as REST Client writes it: `{{$timestamp -1 d}}` is a day ago. Units: `ms`, `s`, `m`, `h`, `d`, `w`.
+- Every occurrence gets its own value, even twice in one request. To use one value in several places, set a global in a handler.
+- An env file's values can hold them too (`"id": "{{$uuid}}"`); each variable is drawn once per request.
+- The app, `run`, `send` and `mcp` draw values just before each request is sent, and `load` draws them on every send of the load. The response's URL and the request's history show the values sent; the `.http` file keeps the placeholders.
+- `export` and the filled curl copy (`Y`) can't draw values later, so they carry one value of each. The curl copy with `{{variables}}` kept (`y`) keeps them as written.
+- A `{{$...}}` reqtuitui doesn't know (such as faker's `$random.name`), or one with bad arguments, stops the request and says why. REST Client's `$localDatetime`, `$dotenv`, custom date formats and month or year offsets aren't read yet.
+
 ### Running requests in CI
 
 `reqtuitui run` sends the requests of `.http` files in order without the terminal UI, runs their response handlers, and prints what came of each:
@@ -347,7 +379,7 @@ api/login.http
 - Results go to stdout, problems that stop the run to stderr. The exit status is 0 when every request passed, 1 when any request or test failed, and 2 when the run could not start (bad arguments, a file that can't be read, an unknown environment).
 - URLs print as written in the file, so tokens filled into them stay out of CI logs.
 
-Not supported yet in a run, as in the TUI: dynamic variables (`{{$uuid}}`, which stop the request), handlers in a separate file, and pre-request scripts. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
+Not supported yet in a run, as in the TUI: handlers in a separate file, and pre-request scripts. [Dynamic variables](#dynamic-variables) get fresh values for each request. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
 
 ### Sending one request from the command line
 
@@ -509,7 +541,7 @@ Run it in the directory you start reqtuitui in. It writes into `./http`:
 - Each Postman environment export becomes an environment in the env files. Variables Postman marks *secret*, and those whose name says they are one (`password`, `token`, `apiKey`, `secret`...), go into the git-ignored `http-client.private.env.json`. The collection's own variables are added to every imported environment that doesn't set them; with no environment given, they make one named after the collection.
 - Nothing is overwritten: if the folder or an environment name is already taken, or two environment exports share a name, nothing is written. Collection v2.1 only (in Postman: *Export* → *Collection v2.1*).
 
-It then prints what it imported and every item it left out or changed, so nothing goes missing without a word: scripts (`pm.*` can't run here), form-data and file bodies, other auth types (OAuth 2, AWS, Digest...), methods a `.http` file can't send, disabled headers, parameters and variables, saved example responses, dynamic variables like `{{$guid}}`, and a literal password or token now written in a `.http` file (move it to a private env variable).
+It then prints what it imported and every item it left out or changed, so nothing goes missing without a word: scripts (`pm.*` can't run here), form-data and file bodies, other auth types (OAuth 2, AWS, Digest...), methods a `.http` file can't send, disabled headers, parameters and variables, saved example responses, dynamic variables reqtuitui can't draw, like `{{$randomFirstName}}`, and a literal password or token now written in a `.http` file (move it to a private env variable).
 
 ### Importing from OpenAPI
 
