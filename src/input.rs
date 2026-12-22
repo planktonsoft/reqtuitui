@@ -13,8 +13,8 @@ use tui_textarea::CursorMove;
 use uuid::Uuid;
 
 use crate::app::{
-    App, AuthForm, AuthTarget, CurrentScreen, Focus, HelpView, HistoryList, NodeType,
-    PendingDelete, TreeSearch, UiMessage, VisibleNode,
+    App, AuthForm, AuthTarget, CurrentScreen, Focus, HelpView, HistoryList, NodeType, Pending,
+    PendingDelete, Purpose, TreeSearch, UiMessage, VisibleNode,
 };
 use crate::auth;
 use crate::cookies::{CookieError, CookieJar};
@@ -31,6 +31,7 @@ use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
 use crate::mouse::{self, Do, Gesture, Mouse, Target};
+use crate::prerequest::{self, Seen};
 use crate::query;
 use crate::remote::{self, Pane};
 use crate::response_viewer::{FilterChange, ViewSwitch};
@@ -68,6 +69,13 @@ pub enum Io {
     },
     /// Hand a request to the network worker. Failing to do so is fatal: the worker is gone.
     SendRequest(Box<ApiRequest>, Option<Environment>),
+    /// Have the network worker run `pending`'s pre-request scripts, which see it as
+    /// `seen`, from `globals`; failing to hand them over is fatal, as for a send.
+    RunPreRequest {
+        pending: Pending,
+        seen: Box<Seen>,
+        globals: BTreeMap<String, String>,
+    },
     /// Add a response to a request's history.
     RecordHistory(HistoryKey, Box<HistoryEntry>),
     /// Read a request's history, for [`Then::ShowHistory`].
@@ -1349,6 +1357,7 @@ fn new_request(app: &mut App) -> Vec<Effect> {
         method: HttpMethod::GET,
         headers: HashMap::new(),
         response_handlers: vec![],
+        pre_request: vec![],
         body: RequestBody {
             body_type: BodyType::None,
             content: None,
@@ -1689,33 +1698,19 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
     let Some(req) = editor_request(app, req, "❌ Not copied") else {
         return vec![];
     };
-    let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
-    let insecure = env.as_ref().is_some_and(|env| env.accept_invalid_certs);
-    let (io, copied) = match values {
-        Values::Kept => (
-            Io::CopyToClipboard(curl_export::command(&req, insecure)),
-            "📋 Copied as curl, {{variables}} kept (Y fills them in).",
-        ),
-        Values::Filled => match with_variables(app, req) {
-            Ok(mut req) => {
-                req.headers = with_one_cookie_header(req.headers);
-                let request = Box::new(req);
-                (
-                    Io::CopyFilledCurl {
-                        request,
-                        env,
-                        insecure,
-                    },
-                    "📋 Copied as curl with values filled in: it may hold secrets.",
-                )
-            }
-            Err(e) => {
-                set_status(app, format!("❌ Not copied: {e}"));
-                return vec![];
-            }
-        },
-    };
-    vec![Effect::report(io, copied, "Copy failed")]
+    let pending = pending(app, req, Purpose::CopyFilled);
+    match values {
+        Values::Kept => {
+            let insecure = pending
+                .env
+                .as_ref()
+                .is_some_and(|env| env.accept_invalid_certs);
+            let io = Io::CopyToClipboard(curl_export::command(&pending.request, insecure));
+            let copied = "📋 Copied as curl, {{variables}} kept (Y fills them in).";
+            vec![Effect::report(io, copied, "Copy failed")]
+        }
+        Values::Filled => scripts_first(app, pending).into_iter().collect(),
+    }
 }
 
 /// Reads the selected request's history, to open it in the history popup.
@@ -1846,24 +1841,111 @@ fn send_selected(app: &mut App) -> Vec<Effect> {
 /// `{{variables}}` are resolved, so the engine adds them from the snapshot the shell sends.
 fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
     let req = editor_request(app, req, "❌ Not sent")?;
-    let mut req = with_variables(app, req)
-        .map_err(|e| set_status(app, format!("❌ Not sent: {e}")))
-        .ok()?;
-    req.headers = with_one_cookie_header(req.headers);
-    let env = app.active_env_idx.map(|idx| app.environments[idx].clone());
+    scripts_first(app, pending(app, req, Purpose::Send))
+}
+
+/// `req` waiting to go out under the active environment, for `purpose`.
+fn pending(app: &App, req: ApiRequest, purpose: Purpose) -> Pending {
+    Pending {
+        request: Box::new(req),
+        env: app.active_env_idx.map(|idx| app.environments[idx].clone()),
+        purpose,
+    }
+}
+
+/// `pending`'s request handed to the worker to run its pre-request scripts first, if it
+/// has any; else what [`proceed`] does with it now.
+fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
+    let scripts = &pending.request.pre_request;
+    if scripts.is_empty() {
+        let globals = app.globals.clone();
+        return proceed(app, pending, &globals);
+    }
+    let requests = variables::file_requests(&app.root_collection, &pending.request.id);
+    let response_of =
+        |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
+    let env = pending.env.as_ref();
+    let substitute = |text: &str| prerequest::substitute(text, &app.globals, &response_of, env);
+    let seen = prerequest::seen(&pending.request, &substitute, env);
     Some(Effect::new(
-        Io::SendRequest(Box::new(req), env),
+        Io::RunPreRequest {
+            seen: Box::new(seen),
+            globals: app.globals.clone(),
+            pending,
+        },
         Then::Nothing,
     ))
 }
 
-/// `req` with globals and request variables filled into its URL, header values and body,
+/// Keeps what `pending`'s pre-request scripts did to the globals and logged, then does
+/// what [`proceed`] does with it; or, when they failed, says it was not sent or copied.
+fn pre_request_ran(app: &mut App, pending: Pending, outcome: prerequest::Outcome) -> Vec<Effect> {
+    let outcome = match outcome.checked() {
+        Ok(outcome) => outcome,
+        Err(why) => {
+            set_status(app, format!("{} {why}", refused(pending.purpose)));
+            return vec![];
+        }
+    };
+    let names = outcome.names(&app.globals);
+    handler::apply(&mut app.globals, &outcome.changes);
+    if pending.purpose == Purpose::Send && !outcome.logs.is_empty() {
+        app.pre_request_logs
+            .insert(pending.request.id.clone(), outcome.logs);
+    }
+    proceed(app, pending, &names).into_iter().collect()
+}
+
+/// The start of the status line when a request is not sent or copied.
+fn refused(purpose: Purpose) -> &'static str {
+    match purpose {
+        Purpose::Send => "❌ Not sent:",
+        Purpose::CopyFilled => "❌ Not copied:",
+    }
+}
+
+/// Sends or copies `pending`'s request with `names` (the globals, and the request
+/// variables its scripts set) and request variables filled in, its own cookies in one
+/// `Cookie` header; or says why it can't be.
+fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) -> Option<Effect> {
+    let Pending {
+        request,
+        env,
+        purpose,
+    } = pending;
+    let mut req = with_variables(app, *request, names)
+        .map_err(|e| set_status(app, format!("{} {e}", refused(purpose))))
+        .ok()?;
+    req.headers = with_one_cookie_header(req.headers);
+    let request = Box::new(req);
+    Some(match purpose {
+        Purpose::Send => Effect::new(Io::SendRequest(request, env), Then::Nothing),
+        Purpose::CopyFilled => {
+            let insecure = env.as_ref().is_some_and(|env| env.accept_invalid_certs);
+            Effect::report(
+                Io::CopyFilledCurl {
+                    request,
+                    env,
+                    insecure,
+                },
+                "📋 Copied as curl with values filled in: it may hold secrets.",
+                "Copy failed",
+            )
+        }
+    })
+}
+
+/// `req` with `names` and request variables filled into its URL, header values and body,
 /// or why one can't be. Request variables name requests in `req`'s own file.
-fn with_variables(app: &App, req: ApiRequest) -> Result<ApiRequest, String> {
+fn with_variables(
+    app: &App,
+    req: ApiRequest,
+    names: &BTreeMap<String, String>,
+) -> Result<ApiRequest, String> {
     let requests = variables::file_requests(&app.root_collection, &req.id);
     let response_of =
         |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
-    variables::fill_request(req, &app.globals, &response_of)
+    variables::fill_request(req, names, &response_of)
 }
 
 /// `headers` with every spelling of the `Cookie` header (`cookie`, `COOKIE`, ...) folded
@@ -2034,6 +2116,7 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
             handlers_ran(app, id, outcome);
             vec![]
         }
+        UiMessage::PreRequestRan(pending, outcome) => pre_request_ran(app, pending, outcome),
         UiMessage::Agent(event) => agent_event(app, event),
     }
 }
@@ -2145,6 +2228,10 @@ fn unsaved_edits(app: &App) -> bool {
 /// the status line, naming the request unless it is selected.
 fn handlers_ran(app: &mut App, id: String, outcome: HandlerOutcome) {
     handler::apply(&mut app.globals, &outcome.changes);
+    // What the pre-request scripts logged, kept when the response came, goes first.
+    let before = app.handler_results.remove(&id).map(|o| o.logs);
+    let outcome = handler::after_logs(before.unwrap_or_default(), Some(outcome))
+        .expect("an outcome stays an outcome");
     if let Some(summary) = handler::summary(&outcome) {
         let name = history::find(&app.root_collection, &id).map(|(_, req)| req.name.clone());
         match name {
@@ -2175,6 +2262,7 @@ fn request_completed(
     result: Result<ApiResponse, String>,
 ) -> Vec<Effect> {
     app.loading_requests.remove(&id);
+    show_pre_request_logs(app, &id);
     let recorded = match &result {
         Ok(response) => record_history(app, &id, response),
         Err(_) => None,
@@ -2193,6 +2281,16 @@ fn request_completed(
     // After `show_result`, so "Request completed." cannot hide the error.
     let stored = report_cookies(app, stored);
     recorded.into_iter().chain(stored).chain(handlers).collect()
+}
+
+/// Puts what request `id`'s pre-request scripts logged for this send where its handlers'
+/// results show, for its handlers to add theirs to.
+fn show_pre_request_logs(app: &mut App, id: &str) {
+    if let Some(logs) = app.pre_request_logs.remove(id) {
+        let shown = handler::after_logs(logs, None);
+        app.handler_results
+            .extend(shown.map(|outcome| (id.to_string(), outcome)));
+    }
 }
 
 /// Runs request `id`'s response handlers for `response`, if it has any and is still in
@@ -2384,6 +2482,7 @@ mod tests {
             method,
             headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type,
                 content: Some("{}".to_string()),
@@ -5284,6 +5383,108 @@ mod tests {
         assert_eq!(request.headers["Cookie"], "a=1; b=2");
         assert_eq!(env.unwrap().name, "Prod");
         assert!(!insecure);
+    }
+
+    /// `app` with request r1 given `script` as its pre-request script, and the URL editor
+    /// reading `{{v}}` and `{{a}}`.
+    fn app_with_script(script: &str) -> App<'static> {
+        let mut app = app();
+        let mut r1 = tree_request(&app, "r1");
+        r1.pre_request = vec![crate::models::Handler::Script(script.into())];
+        app.update_request_in_tree(&r1);
+        app.globals.insert("a".into(), "1".into());
+        app.url_input = tui_input::Input::default().with_value("http://h/{{v}}/{{a}}".into());
+        app
+    }
+
+    /// Runs the scripts `effect` hands the worker, as the worker would, and hands back
+    /// what they did.
+    fn run_scripts(app: &mut App, effect: Effect) -> Vec<Effect> {
+        let Io::RunPreRequest {
+            pending,
+            seen,
+            globals,
+        } = effect.io
+        else {
+            panic!("expected RunPreRequest, got {:?}", effect.io);
+        };
+        let outcome = prerequest::run_all(&pending.request.pre_request, &seen, &globals);
+        on_ui_message(app, UiMessage::PreRequestRan(pending, outcome))
+    }
+
+    #[test]
+    fn a_send_runs_the_pre_request_scripts_first_and_fills_what_they_set() {
+        let mut app = app_with_script(
+            "request.variables.set('v', request.url.tryGetSubstituted().length);
+             client.global.set('a', 'changed'); client.log('ran')",
+        );
+        let effect = only(step(&mut app, key(KeyCode::F(5))));
+        let sent = only(run_scripts(&mut app, effect));
+        let Io::SendRequest(req, _) = sent.io else {
+            panic!("expected SendRequest");
+        };
+        // The script saw `{{a}}` filled with the global as it stood: `http://h/{{v}}/1`.
+        assert_eq!(req.url, "http://h/16/changed");
+        assert_eq!(app.globals["a"], "changed");
+
+        on_ui_message(&mut app, UiMessage::RequestStarted("r1".into()));
+        on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("ok", &[]))),
+        );
+        assert_eq!(
+            app.handler_results["r1"].logs,
+            ["ran"],
+            "shown with the response"
+        );
+        on_ui_message(
+            &mut app,
+            UiMessage::HandlersRan("r1".into(), outcome(vec![], &[true])),
+        );
+        let shown = &app.handler_results["r1"];
+        assert_eq!(
+            (shown.logs.as_slice(), shown.tests.len()),
+            (&["ran".to_string()][..], 1)
+        );
+        assert!(app.pre_request_logs.is_empty());
+    }
+
+    #[test]
+    fn a_failing_pre_request_script_stops_the_send_or_copy() {
+        for (key_event, refused) in [
+            (key(KeyCode::F(5)), "❌ Not sent:"),
+            (ch('Y'), "❌ Not copied:"),
+        ] {
+            let mut app =
+                app_with_script("client.global.set('a', 'lost'); throw new Error('no key')");
+            let effect = only(step(&mut app, key_event));
+            assert!(run_scripts(&mut app, effect).is_empty());
+            assert_eq!(
+                status(&app),
+                format!("{refused} pre-request script failed: Error: no key (unknown at :1:39)")
+            );
+            assert_eq!(app.globals["a"], "1", "what it set is dropped");
+        }
+    }
+
+    #[test]
+    fn shift_y_runs_the_pre_request_scripts_before_copying() {
+        let mut app = app_with_script("request.variables.set('v', 'x'); client.log('kept out')");
+        let effect = only(step(&mut app, ch('Y')));
+        let copied = only(run_scripts(&mut app, effect));
+        assert_report(
+            &copied,
+            "📋 Copied as curl with values filled in: it may hold secrets.",
+            "Copy failed",
+        );
+        let Io::CopyFilledCurl { request, .. } = copied.io else {
+            panic!("expected CopyFilledCurl");
+        };
+        assert_eq!(request.url, "http://h/x/1");
+        assert!(
+            app.pre_request_logs.is_empty(),
+            "a copy has no response to show them with"
+        );
     }
 
     #[test]

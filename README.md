@@ -321,7 +321,31 @@ POST {{host}}/login
 - `response.status`, `response.body` (parsed when the response is JSON, else text), `response.headers.valueOf(name)` / `valuesOf(name)`, and `response.contentType.mimeType` / `charset`.
 - The response shows before its handlers run. A handler that throws, or has a syntax error, is reported in the status line and stops the handlers after it; what it did before the error is kept. Loops stop after a million turns, and handlers that still haven't finished after 10 seconds are reported and their results not used, so a handler never hangs a request.
 
-Not supported yet: handlers in a separate file (`> ./script.js`), pre-request scripts (`< {% %}`), and saving a response to a file (`>> file`, which is skipped). Globals are not kept after reqtuitui closes.
+**Pre-request scripts** (JetBrains) run JavaScript above the request line, just before the request goes out, to compute or sign what it sends:
+
+```http
+### orders
+< {%
+  const ts = Date.now().toString();
+  request.variables.set("ts", ts);
+  request.variables.set("sig", crypto.hmac.sha256()
+    .withTextSecret(request.environment.get("secret"))
+    .updateWithText(request.method + request.url.tryGetSubstituted() + ts)
+    .digest().toHex());
+%}
+GET {{host}}/orders
+X-Timestamp: {{ts}}
+X-Signature: {{sig}}
+```
+
+- `request.variables.set(name, value)` fills `{{name}}` in this request only, ahead of a global of that name, which is ahead of the environment's. Also `get`.
+- `request.environment.get(name)` reads the active environment; `client.global`, `client.assert` and `client.log` work as in handlers (`client.test` is for handlers only).
+- The request reads as written and as filled in so far: `request.method`, `request.url.getRaw()` / `tryGetSubstituted()`, `request.headers.all()` / `findByName(name)` (each with `name`, `getRawValue()`, `tryGetSubstitutedValue()`), and `request.body.getRaw()` / `tryGetSubstituted()` (`null` without a body). "Filled in so far" means globals, request variables and the environment, but not the script's own variables or dynamic variables.
+- `crypto.md5()`, `sha1()`, `sha256()`, `sha384()`, `sha512()`, and the same under `crypto.hmac` with `.withTextSecret(s)`, `.withHexSecret(s)` or `.withBase64Secret(s)`; add data with `updateWithText`, `updateWithHex` or `updateWithBase64`, then `digest().toHex()` or `.toBase64()` (`.toBase64(true)` for URL-safe).
+- They run on every send: from the app, `Y` (the filled curl copy), `run`, `send`, `mcp`, `export`, and each send of a `load`. Their `client.log` lines show with the response, ahead of the handlers' lines.
+- A script that throws, has a syntax error or runs past the limits stops its request: it is not sent (or copied), the status line or the run says why, and what the script set is dropped.
+
+Not supported yet: scripts in a separate file (`> ./script.js`, `< ./script.js`, reported as an error when sent), and saving a response to a file (`>> file`, which is skipped). Globals are not kept after reqtuitui closes.
 
 ### Dynamic variables
 
@@ -349,7 +373,7 @@ Content-Type: application/json
 | `$processEnv NAME` | the environment variable `NAME` of the reqtuitui process |
 
 - `$timestamp` and `$datetime` take an offset, as REST Client writes it: `{{$timestamp -1 d}}` is a day ago. Units: `ms`, `s`, `m`, `h`, `d`, `w`.
-- Every occurrence gets its own value, even twice in one request. To use one value in several places, set a global in a handler.
+- Every occurrence gets its own value, even twice in one request. To use one value in several places, set a request variable in a pre-request script.
 - An env file's values can hold them too (`"id": "{{$uuid}}"`); each variable is drawn once per request.
 - The app, `run`, `send` and `mcp` draw values just before each request is sent, and `load` draws them on every send of the load. The response's URL and the request's history show the values sent; the `.http` file keeps the placeholders.
 - `export` and the filled curl copy (`Y`) can't draw values later, so they carry one value of each. The curl copy with `{{variables}}` kept (`y`) keeps them as written.
@@ -379,7 +403,7 @@ api/login.http
 - Results go to stdout, problems that stop the run to stderr. The exit status is 0 when every request passed, 1 when any request or test failed, and 2 when the run could not start (bad arguments, a file that can't be read, an unknown environment).
 - URLs print as written in the file, so tokens filled into them stay out of CI logs.
 
-Not supported yet in a run, as in the TUI: handlers in a separate file, and pre-request scripts. [Dynamic variables](#dynamic-variables) get fresh values for each request. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
+Not supported yet in a run, as in the TUI: scripts in a separate file. [Pre-request scripts](#chaining-requests) run before each request and [dynamic variables](#dynamic-variables) get fresh values for each request. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
 
 ### Sending one request from the command line
 

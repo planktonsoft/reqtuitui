@@ -453,6 +453,7 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         method: request.method.clone(),
         headers: crate::headers::merge(request.headers.iter().cloned()),
         response_handlers: request.response_handlers.clone(),
+        pre_request: request.pre_request.clone(),
         body: RequestBody {
             body_type,
             content: request.body.clone(),
@@ -489,6 +490,7 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
     }
     Ok(HttpRequest {
         response_handlers: vec![],
+        pre_request: vec![],
         name: request.name.clone(),
         method: request.method.clone(),
         url: request.url.trim().to_string(),
@@ -587,6 +589,7 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::new(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,

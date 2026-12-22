@@ -81,6 +81,10 @@ pub struct ApiRequest {
     /// The file keeps them; the app runs them once a response arrives.
     #[serde(default)]
     pub response_handlers: Vec<Handler>,
+    /// The JetBrains pre-request scripts above the request line, in order. The file keeps
+    /// them; the app runs them before each send.
+    #[serde(default)]
+    pub pre_request: Vec<Handler>,
     // No `deny_unknown_fields`: requests saved by older versions still carry
     // the removed `pre_script`/`post_script` fields and must keep loading.
 }
@@ -89,12 +93,13 @@ pub struct ApiRequest {
 // 3. COLLECTION MODELS
 // -----------------------------------------
 
-/// A JetBrains response handler (`> ...` after a request).
+/// A JetBrains script: a response handler (`> ...` after a request) or a pre-request
+/// script (`< ...` above it).
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum Handler {
-    /// `> {% script %}`: the JavaScript between the markers.
+    /// `> {% script %}` / `< {% script %}`: the JavaScript between the markers.
     Script(String),
-    /// `> path/to/handler.js`: a script in another file.
+    /// `> path/to/handler.js` / `< path/to/script.js`: a script in another file.
     File(String),
 }
 

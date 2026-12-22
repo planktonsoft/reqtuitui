@@ -20,7 +20,7 @@ use crate::export::{self, Command};
 use crate::models::{ApiRequest, Environment};
 use crate::oha_export;
 use crate::run::{self, RequestRun};
-use crate::run_cli::{self, EnvFiles, File, State};
+use crate::run_cli::{self, EnvFiles, File, Refill, State};
 use crate::send::{self, Options};
 use crate::shell::{self, Execution};
 
@@ -96,7 +96,9 @@ pub(crate) async fn start(
     let Some((ready, jar)) = ready(&plan, execute, err).await? else {
         return Ok(1);
     };
-    // oha sends one request over and over, so the command carries one value of each.
+    let ready = filled(ready).await;
+    // oha sends one request over and over, so the command carries one value of each, and
+    // the pre-request scripts run once.
     let (ready, env) = ready
         .and_then(|ready| dynamic::for_send(ready, plan.env, &mut dynamic::Live::now()))
         .map_err(|why| format!("{}#{}: {why}", plan.name, asked_name(options)))?;
@@ -114,6 +116,11 @@ pub(crate) async fn start(
     }
 }
 
+/// The request `refill` fills in, or why there is none.
+async fn filled(refill: Result<Refill, String>) -> Result<ApiRequest, String> {
+    refill?.ready().await
+}
+
 /// What exporting a request takes: its file's name and requests, the requests it reads
 /// from, its index, and the environment.
 pub(crate) struct Plan {
@@ -122,13 +129,6 @@ pub(crate) struct Plan {
     before: Vec<usize>,
     target: usize,
     pub(crate) env: Option<Environment>,
-}
-
-impl Plan {
-    /// The request as its file writes it, before anything is filled in, if it could be read.
-    pub(crate) fn written(&self) -> Option<&ApiRequest> {
-        self.planned[self.target].1.as_ref().ok()
-    }
 }
 
 /// The plan for exporting the request `options` names, or why there can't be one.
@@ -167,7 +167,7 @@ pub(crate) async fn ready(
     plan: &Plan,
     execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
     err: &mut impl Write,
-) -> io::Result<Option<(Result<ApiRequest, String>, CookieJar)>> {
+) -> io::Result<Option<(Result<Refill, String>, CookieJar)>> {
     let file = File {
         name: &plan.name,
         planned: plan.planned.clone(),
@@ -346,6 +346,21 @@ GET http://h/x/{{broken.response.body.$.token}}
             "oha -m GET -H 'Authorization: Bearer t-1' -H 'Cookie: sid=s1' -r 10 --insecure https://h/me\n"
         );
         assert_eq!(done.err, "");
+    }
+
+    #[tokio::test]
+    async fn the_pre_request_scripts_run_once_for_the_command() {
+        let dir = TempDir::new();
+        let file = dir.put(
+            "api.http",
+            "### signed\n< {% request.variables.set('sig', crypto.md5().updateWithText(request.url.getRaw()).digest().toHex()) %}\nGET http://h/s\nX-Sig: {{sig}}\n",
+        );
+        let done = export(&options(file, "signed", None), false).await;
+        assert_eq!(done.code, Ok(0), "{}", done.err);
+        assert!(done.sent.is_empty(), "nothing is sent");
+        // The MD5 of `http://h/s`.
+        let header = "-H 'X-Sig: c959032b2fbaa53f19b552f1f96cbd13'";
+        assert!(done.out.contains(header), "{}", done.out);
     }
 
     #[tokio::test]

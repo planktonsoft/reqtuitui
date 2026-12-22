@@ -174,6 +174,7 @@ mod tests {
             method,
             headers: HashMap::new(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type,
                 content: body.map(str::to_string),
@@ -512,6 +513,7 @@ mod tests {
                     method,
                     headers: unique.into_values().collect(),
                     response_handlers: vec![],
+                    pre_request: vec![],
                     body: RequestBody { body_type, content },
                 }
             })

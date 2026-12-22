@@ -218,6 +218,7 @@ mod tests {
             method: HttpMethod::PUT,
             headers: Default::default(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,

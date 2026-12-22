@@ -60,6 +60,7 @@ mod tests {
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type,
                 content: content.map(String::from),

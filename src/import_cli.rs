@@ -667,6 +667,7 @@ paths:
                             content: None,
                         },
                         response_handlers: vec![],
+                        pre_request: vec![],
                     })],
                 })
                 .unwrap();

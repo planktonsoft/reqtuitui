@@ -72,13 +72,29 @@ where
         return Ok(1);
     };
     let name = options.target.name.as_deref().unwrap_or_default();
-    let request = ready.map_err(|why| format!("{}#{name}: {why}", plan.name))?;
+    let not_ready = |why| format!("{}#{name}: {why}", plan.name);
+    let refill = Arc::new(ready.map_err(not_ready)?);
+    // Filled in once before the load starts, so a request that can't be sent fails at once.
+    let first = refill.ready().await.map_err(not_ready)?;
     // As written, so the report shows no value it filled in, such as a token.
-    let written = plan.written().unwrap_or(&request);
+    let written = refill.written();
     let target = format!("{:?} {}", written.method, written.url.trim());
+    // A request with pre-request scripts is filled in afresh for each send, so each
+    // runs them; any other goes out as filled in once.
+    let scripted = !written.pre_request.is_empty();
     let send = {
         let (execute, env) = (execute.clone(), plan.env.clone());
-        move || execute(request.clone(), env.clone(), jar.clone())
+        move || -> Execution {
+            let (execute, env, jar) = (execute.clone(), env.clone(), jar.clone());
+            let (refill, first) = (Arc::clone(&refill), first.clone());
+            Box::pin(async move {
+                let request = match scripted {
+                    true => refill.ready().await?,
+                    false => first,
+                };
+                execute(request, env, jar).await
+            })
+        }
     };
     let fired = fire(Schedule::of(options), send).await?;
     let loaded = Loaded {
@@ -418,6 +434,35 @@ latency: p50 20 ms, p90 20 ms, p95 20 ms, p99 20 ms, max 20 ms
             assert!(error.contains(expected), "{error}");
             assert!(sent.is_empty() && out.is_empty());
         }
+    }
+
+    const SCRIPTED: &str = "### fresh
+< {% request.variables.set('n', Math.random()); %}
+GET http://h/{{n}}
+
+### broken
+< {% throw new Error('no key') %}
+GET http://h/b
+";
+
+    #[tokio::test(start_paused = true)]
+    async fn every_send_runs_the_pre_request_scripts_afresh() {
+        let dir = TempDir::new();
+        let file = dir.put("api.http", SCRIPTED);
+        let fresh = options(&file, &["fresh", "--rate", "4/s", "--duration", "1s"]);
+        let (code, sent, _, err) = loaded(&fresh, Duration::ZERO).await;
+        assert_eq!(code, Ok(0), "{err}");
+        let distinct: std::collections::HashSet<&String> = sent.iter().collect();
+        assert_eq!((sent.len(), distinct.len()), (4, 4), "{sent:?}");
+
+        let broken = options(&file, &["broken", "--rate", "4/s", "--duration", "1s"]);
+        let (code, sent, out, _) = loaded(&broken, Duration::ZERO).await;
+        let error = code.unwrap_err();
+        assert!(
+            error.contains("#broken: pre-request script failed: Error: no key"),
+            "{error}"
+        );
+        assert!(sent.is_empty() && out.is_empty(), "nothing is sent");
     }
 
     #[tokio::test]

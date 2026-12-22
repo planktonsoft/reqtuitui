@@ -96,6 +96,7 @@ mod tests {
                 content: None,
             },
             response_handlers: vec![],
+            pre_request: vec![],
         }
     }
 

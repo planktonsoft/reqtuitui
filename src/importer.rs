@@ -622,6 +622,7 @@ impl Command {
             body: request_body(body, &headers),
             headers,
             response_handlers: vec![],
+            pre_request: vec![],
         })
     }
 }

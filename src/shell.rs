@@ -43,6 +43,7 @@ use crate::models::{
     Folder, HttpMethod, RequestBody,
 };
 use crate::mouse::{Gesture, Mouse};
+use crate::prerequest;
 use crate::save_response;
 use crate::storage::{StorageError, StorageManager};
 use crate::ui;
@@ -314,6 +315,7 @@ fn sample_workspace() -> Collection {
                 method: HttpMethod::GET,
                 headers: Default::default(),
                 response_handlers: vec![],
+                pre_request: vec![],
                 body: RequestBody {
                     body_type: BodyType::None,
                     content: None,
@@ -404,6 +406,15 @@ fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
             response,
             globals,
         },
+        Io::RunPreRequest {
+            pending,
+            seen,
+            globals,
+        } => WorkMessage::PreRequest {
+            pending,
+            seen,
+            globals,
+        },
         other => unreachable!("not a worker effect: {other:?}"),
     }
 }
@@ -422,7 +433,7 @@ impl Shell<'_> {
                 done(self.save_io(app, io))
             }
             Io::CopyToClipboard(_) | Io::CopyFilledCurl { .. } => done(self.copy_io(app, io)),
-            Io::SendRequest(..) | Io::RunHandlers { .. } => {
+            Io::SendRequest(..) | Io::RunHandlers { .. } | Io::RunPreRequest { .. } => {
                 done(self.send(worker_message(app, io)).await?)
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
@@ -790,6 +801,20 @@ pub async fn run_worker<F>(
                 });
                 continue;
             }
+            WorkMessage::PreRequest {
+                pending,
+                seen,
+                globals,
+            } => {
+                let results = results.clone();
+                tokio::spawn(async move {
+                    let scripts = pending.request.pre_request.clone();
+                    let outcome = run_scripts(scripts, *seen, globals).await;
+                    let ran = UiMessage::PreRequestRan(pending, outcome);
+                    results.send(ran).await.ok();
+                });
+                continue;
+            }
         };
         let id = req.id.clone();
         if results
@@ -808,6 +833,41 @@ pub async fn run_worker<F>(
                 .await
                 .ok();
         });
+    }
+}
+
+/// What `request`'s pre-request scripts did, run on a blocking thread as the engine is
+/// synchronous; nothing when it has none. They see `globals`, and the request filled in as
+/// far as `globals`, earlier responses (`response_of`) and `env` go. Past
+/// [`HANDLER_SECONDS`] they are reported as timed out, which stops the request.
+pub async fn run_pre_request(
+    request: &ApiRequest,
+    globals: &std::collections::BTreeMap<String, String>,
+    response_of: &(dyn Fn(&str) -> Result<ApiResponse, String> + Sync),
+    env: Option<&Environment>,
+) -> prerequest::Outcome {
+    if request.pre_request.is_empty() {
+        return prerequest::Outcome::none();
+    }
+    let substitute = |text: &str| prerequest::substitute(text, globals, response_of, env);
+    let seen = prerequest::seen(request, &substitute, env);
+    run_scripts(request.pre_request.clone(), seen, globals.clone()).await
+}
+
+/// What pre-request `scripts` did for `seen`, from `globals`, run as
+/// [`run_pre_request`] runs them.
+pub async fn run_scripts(
+    scripts: Vec<crate::models::Handler>,
+    seen: prerequest::Seen,
+    globals: std::collections::BTreeMap<String, String>,
+) -> prerequest::Outcome {
+    let work = tokio::task::spawn_blocking(move || prerequest::run_all(&scripts, &seen, &globals));
+    match tokio::time::timeout(Duration::from_secs(HANDLER_SECONDS), work).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => prerequest::Outcome::stopped(format!("crashed: {e}")),
+        Err(_) => {
+            prerequest::Outcome::stopped(format!("did not finish within {HANDLER_SECONDS} s"))
+        }
     }
 }
 
@@ -2224,7 +2284,7 @@ mod tests {
                 UiMessage::RequestCompleted(id, result) => {
                     completed.insert(id, result.map(|r| r.body));
                 }
-                UiMessage::HandlersRan(..) | UiMessage::Agent(_) => {
+                UiMessage::HandlersRan(..) | UiMessage::PreRequestRan(..) | UiMessage::Agent(_) => {
                     panic!("only requests were sent")
                 }
             }
@@ -2263,6 +2323,53 @@ mod tests {
                 value: "a".into()
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn worker_runs_pre_request_scripts_and_hands_back_the_request() {
+        let (to_worker, requests) = mpsc::channel(4);
+        let (results, mut from_worker) = mpsc::channel(8);
+        let worker = tokio::spawn(run_worker(requests, results, echo));
+        let mut request = sample_request("a");
+        request.pre_request = vec![crate::models::Handler::Script(
+            "request.variables.set('v', request.url.getRaw())".into(),
+        )];
+        let seen = prerequest::seen(&request, &|t| t.to_string(), None);
+        let pending = crate::app::Pending {
+            request: Box::new(request),
+            env: None,
+            purpose: crate::app::Purpose::Send,
+        };
+        to_worker
+            .send(WorkMessage::PreRequest {
+                pending,
+                seen: Box::new(seen),
+                globals: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        drop(to_worker);
+        worker.await.unwrap();
+        let Some(UiMessage::PreRequestRan(pending, outcome)) = from_worker.recv().await else {
+            panic!("no outcome");
+        };
+        assert_eq!(pending.request.id, "a");
+        assert_eq!(outcome.variables["v"], pending.request.url);
+    }
+
+    #[tokio::test]
+    async fn a_request_without_pre_request_scripts_runs_none() {
+        let seen = prerequest::seen(&sample_request("a"), &|t| t.to_string(), None);
+        let none = run_scripts(vec![], seen, BTreeMap::new()).await;
+        assert_eq!(none, prerequest::Outcome::none());
+        let ran = run_pre_request(
+            &sample_request("a"),
+            &BTreeMap::new(),
+            &|_| Err(String::new()),
+            None,
+        )
+        .await;
+        assert_eq!(ran, prerequest::Outcome::none(), "no scripts, nothing run");
     }
 
     #[tokio::test]

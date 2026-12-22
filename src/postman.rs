@@ -376,6 +376,7 @@ fn api_request(
         headers: crate::headers::merge(headers),
         body,
         response_handlers: vec![],
+        pre_request: vec![],
     }
 }
 

@@ -824,6 +824,7 @@ mod tests {
             method: HttpMethod::POST,
             headers: HashMap::new(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type: BodyType::RawText,
                 content: Some("ping".to_string()),
@@ -918,6 +919,7 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::new(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,

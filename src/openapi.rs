@@ -222,6 +222,7 @@ impl<'a> Reader<'a> {
             headers: crate::headers::merge(headers),
             body: body.0,
             response_handlers: vec![],
+            pre_request: vec![],
         };
         match workspace::check_writable(&request) {
             Ok(()) => Some((first_tag(op), request)),

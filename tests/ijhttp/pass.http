@@ -22,3 +22,16 @@ X-Trace: {{trace}}
         client.assert(response.body.auth === "Bearer t-42", "auth " + response.body.auth);
     });
 %}
+
+### signed
+< {%
+    request.variables.set("sig", crypto.hmac.sha256().withTextSecret("k").updateWithText(request.environment.get("user")).digest().toHex());
+    client.global.set("who", request.environment.get("user"));
+%}
+GET http://{{host}}/me?sig={{sig}}&who={{who}}&token={{token}}
+
+> {%
+    client.test("signed by the pre-request script", function () {
+        client.assert(response.body.path.indexOf("who=ada") > 0, "path " + response.body.path);
+    });
+%}
