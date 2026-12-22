@@ -755,9 +755,10 @@ GET http://h/{{g}}
         assert!(runs[..3].iter().all(RequestRun::passed));
         let gone = runs[4].problem().unwrap();
         assert!(
+            // The path is quoted as Debug, which doubles a Windows backslash.
             gone.starts_with(&format!(
-                "handler error: handler file \"{}/js/gone.js\": read: ",
-                dir.display()
+                "handler error: handler file {:?}: read: ",
+                format!("{}/js/gone.js", dir.display())
             )),
             "{gone}"
         );
