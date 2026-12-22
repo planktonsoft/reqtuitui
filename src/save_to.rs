@@ -116,7 +116,15 @@ mod tests {
 
     #[test]
     fn a_kept_file_gets_the_first_free_number_beside_it() {
-        let taken: HashSet<&str> = ["out/a.json", "out/a-1.json", "x", ".env", "d.v/f"].into();
+        let taken: HashSet<&str> = [
+            "out/a.json",
+            "out/a-1.json",
+            "x",
+            ".env",
+            "d.v/f",
+            "out/.env",
+        ]
+        .into();
         let is_taken = |p: &str| taken.contains(p);
         let target = |save: SaveTo| target(&save, is_taken).unwrap();
         assert_eq!(target(save("out/a.json", false)), "out/a-2.json");
@@ -124,6 +132,11 @@ mod tests {
         assert_eq!(target(save("out/b.json", false)), "out/b.json");
         assert_eq!(target(save("x", false)), "x-1");
         assert_eq!(target(save(".env", false)), ".env-1");
+        assert_eq!(
+            target(save("out/.env", false)),
+            "out/.env-1",
+            "a dot file in a folder has no extension either"
+        );
         assert_eq!(target(save("d.v/f", false)), "d.v/f-1");
         assert_eq!(
             super::target(&save("x.json", false), |_| true),
