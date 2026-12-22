@@ -1,6 +1,7 @@
 """A small HTTP server for the ijhttp comparison: answers the fixture's requests the same
 way every time and appends each request it receives to a JSON-lines log, so two runners'
-logs can be compared line by line.
+logs can be compared line by line. A multipart body is logged as its parts, since each
+runner picks its own boundary.
 
 Usage: python3 server.py PORT LOG
 """
@@ -14,11 +15,67 @@ import sys
 LOGGED_HEADERS = ("authorization", "content-type", "cookie", "x-trace")
 
 
+def read_body(rfile, headers):
+    """The request body: `Content-Length` bytes, or the chunks of a chunked body, which
+    ijhttp sends for multipart."""
+    if "chunked" not in (headers.get("Transfer-Encoding") or "").lower():
+        return rfile.read(int(headers.get("Content-Length") or 0))
+    body = b""
+    while True:
+        size = int(rfile.readline().split(b";")[0].strip(), 16)
+        if size == 0:
+            while rfile.readline() not in (b"\r\n", b"\n", b""):
+                pass  # trailer lines
+            return body
+        body += rfile.read(size)
+        rfile.readline()  # the CRLF after each chunk
+
+
+def parameter(header, name):
+    """The parameter `name` of a header value such as `form-data; name="a"`, unquoted."""
+    for pair in header.split(";")[1:]:
+        key, _, value = pair.partition("=")
+        if key.strip().lower() == name:
+            return value.strip().strip('"')
+    return None
+
+
+def parts(body, content_type):
+    """A multipart body as its parts: name, file name, the media type of a file part, and
+    the content. Each client picks its own boundary (ijhttp makes a new one), so the
+    boundary itself is left out."""
+    delimiter = b"--" + parameter(content_type, "boundary").encode()
+    logged = []
+    for raw in body.split(delimiter)[1:]:
+        if raw.startswith(b"--"):
+            break
+        head, _, content = raw.removeprefix(b"\r\n").partition(b"\r\n\r\n")
+        fields = dict(
+            (k.strip().lower(), v.strip())
+            for k, _, v in (line.partition(":") for line in head.decode().split("\r\n"))
+        )
+        disposition = fields.get("content-disposition", "")
+        filename = parameter(disposition, "filename")
+        logged.append({
+            "name": parameter(disposition, "name"),
+            "filename": filename,
+            # Text parts may get a default type from one client and none from the other.
+            "type": fields.get("content-type", "").split(";")[0] if filename else None,
+            "content": content.removesuffix(b"\r\n").decode(),
+        })
+    return logged
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length).decode()
+        raw = read_body(self.rfile, self.headers)
         headers = {k.lower(): v for k, v in self.headers.items() if k.lower() in LOGGED_HEADERS}
+        content_type = headers.get("content-type", "")
+        if content_type.lower().startswith("multipart/"):
+            body = parts(raw, content_type)
+            headers["content-type"] = content_type.split(";")[0]
+        else:
+            body = raw.decode()
         entry = {"method": self.command, "path": self.path, "headers": headers, "body": body}
         with open(self.server.log, "a", encoding="utf-8") as log:
             log.write(json.dumps(entry, sort_keys=True) + "\n")
