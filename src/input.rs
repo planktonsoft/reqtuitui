@@ -1956,8 +1956,10 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
         .ok()?;
     req.headers = with_one_cookie_header(req.headers);
     if let (Purpose::Send, Some(save)) = (purpose, &req.save_to) {
-        app.pending_saves
-            .insert(req.id.clone(), filled_save(save, env.as_ref()));
+        let save = crate::save_to::filled(save, env.as_ref(), &mut crate::dynamic::Live::now())
+            .map_err(|e| set_status(app, format!("{} {e}", refused(purpose))))
+            .ok()?;
+        app.pending_saves.insert(req.id.clone(), save);
     }
     let request = Box::new(req);
     Some(match purpose {
@@ -1975,14 +1977,6 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
             )
         }
     })
-}
-
-/// `save` with `env` filled into its path, as the engine fills it into what it sends.
-fn filled_save(save: &crate::models::SaveTo, env: Option<&Environment>) -> crate::models::SaveTo {
-    crate::models::SaveTo {
-        path: crate::parser::TemplateParser::new().parse_string(&save.path, env),
-        overwrite: save.overwrite,
-    }
 }
 
 /// `req` with `names` and request variables filled into its URL, header values and body,

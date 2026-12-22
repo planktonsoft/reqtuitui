@@ -2,7 +2,25 @@
 //! replaces a file already there; `>> path` keeps it and writes `name-1.ext` beside it, or
 //! the first `name-N.ext` free.
 
-use crate::models::SaveTo;
+use crate::dynamic::{self, Source};
+use crate::models::{Environment, SaveTo};
+use crate::parser::TemplateParser;
+
+/// `save` with its path as the request goes out: `env` filled in, as the engine fills it
+/// into what it sends, then fresh values from `source` for its `{{$...}}`; or why one
+/// can't be filled. Globals and request variables are in the path already.
+pub fn filled(
+    save: &SaveTo,
+    env: Option<&Environment>,
+    source: &mut impl Source,
+) -> Result<SaveTo, String> {
+    let path = TemplateParser::new().parse_string(&save.path, env);
+    let path = dynamic::fill(&path, source).map_err(|why| format!("save path {path:?}: {why}"))?;
+    Ok(SaveTo {
+        path,
+        overwrite: save.overwrite,
+    })
+}
 
 /// How many `-N` names beside a kept file are tried before giving up.
 const TRIES: usize = 10_000;
@@ -41,6 +59,53 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::collections::HashSet;
+
+    /// A source that draws only zeros at a fixed time.
+    struct Zeros;
+
+    impl Source for Zeros {
+        fn now_ms(&self) -> i64 {
+            0
+        }
+        fn next(&mut self) -> u64 {
+            0
+        }
+        fn env(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_save_path_is_filled_from_the_environment_then_with_dynamic_variables() {
+        let env = Environment {
+            auth: Default::default(),
+            accept_invalid_certs: false,
+            id: "e-dev".into(),
+            name: "dev".into(),
+            variables: vec![crate::models::EnvVariable {
+                key: "user".into(),
+                value: "ann".into(),
+                enabled: true,
+                private: false,
+            }],
+        };
+        let got = filled(
+            &save("out/{{user}}-{{$randomInt 5 6}}.json", true),
+            Some(&env),
+            &mut Zeros,
+        );
+        assert_eq!(got, Ok(save("out/ann-5.json", true)));
+        let bad = filled(
+            &save("out/{{$randomInt 9 1}}.json", false),
+            None,
+            &mut Zeros,
+        );
+        let why = bad.unwrap_err();
+        assert!(
+            why.starts_with("save path \"out/{{$randomInt 9 1}}.json\": "),
+            "{why}"
+        );
+    }
 
     fn save(path: &str, overwrite: bool) -> SaveTo {
         SaveTo {

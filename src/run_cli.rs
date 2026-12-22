@@ -10,15 +10,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use crate::cookies::{CookieJar, unix_now};
+use crate::dynamic;
 use crate::engine::HttpManager;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors::{self, file_error};
 use crate::handler;
 use crate::models::{ApiRequest, ApiResponse, Environment};
-use crate::parser::TemplateParser;
 use crate::prerequest;
 use crate::request_paths;
 use crate::run::{self, Answer, Command, Options, Outcome, RequestRun};
+use crate::save_to;
 use crate::shell::{self, Execution};
 use crate::variables;
 use crate::workspace_dir;
@@ -448,12 +449,13 @@ impl State {
         logs: Vec<String>,
     ) -> Result<Answer, String> {
         let (id, handlers) = (request.id.clone(), request.response_handlers.clone());
-        // Globals and request variables are in the path already; the environment goes in
-        // here, as the engine fills it into what it sends.
-        let save_to = request.save_to.clone().map(|mut save| {
-            save.path = TemplateParser::new().parse_string(&save.path, env);
-            save
-        });
+        // A save path that can't be filled stops the request, as the engine stops one
+        // whose URL can't be.
+        let save_to = request
+            .save_to
+            .as_ref()
+            .map(|save| save_to::filled(save, env, &mut dynamic::Live::now()))
+            .transpose()?;
         let response = match execute(request, env.cloned(), self.jar.clone()).await {
             Ok(response) => response,
             Err(why) => return Err(why),

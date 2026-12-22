@@ -165,7 +165,8 @@ fn is_needed(inner: &str, globals: &BTreeSet<String>) -> bool {
     !name.is_empty() && !name.starts_with('$') && !globals.contains(name)
 }
 
-/// The texts of `request` that may hold `{{...}}`: URL, header names and values, and body.
+/// The texts of `request` that may hold `{{...}}`: URL, header names and values, body,
+/// and the path a `>>` line saves its response to.
 fn texts(request: &ApiRequest) -> impl Iterator<Item = &str> {
     let mut headers: Vec<(&String, &String)> = request.headers.iter().collect();
     // Headers are a map; sorted, so the order things are named in is the same every run.
@@ -177,6 +178,7 @@ fn texts(request: &ApiRequest) -> impl Iterator<Item = &str> {
     std::iter::once(request.url.as_str())
         .chain(headers)
         .chain(request.body.content.as_deref())
+        .chain(request.save_to.as_ref().map(|save| save.path.as_str()))
 }
 
 /// The globals the inline handlers and pre-request scripts of `requests` set with
@@ -421,6 +423,8 @@ X-Stamp: {{stamp}}
 GET https://{{ host }}/orders/{{me.response.body.$.id}}
 Authorization: {{$auth.token("api")}}
 X-Sig: {{sig}}
+
+>> ./out/{{login.response.body.$.id}}-{{dir}}-{{$timestamp}}.json
 "#;
 
     fn request(name: &str, method: &str, url: &str, reads: &[&str], needs: &[&str]) -> Entry {
@@ -458,8 +462,8 @@ X-Sig: {{sig}}
                     "orders",
                     "GET",
                     "https://{{ host }}/orders/{{me.response.body.$.id}}",
-                    &["me"],
-                    &["host"]
+                    &["me", "login"],
+                    &["dir", "host"]
                 ),
             ]
         );
@@ -578,7 +582,7 @@ X-Sig: {{sig}}
             "api.http",
             "  login: POST https://{{host}}/login  needs host, password, sig, user",
             "  me: GET https://{{host}}/me?id={{$random.uuid}}  reads login  needs host",
-            "  orders: GET https://{{ host }}/orders/{{me.response.body.$.id}}  reads me  needs host",
+            "  orders: GET https://{{ host }}/orders/{{me.response.body.$.id}}  reads me, login  needs dir, host",
             "bad.http",
         ];
         assert_eq!(lines[..5], expected_start);
