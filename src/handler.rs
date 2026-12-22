@@ -20,7 +20,8 @@
 
 use std::collections::BTreeMap;
 
-use boa_engine::{Context, Source};
+use boa_engine::{Context, JsResult, Source};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{ApiResponse, Handler};
@@ -91,10 +92,10 @@ struct ResponseData<'a> {
     body: &'a str,
 }
 
-/// Defines `client` and `response` from the data the runner puts before it, and `__out`,
-/// which the runner reads back. Plain JavaScript, so the API lives in one place.
-const PRELUDE: &str = r#"
-const __out = { changes: [], tests: [], logs: [] };
+/// Defines `client` over `__globals`, recording into `__out`, which the runner defines
+/// before it and reads back. Plain JavaScript, so the API lives in one place; pre-request
+/// scripts share it.
+pub(crate) const CLIENT: &str = r#"
 const client = {
   global: {
     set(name, value) {
@@ -130,6 +131,10 @@ const client = {
   },
   log(...args) { __out.logs.push(args.map(String).join(" ")); },
 };
+"#;
+
+/// Defines `response` from `__response`, which the runner puts before it.
+const RESPONSE: &str = r#"
 const response = (() => {
   const named = (name) =>
     __response.headers.filter(([n]) => n.toLowerCase() === String(name).toLowerCase())
@@ -164,12 +169,33 @@ pub fn run(
         headers: &response.headers,
         body: &response.body,
     };
-    // JSON is valid JavaScript, so the data goes in as literals; no native bindings needed.
+    // JSON is valid JavaScript, so the data goes in as literals.
     let setup = format!(
-        "const __globals = {};\nconst __response = {};\n{PRELUDE}",
-        serde_json::to_string(globals).expect("strings always serialize"),
-        serde_json::to_string(&data).expect("strings always serialize"),
+        "const __globals = {};\nconst __response = {};\n\
+         const __out = {{ changes: [], tests: [], logs: [] }};\n{CLIENT}{RESPONSE}",
+        json(globals),
+        json(&data),
     );
+    match evaluate::<HandlerOutcome>(&setup, script, |_| Ok(())) {
+        Ok((outcome, error)) => HandlerOutcome { error, ..outcome },
+        Err(e) => stopped(format!("handler {e}")),
+    }
+}
+
+/// `value` as a JSON literal, which is also a JavaScript one.
+pub(crate) fn json(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("maps and lists of strings always serialize")
+}
+
+/// Runs `script` after `setup` in a fresh engine with the loop and recursion limits, after
+/// `natives` adds its Rust functions: what the script left in `__out`, and the error that
+/// stopped it, if one did. An error from `setup` or `natives` is a bug in our prelude, but
+/// still reported, not a panic.
+pub(crate) fn evaluate<T: DeserializeOwned>(
+    setup: &str,
+    script: &str,
+    natives: impl FnOnce(&mut Context) -> JsResult<()>,
+) -> Result<(T, Option<String>), String> {
     let mut context = Context::default();
     context
         .runtime_limits_mut()
@@ -177,24 +203,19 @@ pub fn run(
     context
         .runtime_limits_mut()
         .set_recursion_limit(RECURSION_LIMIT);
-    if let Err(e) = context.eval(Source::from_bytes(&setup)) {
-        // The prelude is ours: failing here is a bug, but still reported, not a panic.
-        return stopped(format!("handler setup failed: {e}"));
-    }
+    natives(&mut context)
+        .and_then(|()| context.eval(Source::from_bytes(setup)).map(|_| ()))
+        .map_err(|e| format!("setup failed: {e}"))?;
     let error = context
         .eval(Source::from_bytes(script))
         .err()
         .map(|e| e.to_string());
-    let mut outcome = match read_out(&mut context) {
-        Ok(outcome) => outcome,
-        Err(e) => return stopped(format!("handler results unreadable: {e}")),
-    };
-    outcome.error = error;
-    outcome
+    let out = read_out(&mut context).map_err(|e| format!("results unreadable: {e}"))?;
+    Ok((out, error))
 }
 
-/// `__out`, as the handler left it.
-fn read_out(context: &mut Context) -> Result<HandlerOutcome, String> {
+/// `__out`, as the script left it.
+fn read_out<T: DeserializeOwned>(context: &mut Context) -> Result<T, String> {
     let json = context
         .eval(Source::from_bytes("JSON.stringify(__out)"))
         .map_err(|e| format!("stringify __out: {e}"))?;
@@ -283,6 +304,24 @@ pub fn report(outcome: &HandlerOutcome) -> Vec<String> {
         .map(|e| format!("❌ Handler error: {}", e.lines().next().unwrap_or_default()));
     let logs = outcome.logs.iter().map(|l| format!("📝 {l}"));
     tests.chain(error).chain(logs).collect()
+}
+
+/// `outcome` with `logs`, the pre-request scripts' lines, before its own; an outcome of
+/// those lines alone when the request has no handlers.
+pub fn after_logs(logs: Vec<String>, outcome: Option<HandlerOutcome>) -> Option<HandlerOutcome> {
+    if logs.is_empty() {
+        return outcome;
+    }
+    let outcome = outcome.unwrap_or(HandlerOutcome {
+        changes: vec![],
+        tests: vec![],
+        logs: vec![],
+        error: None,
+    });
+    Some(HandlerOutcome {
+        logs: logs.into_iter().chain(outcome.logs).collect(),
+        ..outcome
+    })
 }
 
 /// The outcome of a handler that did nothing before `error`.

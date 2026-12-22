@@ -35,6 +35,11 @@ dirs = "6"
 boa_engine = "0.22.0"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 serde-saphyr = "3"
+# Hashes and HMACs for the `crypto` object of pre-request scripts (src/digest.rs).
+hmac = "0.13"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
 
 # The profile that 'dist' will build with
 [profile.dist]

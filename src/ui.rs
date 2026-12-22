@@ -887,6 +887,7 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::from([("Accept".to_string(), "*/*".to_string())]),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type: BodyType::RawJson,
                 content: Some("{}".to_string()),

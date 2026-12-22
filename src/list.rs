@@ -129,10 +129,14 @@ pub fn file_entry(file: &str, text: &str) -> FileEntry {
     }
 }
 
-/// `request` as listed, given the `globals` its file's handlers set.
+/// `request` as listed, given the `globals` its file's scripts set.
 fn entry(request: &ApiRequest, globals: &BTreeSet<String>) -> Entry {
     let mut reads = vec![];
     let mut needs = BTreeSet::new();
+    // What its own pre-request scripts set fills it like a global.
+    let mut globals = globals.clone();
+    globals.extend(set_by(&request.pre_request, "request.variables.set("));
+    let globals = &globals;
     for inner in texts(request).flat_map(variables::placeholders) {
         match variables::request_variable(inner) {
             Some(Ok(variable)) if !reads.contains(&variable.request) => {
@@ -175,30 +179,36 @@ fn texts(request: &ApiRequest) -> impl Iterator<Item = &str> {
         .chain(request.body.content.as_deref())
 }
 
-/// The globals the inline handlers of `requests` set with `client.global.set("name", ...)`.
+/// The globals the inline handlers and pre-request scripts of `requests` set with
+/// `client.global.set("name", ...)`.
 fn globals_set(requests: &[&ApiRequest]) -> BTreeSet<String> {
     requests
         .iter()
-        .flat_map(|r| &r.response_handlers)
+        .flat_map(|r| r.response_handlers.iter().chain(&r.pre_request))
+        .flat_map(|script| set_by(std::slice::from_ref(script), "client.global.set("))
+        .collect()
+}
+
+/// The names the inline `scripts` pass to `call` (such as `client.global.set(`) as a
+/// quoted first argument.
+fn set_by<'a>(scripts: &'a [Handler], call: &'a str) -> impl Iterator<Item = String> + 'a {
+    scripts
+        .iter()
         .filter_map(|handler| match handler {
             Handler::Script(script) => Some(script.as_str()),
             Handler::File(_) => None,
         })
-        .flat_map(global_names)
-        .collect()
+        .flat_map(move |script| names_passed(script, call))
 }
 
-/// The names `script` passes to `client.global.set` as a quoted first argument.
-fn global_names(script: &str) -> impl Iterator<Item = String> + '_ {
-    script
-        .split("client.global.set(")
-        .skip(1)
-        .filter_map(|call| {
-            let call = call.trim_start();
-            let quote = call.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-            let rest = &call[1..];
-            rest.find(quote).map(|end| rest[..end].to_string())
-        })
+/// The names `script` passes to `call` as a quoted first argument.
+fn names_passed<'a>(script: &'a str, call: &'a str) -> impl Iterator<Item = String> + 'a {
+    script.split(call).skip(1).filter_map(|call| {
+        let call = call.trim_start();
+        let quote = call.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let rest = &call[1..];
+        rest.find(quote).map(|end| rest[..end].to_string())
+    })
 }
 
 // -----------------------------------------
@@ -392,7 +402,7 @@ mod tests {
 POST https://{{host}}/login
 Content-Type: application/json
 
-{"user": "{{user}}", "password": "{{password}}"}
+{"user": "{{user}}", "password": "{{password}}", "sig": "{{sig}}"}
 
 > {%
     client.global.set("session", response.body.session);
@@ -404,10 +414,13 @@ GET https://{{host}}/me?id={{$random.uuid}}
 Authorization: Bearer {{login.response.body.$.token}}
 X-Session: {{session}}
 X-Trace: {{login.response.headers.X-Trace}}
+X-Stamp: {{stamp}}
 
 ### orders
+< {% request.variables.set("sig", 1); client.global.set("stamp", 2); %}
 GET https://{{ host }}/orders/{{me.response.body.$.id}}
 Authorization: {{$auth.token("api")}}
+X-Sig: {{sig}}
 "#;
 
     fn request(name: &str, method: &str, url: &str, reads: &[&str], needs: &[&str]) -> Entry {
@@ -432,7 +445,7 @@ Authorization: {{$auth.token("api")}}
                     "POST",
                     "https://{{host}}/login",
                     &[],
-                    &["host", "password", "user"]
+                    &["host", "password", "sig", "user"]
                 ),
                 request(
                     "me",
@@ -454,8 +467,9 @@ Authorization: {{$auth.token("api")}}
 
     #[test]
     fn globals_are_the_quoted_names_set_by_inline_handlers() {
-        let names: Vec<String> = global_names(
+        let names: Vec<String> = names_passed(
             "client.global.set(\"a\", 1); client.global.set( 'b' ,2); client.global.set(x, 3); client.global.set(\"open",
+            "client.global.set(",
         )
         .collect();
         assert_eq!(names, ["a", "b"]);
@@ -562,7 +576,7 @@ Authorization: {{$auth.token("api")}}
         let lines = text(&files, &folders);
         let expected_start = [
             "api.http",
-            "  login: POST https://{{host}}/login  needs host, password, user",
+            "  login: POST https://{{host}}/login  needs host, password, sig, user",
             "  me: GET https://{{host}}/me?id={{$random.uuid}}  reads login  needs host",
             "  orders: GET https://{{ host }}/orders/{{me.response.body.$.id}}  reads me  needs host",
             "bad.http",

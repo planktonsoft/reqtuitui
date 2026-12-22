@@ -517,6 +517,7 @@ mod tests {
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type: BodyType::RawJson,
                 content: body.map(str::to_string),

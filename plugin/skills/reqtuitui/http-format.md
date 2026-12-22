@@ -82,7 +82,31 @@ Authorization: Bearer {{token}}
 - `response.status`, `response.body` (parsed when JSON, else text), `response.headers.valueOf(name)` and `valuesOf(name)`, `response.contentType.mimeType` and `charset`.
 - `list` leaves a global a handler sets out of `needs`, as no environment has to set it. `send` only has it when the request that sets it is sent too: name that one, or send the whole file.
 
-Not supported: handlers in a separate file (`> ./script.js`), pre-request scripts (`< {% %}`), and saving a response to a file (`>> file`).
+## Pre-request scripts
+
+JavaScript in `< {% %}` above the request line runs just before each send, to compute or sign what goes out:
+
+```http http/signed.http
+### orders
+< {%
+  const ts = Date.now().toString();
+  request.variables.set("ts", ts);
+  request.variables.set("sig", crypto.hmac.sha256().withTextSecret(request.environment.get("secret"))
+    .updateWithText(request.method + request.url.tryGetSubstituted() + ts).digest().toHex());
+%}
+GET {{host}}/orders
+X-Timestamp: {{ts}}
+X-Signature: {{sig}}
+```
+
+- `request.variables.set(name, value)` fills `{{name}}` in this request only, ahead of globals, which are ahead of the environment. Also `get`.
+- `request.environment.get(name)`, `client.global`, `client.assert` and `client.log` (no `client.test`).
+- The request as written and as filled in so far: `request.method`, `request.url.getRaw()` / `tryGetSubstituted()`, `request.headers.all()` / `findByName(name)` (`name`, `getRawValue()`, `tryGetSubstitutedValue()`), `request.body.getRaw()` / `tryGetSubstituted()`.
+- `crypto.md5()`, `sha1()`, `sha256()`, `sha384()`, `sha512()`, and `crypto.hmac.<same>().withTextSecret(s)` (or `withHexSecret`, `withBase64Secret`), then `updateWithText` / `updateWithHex` / `updateWithBase64` and `digest().toHex()` / `toBase64()`.
+- They run on every send, `export` and each send of a `load` included. A script that throws stops its request: it is not sent, and the request fails (exit 1).
+- `list` leaves names a script sets out of `needs`.
+
+Not supported: scripts in a separate file (`> ./script.js`, `< ./script.js`), and saving a response to a file (`>> file`).
 
 ## Auth
 

@@ -7,6 +7,7 @@ use crate::history::HistoryEntry;
 use crate::models::{
     ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler,
 };
+use crate::prerequest::{Outcome, Seen};
 use crate::response_viewer::ResponseViewer;
 use crate::vim::Vim;
 use tui_input::Input;
@@ -118,6 +119,23 @@ pub enum CurrentScreen {
     Exiting,
 }
 
+/// What to do with a request once its pre-request scripts have run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Send,
+    /// Copy it as a curl command with its values filled in (`Y`).
+    CopyFilled,
+}
+
+/// A request waiting on its pre-request scripts, as the editors showed it, with the
+/// environment it goes out under and what to do with it then.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub request: Box<ApiRequest>,
+    pub env: Option<Environment>,
+    pub purpose: Purpose,
+}
+
 /// Messages sent from the TUI to the background HTTP worker
 pub enum WorkMessage {
     /// The jar is a snapshot: the worker only reads it, and the UI thread
@@ -131,6 +149,12 @@ pub enum WorkMessage {
         response: Box<ApiResponse>,
         globals: BTreeMap<String, String>,
     },
+    /// Run `pending`'s pre-request scripts, which see it as `seen`, from `globals`.
+    PreRequest {
+        pending: Pending,
+        seen: Box<Seen>,
+        globals: BTreeMap<String, String>,
+    },
 }
 
 /// Messages sent from the background HTTP worker back to the TUI
@@ -139,6 +163,8 @@ pub enum UiMessage {
     RequestCompleted(String, Result<ApiResponse, String>),
     /// What request `id`'s response handlers did.
     HandlersRan(String, HandlerOutcome),
+    /// What `pending`'s pre-request scripts did.
+    PreRequestRan(Pending, Outcome),
     /// Something an agent did through the window.
     Agent(crate::remote::Event),
 }
@@ -235,6 +261,9 @@ pub struct App<'a> {
     pub globals: BTreeMap<String, String>,
     /// What each request's response handlers did on its latest response, by request id.
     pub handler_results: HashMap<String, HandlerOutcome>,
+    /// What each request's pre-request scripts logged for the send in flight, by request
+    /// id: shown with its response, ahead of its handlers' lines.
+    pub pre_request_logs: HashMap<String, Vec<String>>,
     /// Unix seconds, set by the shell before each key or worker message: the core reads no
     /// clock, so cookie expiry is decided from this value.
     pub clock: i64,
@@ -325,6 +354,7 @@ impl<'a> App<'a> {
             responses: HashMap::new(),
             globals: BTreeMap::new(),
             handler_results: HashMap::new(),
+            pre_request_logs: HashMap::new(),
 
             vim_emulation_active: false,
             vim: Vim::default(), // Starts in Normal mode when enabled
@@ -707,6 +737,7 @@ mod tests {
             method: HttpMethod::GET,
             headers: HashMap::new(),
             response_handlers: vec![],
+            pre_request: vec![],
             body: RequestBody {
                 body_type: BodyType::None,
                 content: None,

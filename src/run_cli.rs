@@ -15,6 +15,7 @@ use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors::{self, file_error};
 use crate::handler;
 use crate::models::{ApiRequest, ApiResponse, Environment};
+use crate::prerequest;
 use crate::run::{self, Answer, Command, Options, Outcome, RequestRun};
 use crate::shell::{self, Execution};
 use crate::variables;
@@ -339,29 +340,28 @@ impl State {
             .await
     }
 
-    /// Runs the requests of `file` at `before`, as [`State::run_file`] does, then fills in
-    /// the request at `target` from what they left, without sending it: their runs, and the
-    /// request ready for the engine to fill in its environment, or why it can't be.
+    /// Runs the requests of `file` at `before`, as [`State::run_file`] does, without
+    /// sending the request at `target`: their runs, and what filling it in takes from what
+    /// they left, or why it can't be read.
     pub async fn prepare_after(
         &mut self,
         file: File<'_>,
         before: &[usize],
         target: usize,
         execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
-    ) -> io::Result<(Vec<RequestRun>, Result<ApiRequest, String>)> {
+    ) -> io::Result<(Vec<RequestRun>, Result<Refill, String>)> {
         let mut responses = HashMap::new();
         let runs = self
             .run_each(&file, before, &mut responses, execute, &mut |_| Ok(()))
             .await?;
-        let readable = readable(&file);
-        let file_requests: Vec<&ApiRequest> = readable.iter().collect();
-        let response_of =
-            |name: &str| variables::latest_response(name, &file_requests, &responses).cloned();
-        let ready = file.planned[target]
-            .1
-            .clone()
-            .and_then(|request| run::prepare(request, &self.globals, &response_of, file.env));
-        Ok((runs, ready))
+        let refill = file.planned[target].1.clone().map(|request| Refill {
+            request,
+            globals: self.globals.clone(),
+            file_requests: readable(&file),
+            responses,
+            env: file.env.cloned(),
+        });
+        Ok((runs, refill))
     }
 
     /// The cookies the requests run so far have set.
@@ -418,11 +418,16 @@ impl State {
         let responses = &*sent.responses;
         let response_of =
             |name: &str| variables::latest_response(name, &file_requests, responses).cloned();
-        let ready = match run::prepare(request, &self.globals, &response_of, sent.env) {
-            Ok(ready) => ready,
+        let (ready, scripts) = match prepared(request, &self.globals, &response_of, sent.env).await
+        {
+            Ok(prepared) => prepared,
             Err(why) => return Outcome::NotSent(why),
         };
-        match self.send(ready, sent.env, execute, sent.responses).await {
+        handler::apply(&mut self.globals, &scripts.changes);
+        match self
+            .send(ready, sent.env, execute, sent.responses, scripts.logs)
+            .await
+        {
             Ok(answer) => Outcome::Answered(Answer { target, ..answer }),
             Err(why) => Outcome::Failed(why),
         }
@@ -430,13 +435,15 @@ impl State {
 
     /// Sends `request` and runs its handlers, keeping the response (by request id) in
     /// `responses`, its cookies in the jar, and the handlers' changes in the globals; or
-    /// why it failed. The answer's `target` is left for the caller.
+    /// why it failed. `logs`, its pre-request scripts' lines, go before the handlers'.
+    /// The answer's `target` is left for the caller.
     async fn send(
         &mut self,
         request: ApiRequest,
         env: Option<&Environment>,
         execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
         responses: &mut HashMap<String, ApiResponse>,
+        logs: Vec<String>,
     ) -> Result<Answer, String> {
         let (id, handlers) = (request.id.clone(), request.response_handlers.clone());
         let response = match execute(request, env.cloned(), self.jar.clone()).await {
@@ -455,7 +462,7 @@ impl State {
             headers: response.headers.clone(),
             body: response.body.clone(),
             cookie_notes,
-            handlers,
+            handlers: handler::after_logs(logs, handlers),
         };
         responses.insert(id, response);
         Ok(answer)
@@ -487,6 +494,54 @@ impl State {
         let outcome = shell::run_handlers(handlers, response.clone(), self.globals.clone()).await;
         handler::apply(&mut self.globals, &outcome.changes);
         outcome
+    }
+}
+
+/// `request` ready for the engine to fill in its environment: its pre-request scripts run,
+/// then its `{{name}}`s filled from their request variables, `globals` (with their
+/// changes) and earlier responses (`response_of`), every name left one `env` fills; with
+/// what the scripts did, whose global changes are the caller's to keep. Else why it
+/// can't be sent.
+pub(crate) async fn prepared(
+    request: ApiRequest,
+    globals: &BTreeMap<String, String>,
+    response_of: &(dyn Fn(&str) -> Result<ApiResponse, String> + Sync),
+    env: Option<&Environment>,
+) -> Result<(ApiRequest, prerequest::Outcome), String> {
+    let scripts = shell::run_pre_request(&request, globals, response_of, env)
+        .await
+        .checked()?;
+    let ready = run::prepare(request, &scripts.names(globals), response_of, env)?;
+    Ok((ready, scripts))
+}
+
+/// A request not yet filled in, with what filling it in takes: its file's requests and
+/// their responses so far, the globals and the environment. `load` fills it in afresh for
+/// each send, so its pre-request scripts run each time.
+#[derive(Debug, Clone)]
+pub struct Refill {
+    request: ApiRequest,
+    globals: BTreeMap<String, String>,
+    file_requests: Vec<ApiRequest>,
+    responses: HashMap<String, ApiResponse>,
+    env: Option<Environment>,
+}
+
+impl Refill {
+    /// The request as written in its file.
+    pub fn written(&self) -> &ApiRequest {
+        &self.request
+    }
+
+    /// The request filled in, as [`prepared`] fills it, or why it can't be sent. What its
+    /// scripts do to the globals is dropped: nothing after it reads them.
+    pub async fn ready(&self) -> Result<ApiRequest, String> {
+        let requests: Vec<&ApiRequest> = self.file_requests.iter().collect();
+        let response_of =
+            |name: &str| variables::latest_response(name, &requests, &self.responses).cloned();
+        let env = self.env.as_ref();
+        let (ready, _) = prepared(self.request.clone(), &self.globals, &response_of, env).await?;
+        Ok(ready)
     }
 }
 
@@ -571,6 +626,62 @@ GET http://h/me/{{t}}/{{login.response.body.$.token}}
 ### down
 GET http://h/fail
 ";
+
+    const SIGNED: &str = "### login
+POST http://h/login
+
+> {% client.global.set('t', 'from-login'); %}
+
+### signed
+< {%
+  request.variables.set('t', 'mine');
+  request.variables.set('seen', request.url.tryGetSubstituted().replace(/[^a-z-]/g, ''));
+  client.global.set('g', request.headers.findByName('x-tok').tryGetSubstitutedValue());
+  client.log('signing');
+%}
+GET http://h/{{t}}/{{g}}/{{seen}}
+X-Tok: {{login.response.body.$.token}}
+
+### after
+GET http://h/{{t}}/{{g}}
+
+### broken
+< {% client.global.set('g', 'lost'); throw new Error('no key'); %}
+GET http://h/{{g}}
+";
+
+    #[tokio::test]
+    async fn pre_request_scripts_fill_their_request_and_keep_their_globals() {
+        let sent = Sent::default();
+        let files = [("a.http".to_string(), SIGNED.to_string())];
+        let mut out = vec![];
+        let runs = run_files(&files, None, &fake(sent.clone()), &mut out)
+            .await
+            .unwrap();
+        let urls: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "http://h/login",
+                "http://h/mine/t-1/httphfrom-logingseen",
+                "http://h/from-login/t-1",
+            ],
+            "a request variable beats the global; the global a script set stays"
+        );
+        let Outcome::Answered(signed) = &runs[1].outcome else {
+            panic!("{:?}", runs[1]);
+        };
+        assert_eq!(signed.handlers.as_ref().unwrap().logs, ["signing"]);
+        assert_eq!(
+            runs[3].outcome,
+            Outcome::NotSent("pre-request script failed: Error: no key (unknown at :1:39)".into())
+        );
+    }
 
     #[tokio::test]
     async fn requests_run_in_order_with_globals_cookies_and_their_files_variables() {
