@@ -85,6 +85,9 @@ pub struct ApiRequest {
     /// them; the app runs them before each send.
     #[serde(default)]
     pub pre_request: Vec<Handler>,
+    /// Where a `>> path` (or `>>! path`) line after the request saves its response's body.
+    #[serde(default)]
+    pub save_to: Option<SaveTo>,
     // No `deny_unknown_fields`: requests saved by older versions still carry
     // the removed `pre_script`/`post_script` fields and must keep loading.
 }
@@ -101,6 +104,15 @@ pub enum Handler {
     Script(String),
     /// `> path/to/handler.js` / `< path/to/script.js`: a script in another file.
     File(String),
+}
+
+/// A `>> path` line after a request: save the response's body to `path`. Without `!`, a
+/// file already there is kept and the body goes to a new name beside it (`out-1.json`);
+/// `>>! path` replaces it.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct SaveTo {
+    pub path: String,
+    pub overwrite: bool,
 }
 
 /// A Collection can contain direct requests or nested folders

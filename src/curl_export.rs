@@ -246,6 +246,7 @@ mod tests {
                 body_type,
                 content: body.map(str::to_string),
             },
+            save_to: None,
         }
     }
 
@@ -621,6 +622,7 @@ mod tests {
                     response_handlers: vec![],
                     pre_request: vec![],
                     body: RequestBody { body_type, content },
+                    save_to: None,
                 }
             })
     }

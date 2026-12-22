@@ -223,6 +223,7 @@ impl<'a> Reader<'a> {
             body: body.0,
             response_handlers: vec![],
             pre_request: vec![],
+            save_to: None,
         };
         match workspace::check_writable(&request) {
             Ok(()) => Some((first_tag(op), request)),

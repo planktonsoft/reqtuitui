@@ -226,10 +226,12 @@ fn read_out<T: DeserializeOwned>(context: &mut Context) -> Result<T, String> {
     serde_json::from_str(&text).map_err(|e| format!("read __out as results: {e}"))
 }
 
-/// Runs `handlers` in order, each seeing the globals the one before left. A handler that
-/// stops with an error stops the rest, as they may need what it was to set.
+/// Runs `handlers` in order, each seeing the globals the one before left; a handler in a
+/// file is the script `read` gives for its path. A handler that stops with an error (one
+/// whose file can't be read too) stops the rest, as they may need what it was to set.
 pub fn run_all(
     handlers: &[Handler],
+    read: &dyn Fn(&str) -> Result<String, String>,
     response: &ApiResponse,
     globals: &BTreeMap<String, String>,
 ) -> HandlerOutcome {
@@ -243,9 +245,10 @@ pub fn run_all(
     for handler in handlers {
         let next = match handler {
             Handler::Script(script) => run(script, response, &now),
-            Handler::File(path) => stopped(format!(
-                "handler file {path:?} is not supported yet; put its script in > {{% ... %}}"
-            )),
+            Handler::File(path) => match read(path) {
+                Ok(script) => run(&script, response, &now),
+                Err(why) => stopped(format!("handler file {path:?}: {why}")),
+            },
         };
         apply(&mut now, &next.changes);
         all.changes.extend(next.changes);
@@ -503,19 +506,29 @@ mod tests {
                     .into(),
             ),
             Handler::File("./check.js".into()),
+            Handler::File("./gone.js".into()),
             Handler::Script("client.global.set('never', 'x')".into()),
         ];
-        let out = run_all(&handlers, &json("{}"), &none());
+        let read = |path: &str| match path {
+            "./check.js" => Ok("client.global.set('c', client.global.get('b') + '3')".into()),
+            _ => Err("read: No such file".to_string()),
+        };
+        let out = run_all(&handlers, &read, &json("{}"), &none());
         assert_eq!(
             after(&none(), &out),
-            BTreeMap::from([("a".into(), "1".into()), ("b".into(), "12".into())])
+            BTreeMap::from([
+                ("a".into(), "1".into()),
+                ("b".into(), "12".into()),
+                ("c".into(), "123".into())
+            ]),
+            "a handler in a file runs in its place, seeing what the ones before set"
         );
         assert_eq!(out.tests.len(), 1);
         assert_eq!(
             out.error.as_deref(),
-            Some("handler file \"./check.js\" is not supported yet; put its script in > {% ... %}")
+            Some("handler file \"./gone.js\": read: No such file")
         );
-        let clean = run_all(&handlers[..2], &json("{}"), &none());
+        let clean = run_all(&handlers[..2], &read, &json("{}"), &none());
         assert_eq!((clean.error, clean.tests.len()), (None, 1));
     }
 

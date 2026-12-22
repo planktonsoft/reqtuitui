@@ -888,6 +888,7 @@ mod tests {
                 body_type: BodyType::RawText,
                 content: Some("ping".to_string()),
             },
+            save_to: None,
         };
 
         let origin = format!("http://{}/", addr);
@@ -1095,6 +1096,7 @@ mod tests {
                 body_type: BodyType::None,
                 content: None,
             },
+            save_to: None,
         }
     }
 

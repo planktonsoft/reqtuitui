@@ -15,7 +15,8 @@ fixtures=(pass fail)
 mkdir -p "$out"
 
 # Runs "$@" with a fresh server logging to $out/$name.jsonl; keeps its exit status in
-# $out/$name.exit, as a failing run is a result here, not an error.
+# $out/$name.exit, as a failing run is a result here, not an error, and the responses its
+# `>>` lines saved in $out/$name.saved.
 run_one() {
     local name=$1
     shift
@@ -31,9 +32,13 @@ run_one() {
     done
     [ -s "$out/$name.jsonl" ] || { echo "server for $name did not answer" >&2; exit 1; }
     : >"$out/$name.jsonl" # drop the health checks
+    # Each runner starts with no saved files, or `>>` would save beside the last one's.
+    rm -rf "$here/saved"
     local status=0
     (cd "$here" && "$@") || status=$?
     echo "$status" >"$out/$name.exit"
+    mkdir -p "$out/$name.saved"
+    if [ -d "$here/saved" ]; then mv "$here/saved"/* "$out/$name.saved/" 2>/dev/null || true; rm -rf "$here/saved"; fi
     kill "$server"
     wait "$server" 2>/dev/null || true
 }

@@ -265,6 +265,9 @@ pub struct App<'a> {
     /// What each request's pre-request scripts logged for the send in flight, by request
     /// id: shown with its response, ahead of its handlers' lines.
     pub pre_request_logs: HashMap<String, Vec<String>>,
+    /// Where each request in flight saves its response (its `>>` line, filled in as it
+    /// was sent), by request id.
+    pub pending_saves: HashMap<String, crate::models::SaveTo>,
     /// Unix seconds, set by the shell before each key or worker message: the core reads no
     /// clock, so cookie expiry is decided from this value.
     pub clock: i64,
@@ -356,6 +359,7 @@ impl<'a> App<'a> {
             globals: BTreeMap::new(),
             handler_results: HashMap::new(),
             pre_request_logs: HashMap::new(),
+            pending_saves: HashMap::new(),
 
             vim_emulation_active: false,
             vim: Vim::default(), // Starts in Normal mode when enabled
@@ -743,6 +747,7 @@ mod tests {
                 body_type: BodyType::None,
                 content: None,
             },
+            save_to: None,
         }
     }
 

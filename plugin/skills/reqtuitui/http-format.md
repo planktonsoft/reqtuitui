@@ -106,7 +106,20 @@ X-Signature: {{sig}}
 - They run on every send, `export` and each send of a `load` included. A script that throws stops its request: it is not sent, and the request fails (exit 1).
 - `list` leaves names a script sets out of `needs`.
 
-Not supported: scripts in a separate file (`> ./script.js`, `< ./script.js`), and saving a response to a file (`>> file`).
+## Script files and saved responses
+
+```http http/orders.http
+### orders
+< ./scripts/sign.js
+POST {{host}}/orders
+
+> ./scripts/check.js
+>> ./out/order.json
+```
+
+- `< ./file.js` above the request line is a pre-request script, `> ./file.js` after it a handler: the file's text runs as if it stood in `{% %}`, in the order written. A file that can't be read stops the request (pre-request) or is a handler error; either fails it (exit 1).
+- `>> ./out/order.json` saves the response body as received. A file already there is kept and the body goes to `order-1.json` (then `-2`, ...); `>>! path` replaces it. Folders are made. `{{variables}}` in the path are filled. `send` prints `note response saved to <path>` and puts the path in `saved_to`; a save that fails fails the request.
+- `run`, `send`, `mcp` and the app save; `load` doesn't. Relative paths start from the `.http` file's folder.
 
 ## Bodies from files and uploads
 

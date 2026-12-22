@@ -260,16 +260,23 @@ fn native_digest(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
 }
 
 /// Runs `scripts` in order, each seeing the request variables and globals the ones before
-/// left. The first that fails stops the rest, and its error drops what they all set.
-pub fn run_all(scripts: &[Handler], seen: &Seen, globals: &BTreeMap<String, String>) -> Outcome {
+/// left; a script in a file is the text `read` gives for its path. The first that fails
+/// (or whose file can't be read) stops the rest, and its error drops what they all set.
+pub fn run_all(
+    scripts: &[Handler],
+    read: &dyn Fn(&str) -> Result<String, String>,
+    seen: &Seen,
+    globals: &BTreeMap<String, String>,
+) -> Outcome {
     let mut all = Outcome::none();
     let mut now = globals.clone();
     for script in scripts {
         let next = match script {
             Handler::Script(script) => run(script, seen, &all.variables, &now),
-            Handler::File(path) => Outcome::stopped(format!(
-                "pre-request script file {path:?} is not supported yet; put its script in < {{% ... %}}"
-            )),
+            Handler::File(path) => match read(path) {
+                Ok(text) => run(&text, seen, &all.variables, &now),
+                Err(why) => Outcome::stopped(format!("pre-request script file {path:?}: {why}")),
+            },
         };
         all.logs.extend(next.logs);
         if let Some(error) = next.error {
@@ -304,6 +311,7 @@ mod tests {
             },
             response_handlers: vec![],
             pre_request: vec![],
+            save_to: None,
         }
     }
 
@@ -516,7 +524,8 @@ mod tests {
             Handler::Script("client.log(request.variables.get('a'), client.global.get('g')); request.variables.set('b', 3)".into()),
         ];
         let seen = seen_of(&request());
-        let both = run_all(&scripts, &seen, &BTreeMap::new());
+        let no_files = |_: &str| Err::<String, _>("no files here".to_string());
+        let both = run_all(&scripts, &no_files, &seen, &BTreeMap::new());
         assert_eq!(both.error, None);
         assert_eq!(both.variables, globals(&[("a", "1"), ("b", "3")]));
         assert_eq!(both.logs, ["one", "1 2"]);
@@ -527,21 +536,36 @@ mod tests {
             Handler::Script("client.log('two'); throw new Error('no key')".into()),
             Handler::Script("client.log('never')".into()),
         ];
-        let failed = run_all(&failing, &seen, &BTreeMap::new());
+        let failed = run_all(&failing, &no_files, &seen, &BTreeMap::new());
         assert_eq!(failed.logs, ["one", "two"]);
         assert!(failed.error.unwrap().contains("no key"));
         assert!(failed.variables.is_empty() && failed.changes.is_empty());
 
+        let read = |path: &str| match path {
+            "./sign.js" => Ok("request.variables.set('s', request.variables.get('a') + 1)".into()),
+            _ => Err("read: No such file".to_string()),
+        };
+        let from_file = run_all(
+            &[scripts[0].clone(), Handler::File("./sign.js".into())],
+            &read,
+            &seen,
+            &BTreeMap::new(),
+        );
+        assert_eq!(from_file.error, None);
+        assert_eq!(
+            from_file.variables,
+            globals(&[("a", "1"), ("s", "11")]),
+            "a script in a file runs in its place"
+        );
         let file = run_all(
-            &[Handler::File("./sign.js".into())],
+            &[Handler::File("./gone.js".into())],
+            &read,
             &seen,
             &BTreeMap::new(),
         );
         assert_eq!(
             file.error.as_deref(),
-            Some(
-                "pre-request script file \"./sign.js\" is not supported yet; put its script in < {% ... %}"
-            )
+            Some("pre-request script file \"./gone.js\": read: No such file")
         );
     }
 

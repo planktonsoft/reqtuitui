@@ -522,6 +522,7 @@ mod tests {
                 body_type: BodyType::RawJson,
                 content: body.map(str::to_string),
             },
+            save_to: None,
         }
     }
 

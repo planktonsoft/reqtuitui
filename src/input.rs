@@ -35,6 +35,7 @@ use crate::mouse::{self, Do, Gesture, Mouse, Target};
 use crate::prerequest::{self, Seen};
 use crate::query;
 use crate::remote::{self, Pane};
+use crate::request_paths;
 use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::save_name;
 use crate::save_response::{self, Event as SaveEvent, SaveForm, Stage};
@@ -106,6 +107,12 @@ pub enum Io {
     /// Have the terminal report the mouse to the app (`true`), or keep it for selecting
     /// text (`false`).
     CaptureMouse(bool),
+    /// Save `bytes`, a response's body, where a request's `>>` line says; the result is
+    /// [`Output::Text`] with the path written, which may be a new `-N` name.
+    SaveResponse {
+        save: crate::models::SaveTo,
+        bytes: Arc<[u8]>,
+    },
 }
 
 /// What an [`Io`] read, for the [`Then`] that uses it; most read nothing.
@@ -151,6 +158,8 @@ pub enum Then {
     /// Move the save popup on by how [`Io::WriteFile`] went: close it, ask before replacing
     /// a file, or say why the write failed.
     SavedResponse,
+    /// Say where [`Io::SaveResponse`] saved request `id`'s response, or why it couldn't.
+    SavedByRequest { id: String },
     /// After a Vim yank's copy to the system clipboard: say once that it failed. Where
     /// there is no clipboard, as over SSH, every delete would otherwise say so again.
     WarnClipboardOnce,
@@ -187,6 +196,7 @@ pub fn after(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::ReportFailure { failed } => report_failure(app, failed, result),
         Then::Report { ok, failed } => report(app, &ok, failed, result),
         Then::SavedResponse => saved_response(app, result),
+        Then::SavedByRequest { id } => saved_by_request(app, &id, result),
         Then::WarnClipboardOnce => warn_clipboard_once(app, result),
         then => take_result(app, then, result),
     }
@@ -1289,6 +1299,28 @@ fn saved_response(app: &mut App, result: Result<Output, String>) {
     move_save(app, event);
 }
 
+/// Says where request `id`'s `>>` line saved its response, or why it couldn't: in the
+/// status line, and with its handlers' results in the response pane, where a handler's
+/// summary arriving later can't hide it.
+fn saved_by_request(app: &mut App, id: &str, result: Result<Output, String>) {
+    let (mark, line) = match result {
+        Ok(Output::Text(path)) => ("💾", format!("Response saved to {path}")),
+        Ok(other) => ("❌", format!("Response not saved: unexpected {other:?}")),
+        Err(why) => ("❌", format!("Response not saved: {why}")),
+    };
+    let shown = app.handler_results.remove(id);
+    let mut shown = handler::after_logs(vec![], shown).unwrap_or(HandlerOutcome {
+        changes: vec![],
+        tests: vec![],
+        logs: vec![],
+        error: None,
+    });
+    // The pane marks each of these lines itself.
+    set_status(app, format!("{mark} {line}"));
+    shown.logs.push(line);
+    app.handler_results.insert(id.to_string(), shown);
+}
+
 /// The response body, pretty-printed when it is JSON and as received otherwise.
 fn pretty_body(response: &ApiResponse) -> String {
     serde_json::from_str::<serde_json::Value>(&response.body)
@@ -1363,6 +1395,7 @@ fn new_request(app: &mut App) -> Vec<Effect> {
             body_type: BodyType::None,
             content: None,
         },
+        save_to: None,
     });
     vec![Effect::new(
         Io::SaveCollection,
@@ -1848,7 +1881,7 @@ fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
 /// `req` waiting to go out under the active environment, for `purpose`.
 fn pending(app: &App, req: ApiRequest, purpose: Purpose) -> Pending {
     Pending {
-        request: Box::new(body_files::rebase_request(req, crate::WORKSPACE_ROOT)),
+        request: Box::new(request_paths::rebase_request(req, crate::WORKSPACE_ROOT)),
         env: app.active_env_idx.map(|idx| app.environments[idx].clone()),
         purpose,
     }
@@ -1922,6 +1955,10 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
         .map_err(|e| set_status(app, format!("{} {e}", refused(purpose))))
         .ok()?;
     req.headers = with_one_cookie_header(req.headers);
+    if let (Purpose::Send, Some(save)) = (purpose, &req.save_to) {
+        app.pending_saves
+            .insert(req.id.clone(), filled_save(save, env.as_ref()));
+    }
     let request = Box::new(req);
     Some(match purpose {
         Purpose::Send => Effect::new(Io::SendRequest(request, env), Then::Nothing),
@@ -1938,6 +1975,14 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
             )
         }
     })
+}
+
+/// `save` with `env` filled into its path, as the engine fills it into what it sends.
+fn filled_save(save: &crate::models::SaveTo, env: Option<&Environment>) -> crate::models::SaveTo {
+    crate::models::SaveTo {
+        path: crate::parser::TemplateParser::new().parse_string(&save.path, env),
+        overwrite: save.overwrite,
+    }
 }
 
 /// `req` with `names` and request variables filled into its URL, header values and body,
@@ -2268,24 +2313,50 @@ fn request_completed(
 ) -> Vec<Effect> {
     app.loading_requests.remove(&id);
     show_pre_request_logs(app, &id);
-    let recorded = match &result {
-        Ok(response) => record_history(app, &id, response),
-        Err(_) => None,
-    };
-    let handlers = match &result {
-        Ok(response) => run_handlers(app, &id, response),
-        Err(_) => None,
-    };
-    let stored = match &result {
-        Ok(response) => store_response(app, &id, response),
-        Err(_) => Ok((vec![], vec![])),
-    };
+    let save = app.pending_saves.remove(&id);
+    let answered = result
+        .as_ref()
+        .ok()
+        .map(|response| answered(app, &id, response, save));
     if app.active_request_id.as_ref() == Some(&id) {
         show_result(app, result);
     }
+    let Some(answered) = answered else {
+        return vec![];
+    };
     // After `show_result`, so "Request completed." cannot hide the error.
-    let stored = report_cookies(app, stored);
-    recorded.into_iter().chain(stored).chain(handlers).collect()
+    let stored = report_cookies(app, answered.stored);
+    answered
+        .recorded
+        .into_iter()
+        .chain(stored)
+        .chain(answered.after)
+        .collect()
+}
+
+/// What a response sets going: its history entry, storing its cookies (reported once the
+/// response shows), then its handlers and its `>>` save.
+struct Answered {
+    recorded: Option<Effect>,
+    stored: Result<(Vec<Effect>, Vec<String>), CookieError>,
+    after: Vec<Effect>,
+}
+
+/// The effects of request `id`'s `response`, saved where `save` says.
+fn answered(
+    app: &mut App,
+    id: &str,
+    response: &ApiResponse,
+    save: Option<crate::models::SaveTo>,
+) -> Answered {
+    Answered {
+        recorded: record_history(app, id, response),
+        after: run_handlers(app, id, response)
+            .into_iter()
+            .chain(save.map(|save| save_response(id, save, response)))
+            .collect(),
+        stored: store_response(app, id, response),
+    }
 }
 
 /// Puts what request `id`'s pre-request scripts logged for this send where its handlers'
@@ -2298,6 +2369,18 @@ fn show_pre_request_logs(app: &mut App, id: &str) {
     }
 }
 
+/// Saves `response`'s body where its request's `>>` line said.
+fn save_response(id: &str, save: crate::models::SaveTo, response: &ApiResponse) -> Effect {
+    let id = id.to_string();
+    Effect::new(
+        Io::SaveResponse {
+            save,
+            bytes: response.bytes().into(),
+        },
+        Then::SavedByRequest { id },
+    )
+}
+
 /// Runs request `id`'s response handlers for `response`, if it has any and is still in
 /// the tree. They run after the response is shown, so a slow one never holds it back.
 fn run_handlers(app: &App, id: &str, response: &ApiResponse) -> Option<Effect> {
@@ -2305,10 +2388,14 @@ fn run_handlers(app: &App, id: &str, response: &ApiResponse) -> Option<Effect> {
     if req.response_handlers.is_empty() {
         return None;
     }
+    // Handler files are found from the request's folder, as the worker reads from the
+    // working directory.
+    let handlers =
+        request_paths::rebase_request(req.clone(), crate::WORKSPACE_ROOT).response_handlers;
     Some(Effect::new(
         Io::RunHandlers {
             id: id.to_string(),
-            handlers: req.response_handlers.clone(),
+            handlers,
             response: Box::new(response.clone()),
             globals: app.globals.clone(),
         },
@@ -2492,6 +2579,7 @@ mod tests {
                 body_type,
                 content: Some("{}".to_string()),
             },
+            save_to: None,
         }
     }
 
@@ -5413,7 +5501,12 @@ mod tests {
         else {
             panic!("expected RunPreRequest, got {:?}", effect.io);
         };
-        let outcome = prerequest::run_all(&pending.request.pre_request, &seen, &globals);
+        let outcome = prerequest::run_all(
+            &pending.request.pre_request,
+            &crate::shell::read_script_file,
+            &seen,
+            &globals,
+        );
         on_ui_message(app, UiMessage::PreRequestRan(pending, Ok(outcome)))
     }
 
@@ -5480,6 +5573,87 @@ mod tests {
         app.update_request_in_tree(&r1);
         app.body_input = tui_textarea::TextArea::from(body.lines());
         app
+    }
+
+    #[test]
+    fn a_sent_request_saves_its_response_and_finds_its_handler_file_from_its_folder() {
+        let mut app = app();
+        let mut r1 = tree_request(&app, "r1");
+        r1.save_to = Some(crate::models::SaveTo {
+            path: "./out/{{who}}-{{env_name}}.json".into(),
+            overwrite: false,
+        });
+        r1.response_handlers = vec![crate::models::Handler::File("./check.js".into())];
+        app.update_request_in_tree(&r1);
+        app.globals.insert("who".into(), "ann".into());
+        let mut dev = env("dev");
+        dev.variables[0].key = "env_name".into();
+        dev.variables[0].value = "dev".into();
+        app.environments = vec![dev];
+        app.active_env_idx = Some(0);
+        let Io::SendRequest(..) = only(step(&mut app, key(KeyCode::F(5)))).io else {
+            panic!("expected a send");
+        };
+        let effects = without_history(on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("ok", &[]))),
+        ));
+        let [handlers, saved] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        let Io::RunHandlers { handlers, .. } = &handlers.io else {
+            panic!("{handlers:?}");
+        };
+        assert_eq!(
+            handlers,
+            &[crate::models::Handler::File("http/check.js".into())]
+        );
+        let Io::SaveResponse { save, bytes } = &saved.io else {
+            panic!("{saved:?}");
+        };
+        assert_eq!(
+            (save.path.as_str(), save.overwrite, &bytes[..]),
+            ("http/out/ann-dev.json", false, &b"ok"[..]),
+            "filled in as it was sent, from the request's folder"
+        );
+        after(
+            &mut app,
+            Then::SavedByRequest { id: "r1".into() },
+            Ok(Output::Text("http/out/ann-dev-1.json".into())),
+        );
+        assert_eq!(status(&app), "💾 Response saved to http/out/ann-dev-1.json");
+        on_ui_message(
+            &mut app,
+            UiMessage::HandlersRan("r1".into(), outcome(vec![], &[true])),
+        );
+        let shown = &app.handler_results["r1"];
+        assert_eq!(
+            (shown.logs.as_slice(), shown.tests.len()),
+            (
+                &["Response saved to http/out/ann-dev-1.json".to_string()][..],
+                1
+            ),
+            "a handler's summary in the status line can't hide where it went"
+        );
+        after(
+            &mut app,
+            Then::SavedByRequest { id: "r1".into() },
+            Err("write x: denied".into()),
+        );
+        assert_eq!(status(&app), "❌ Response not saved: write x: denied");
+        assert_eq!(app.handler_results["r1"].tests.len(), 1, "the tests stay");
+        assert_eq!(app.handler_results["r1"].logs.len(), 2);
+        assert!(app.pending_saves.is_empty(), "the save is used up");
+
+        let Io::SendRequest(..) = only(step(&mut app, key(KeyCode::F(5)))).io else {
+            panic!("expected a send");
+        };
+        let failed = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Err("refused".into())),
+        );
+        assert!(failed.is_empty(), "no response, nothing saved");
+        assert!(app.pending_saves.is_empty());
     }
 
     #[test]
