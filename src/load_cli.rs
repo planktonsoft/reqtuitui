@@ -40,7 +40,7 @@ pub async fn main(args: &[String]) -> ExitCode {
 
 /// Loads what `options` asks for over the network, reporting to stdout and stderr.
 async fn load_over_network(options: &Options) -> Result<u8, Box<dyn Error>> {
-    let execute = shell::http_executor(Arc::new(HttpManager::new()?));
+    let execute = shell::http_executor(Arc::new(HttpManager::new()?.reading_files_once()));
     let mut err = io::stderr().lock();
     start(options, &execute, &mut io::stdout().lock(), &mut err).await
 }

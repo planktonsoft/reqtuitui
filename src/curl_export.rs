@@ -6,9 +6,15 @@
 //! engine follows redirects, and `-k` when the environment turns certificate checks off.
 //! Every word is quoted for a POSIX shell, so pasting it runs exactly this request, and the
 //! app's own curl import reads it back as the same request.
+//!
+//! A body that is one file (`< path`) goes out as `--data-binary @path`, and a multipart
+//! body of text and file fields as one `--form-string` or `-F` per field, so the command
+//! reads the files itself. A body that mixes text and file lines any other way is copied as
+//! written.
 
 use reqwest::Url;
 
+use crate::body_files::{self, Field};
 use crate::cookies::{CookieJar, cookie_header};
 use crate::engine::default_content_type;
 use crate::models::{ApiRequest, BodyType, Environment, HttpMethod};
@@ -31,8 +37,66 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
             .into_iter()
             .map(|h| format!("-H {}", quote(&h))),
     );
-    words.extend(body(request).map(|b| format!("--data-raw {}", quote(b))));
+    words.extend(body_words(request));
     words.join(" \\\n  ")
+}
+
+/// The options that send `request`'s body: its fields, the file it is, or its text.
+fn body_words(request: &ApiRequest) -> Vec<String> {
+    if let Some(fields) = form(request) {
+        return fields.iter().map(form_word).collect();
+    }
+    match body(request) {
+        None => vec![],
+        Some(body) => match body_files::single_file(body) {
+            Some(path) => vec![format!("--data-binary {}", quote(&format!("@{path}")))],
+            None => vec![format!("--data-raw {}", quote(body))],
+        },
+    }
+}
+
+/// curl's option for one multipart field: `--form-string` for text, which curl sends as
+/// is even when it starts with `@` or `<`; `-F name=@path` for a file.
+fn form_word(field: &Field) -> String {
+    match field {
+        Field::Text { name, value } => {
+            format!("--form-string {}", quote(&format!("{name}={value}")))
+        }
+        Field::File { name, .. } => format!("-F {}", quote(&file_field(name, field))),
+    }
+}
+
+/// A file field as curl and oha's `-F` write it: `name=@path`, then its file name and type.
+pub fn file_field(name: &str, field: &Field) -> String {
+    let Field::File {
+        path,
+        filename,
+        content_type,
+        ..
+    } = field
+    else {
+        return name.to_string();
+    };
+    let options = [("filename", filename), ("type", content_type)];
+    let mut word = format!("{name}=@{path}");
+    for (key, value) in options {
+        if let Some(value) = value {
+            word.push_str(&format!(";{key}={value}"));
+        }
+    }
+    word
+}
+
+/// The fields of `request`'s body, when it is a multipart one a command can build itself
+/// (see [`body_files::form_fields`]).
+pub fn form(request: &ApiRequest) -> Option<Vec<Field>> {
+    let content_type = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .filter(|value| body_files::is_multipart(value))?;
+    body_files::form_fields(body(request)?, content_type)
 }
 
 /// The method option: none for a plain GET, `-I` for HEAD (curl's `-X HEAD` waits for a
@@ -50,7 +114,7 @@ fn method(request: &ApiRequest) -> Option<String> {
 
 /// The header lines sent, as curl's `-H` writes them.
 fn headers(request: &ApiRequest) -> Vec<String> {
-    header_pairs(request)
+    header_pairs(request, form(request).is_some())
         .into_iter()
         .map(|(n, v)| header_line(&n, &v))
         .collect()
@@ -58,17 +122,20 @@ fn headers(request: &ApiRequest) -> Vec<String> {
 
 /// The headers sent, sorted by name: the request's own, without `Content-Length` (the
 /// client sets it from the body, as the engine does), plus the `Content-Type` of its body
-/// type when it sets none.
-pub fn header_pairs(request: &ApiRequest) -> Vec<(String, String)> {
+/// type when it sets none. A body sent `by_fields` drops its `Content-Type` too: the
+/// command writes its own, with its own boundary.
+pub fn header_pairs(request: &ApiRequest, by_fields: bool) -> Vec<(String, String)> {
     let mut lines: Vec<(String, String)> = request
         .headers
         .iter()
         .filter(|(name, _)| !name.eq_ignore_ascii_case("content-length"))
+        .filter(|(name, _)| !(by_fields && name.eq_ignore_ascii_case("content-type")))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let has_type = lines
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("content-type"));
+    let has_type = by_fields
+        || lines
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-type"));
     let implied = body(request).and(default_content_type(&request.body.body_type));
     if let (false, Some(content_type)) = (has_type, implied) {
         lines.push(("Content-Type".into(), content_type.into()));
@@ -408,6 +475,45 @@ mod tests {
         bad.url = "not a url".into();
         let jar = CookieJar::from_lines(["example.com a=1"], 0).unwrap();
         assert!(filled(bad, None, &jar, 0).headers.is_empty());
+    }
+
+    fn upload(body: &str, content_type: &str) -> ApiRequest {
+        let mut request = request(HttpMethod::POST, BodyType::RawText, Some(body));
+        request.headers = [
+            ("Content-Type".to_string(), content_type.to_string()),
+            ("X-Key".to_string(), "k".to_string()),
+        ]
+        .into();
+        request
+    }
+
+    #[test]
+    fn a_body_that_is_one_file_is_sent_from_that_file() {
+        let text = command(&upload("< http/my photo.jpg\n", "image/jpeg"), false);
+        assert!(
+            text.ends_with("--data-binary '@http/my photo.jpg'"),
+            "{text}"
+        );
+        let back = parse_curl(&text).unwrap();
+        assert_eq!(back.body.content.as_deref(), Some("< http/my photo.jpg"));
+    }
+
+    #[test]
+    fn a_multipart_body_is_sent_as_its_fields_with_curls_own_boundary() {
+        let body = "--X\nContent-Disposition: form-data; name=\"note\"\n\n@not a file\n--X\nContent-Disposition: form-data; name=\"photo\"; filename=\"b.jpg\"\nContent-Type: image/jpeg\n\n< http/beach.jpg\n--X--";
+        let text = command(&upload(body, "multipart/form-data; boundary=X"), false);
+        assert_eq!(
+            text,
+            "curl \\\n  'https://example.com/a?b=1' \\\n  -L \\\n  -H 'X-Key: k' \\\n  --form-string 'note=@not a file' \\\n  -F 'photo=@http/beach.jpg;filename=b.jpg;type=image/jpeg'"
+        );
+        // Multipart that isn't fields of text or one file each goes out as written.
+        let mixed = "--X\nContent-Disposition: form-data; name=\"a\"\n\nv\n< f\n--X--";
+        let text = command(&upload(mixed, "multipart/form-data; boundary=X"), false);
+        assert!(
+            text.contains("-H 'Content-Type: multipart/form-data; boundary=X'"),
+            "{text}"
+        );
+        assert!(text.contains("--data-raw"), "{text}");
     }
 
     // --- The law: the app's curl import reads the command back as the same request ---

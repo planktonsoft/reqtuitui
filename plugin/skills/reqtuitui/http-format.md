@@ -108,6 +108,30 @@ X-Signature: {{sig}}
 
 Not supported: scripts in a separate file (`> ./script.js`, `< ./script.js`), and saving a response to a file (`>> file`).
 
+## Bodies from files and uploads
+
+A body line `< ./path` sends that file's bytes as they are; `<@ ./path` sends a text file with its `{{variables}}` filled in. A relative path starts from the `.http` file's folder.
+
+```http http/upload.http
+### upload
+POST {{host}}/photos
+Content-Type: multipart/form-data; boundary=WebAppBoundary
+
+--WebAppBoundary
+Content-Disposition: form-data; name="title"
+
+Holiday
+--WebAppBoundary
+Content-Disposition: form-data; name="photo"; filename="beach.jpg"
+Content-Type: image/jpeg
+
+< ./beach.jpg
+--WebAppBoundary--
+```
+
+- Multipart is written by hand: `--boundary` before each part (its headers, a blank line, text or one file line), `--boundary--` at the end. Its lines are sent ending in CRLF.
+- A file that can't be read stops the request: it is not sent, and the request fails (exit 1) naming the file.
+
 ## Auth
 
 Auth is an `Authorization` header, with its values in `{{variables}}`:

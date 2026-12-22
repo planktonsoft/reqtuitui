@@ -6,8 +6,14 @@
 //! follows up to 10 redirects where oha follows none, `--insecure` when the environment
 //! turns certificate checks off, and the URL last. It says nothing about load (`-q`, `-z`,
 //! `-c`, the output format): the caller adds those after it.
+//!
+//! A body that is one file (`< path`) goes out as `-D path`, and a multipart body of text
+//! and file fields as one `-F` per field, so oha reads the files itself. oha's `-F` reads a
+//! text value starting with `@` or `<`, or holding `;`, as more than text, so a body with
+//! one is sent as written instead.
 
-use crate::curl_export::{body, header_pairs, quote};
+use crate::body_files::{self, Field};
+use crate::curl_export::{body, file_field, form, header_pairs, quote};
 use crate::models::ApiRequest;
 
 /// The redirects reqwest's default policy, which the engine uses, follows.
@@ -20,20 +26,45 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
         "-m".into(),
         format!("{:?}", request.method),
     ];
-    for (name, value) in header_pairs(request) {
+    let fields = form(request).and_then(|fields| fields.iter().map(form_word).collect());
+    for (name, value) in header_pairs(request, fields.is_some()) {
         words.push("-H".into());
         words.push(quote(&format!("{name}: {}", value.trim())));
     }
-    if let Some(body) = body(request) {
-        words.push("-d".into());
-        words.push(quote(body));
-    }
+    words.extend(body_words(request, fields));
     words.extend(["-r".into(), REDIRECTS.into()]);
     if insecure {
         words.push("--insecure".into());
     }
     words.push(quote(request.url.trim()));
     words.join(" ")
+}
+
+/// The options that send `request`'s body: its `fields` when oha can send them, else the
+/// file it is, or its text.
+fn body_words(request: &ApiRequest, fields: Option<Vec<String>>) -> Vec<String> {
+    if let Some(words) = fields {
+        return words;
+    }
+    match body(request) {
+        None => vec![],
+        Some(body) => match body_files::single_file(body) {
+            Some(path) => vec!["-D".into(), quote(path)],
+            None => vec!["-d".into(), quote(body)],
+        },
+    }
+}
+
+/// oha's `-F` for one field, or none for a text value oha would read as more than text.
+fn form_word(field: &Field) -> Option<String> {
+    let word = match field {
+        Field::Text { value, .. } if value.starts_with(['@', '<']) || value.contains(';') => {
+            return None;
+        }
+        Field::Text { name, value } => format!("{name}={value}"),
+        Field::File { name, .. } => file_field(name, field),
+    };
+    Some(format!("-F {}", quote(&word)))
 }
 
 #[cfg(test)]
@@ -109,6 +140,53 @@ mod tests {
         assert!(!command(&none, false).contains(" -d "));
     }
 
+    const UPLOAD: &str = "--X\nContent-Disposition: form-data; name=\"note\"\n\nhi there\n--X\nContent-Disposition: form-data; name=\"photo\"; filename=\"b.jpg\"\n\n< http/b.jpg\n--X--";
+
+    #[test]
+    fn file_bodies_and_multipart_fields_are_read_by_oha() {
+        let file = request(
+            HttpMethod::PUT,
+            "http://h/",
+            &[],
+            Some((BodyType::RawText, "< http/a b.bin")),
+        );
+        assert_eq!(
+            command(&file, false),
+            "oha -m PUT -H 'Content-Type: text/plain' -D 'http/a b.bin' -r 10 http://h/"
+        );
+        let multipart = [("Content-Type", "multipart/form-data; boundary=X")];
+        let form = request(
+            HttpMethod::POST,
+            "http://h/",
+            &multipart,
+            Some((BodyType::RawText, UPLOAD)),
+        );
+        assert_eq!(
+            command(&form, false),
+            "oha -m POST -F 'note=hi there' -F 'photo=@http/b.jpg;filename=b.jpg' -r 10 http://h/"
+        );
+    }
+
+    #[test]
+    fn a_field_oha_would_misread_sends_the_body_as_written() {
+        let multipart = [("Content-Type", "multipart/form-data; boundary=X")];
+        for value in ["@home", "<x", "a;b"] {
+            let body = UPLOAD.replace("hi there", value);
+            let form = request(
+                HttpMethod::POST,
+                "http://h/",
+                &multipart,
+                Some((BodyType::RawText, &body)),
+            );
+            let text = command(&form, false);
+            assert!(
+                text.contains("-H 'Content-Type: multipart/form-data; boundary=X'"),
+                "{text}"
+            );
+            assert!(text.contains(" -d ") && !text.contains(" -F "), "{text}");
+        }
+    }
+
     /// What the words of an oha command say is sent: the method, headers, body and URL.
     fn read_back(command: &str) -> (String, Vec<String>, Option<String>, String) {
         let words = split_args(command).unwrap();
@@ -120,6 +198,7 @@ mod tests {
                 "-m" => method = rest.next().unwrap().clone(),
                 "-H" => headers.push(rest.next().unwrap().clone()),
                 "-d" => body = rest.next().cloned(),
+                "-D" => body = rest.next().map(|path| format!("< {path}")),
                 "-r" => assert_eq!(rest.next().unwrap(), REDIRECTS),
                 "--insecure" => {}
                 other => panic!("unexpected word {other:?}"),
@@ -164,12 +243,16 @@ mod tests {
             let (m, h, b, u) = read_back(&command(&req, insecure));
             prop_assert_eq!(m, format!("{method:?}"));
             prop_assert_eq!(u, url.trim());
-            let expected: Vec<String> = header_pairs(&req)
+            let expected: Vec<String> = header_pairs(&req, false)
                 .iter()
                 .map(|(n, v)| format!("{n}: {}", v.trim()))
                 .collect();
             prop_assert_eq!(h, expected);
-            prop_assert_eq!(b.as_deref(), crate::curl_export::body(&req));
+            // A body that is one file goes as `-D path`, which reads as that body line.
+            let sent = crate::curl_export::body(&req).map(|body| {
+                body_files::single_file(body).map_or(body.to_string(), |p| format!("< {p}"))
+            });
+            prop_assert_eq!(b, sent);
         }
     }
 }

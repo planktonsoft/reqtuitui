@@ -35,3 +35,24 @@ GET http://{{host}}/me?sig={{sig}}&who={{who}}&token={{token}}
         client.assert(response.body.path.indexOf("who=ada") > 0, "path " + response.body.path);
     });
 %}
+
+### file body
+POST http://{{host}}/me?file=1
+Content-Type: application/json
+
+< ./note.json
+
+### upload
+POST http://{{host}}/me?upload=1
+Content-Type: multipart/form-data; boundary=WebAppBoundary
+
+--WebAppBoundary
+Content-Disposition: form-data; name="title"
+
+Holiday
+--WebAppBoundary
+Content-Disposition: form-data; name="note"; filename="note.json"
+Content-Type: application/json
+
+< ./note.json
+--WebAppBoundary--
