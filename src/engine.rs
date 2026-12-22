@@ -344,7 +344,7 @@ impl HttpManager {
         })
     }
 
-    /// This engine, reading each file a body names once and sending the same bytes after.
+    /// This engine with each body file cached in memory after its first read.
     pub fn reading_files_once(self) -> Self {
         Self {
             files: Files::Once(Default::default()),

@@ -511,11 +511,14 @@ pub(crate) async fn prepared(
 ) -> Result<(ApiRequest, prerequest::Outcome), String> {
     // Relative to its own file's folder; `run` and the commands built on it name files
     // from the working directory.
-    let request = shell::inline_body_files(&body_files::rebase_request(request, ""))?;
+    let request = body_files::rebase_request(request, "");
+    // Files are read first, so a missing one stops the request before any script runs;
+    // the scripts still see the body as written, `<@` lines included, as in the app.
+    let inlined = shell::inline_body_files(&request)?;
     let scripts = shell::run_pre_request(&request, globals, response_of, env)
         .await
         .checked()?;
-    let ready = run::prepare(request, &scripts.names(globals), response_of, env)?;
+    let ready = run::prepare(inlined, &scripts.names(globals), response_of, env)?;
     Ok((ready, scripts))
 }
 
@@ -694,13 +697,16 @@ GET http://h/{{g}}
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("order.json"), r#"{"by": "{{t}}"}"#).unwrap();
         let file = format!("{}/api.http", dir.display());
-        let text = "### login\nPOST http://h/login\n\n> {% client.global.set('t', 'ann'); %}\n\n### order\nPOST http://h/orders\n\n<@ ./order.json\n< ./photo.bin\n\n### gone\nPOST http://h/gone\n\n<@ ./gone.json\n";
+        let text = "### login\nPOST http://h/login\n\n> {% client.global.set('t', 'ann'); %}\n\n### order\n< {% request.variables.set('first', request.body.getRaw().split('\\n')[0]) %}\nPOST http://h/orders?first={{first}}\n\n<@ ./order.json\n< ./photo.bin\n\n### gone\nPOST http://h/gone\n\n<@ ./gone.json\n";
         let bodies: Arc<Mutex<Vec<Option<String>>>> = Default::default();
+        let urls: Arc<Mutex<Vec<String>>> = Default::default();
         let record = {
             let bodies = Arc::clone(&bodies);
+            let urls = Arc::clone(&urls);
             let answer = fake(Sent::default());
             move |req: ApiRequest, env, jar| {
                 bodies.lock().unwrap().push(req.body.content.clone());
+                urls.lock().unwrap().push(req.url.clone());
                 answer(req, env, jar)
             }
         };
@@ -711,6 +717,11 @@ GET http://h/{{g}}
             bodies[1].as_deref(),
             Some(format!("{{\"by\": \"ann\"}}\n< {}/photo.bin", dir.display()).as_str()),
             "the filled file's text is filled in; the raw one is left for the engine"
+        );
+        assert_eq!(
+            urls.lock().unwrap()[1],
+            format!("http://h/orders?first=<@ {}/order.json", dir.display()),
+            "the pre-request script sees the body as written, as in the app"
         );
         let Outcome::NotSent(why) = &runs[2].outcome else {
             panic!("{:?}", runs[2]);

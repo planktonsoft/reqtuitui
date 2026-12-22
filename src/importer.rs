@@ -698,7 +698,8 @@ fn data_value(option: &str, kind: DataKind, value: String) -> Result<String, Imp
         DataKind::Raw => Ok(value),
         DataKind::UrlEncode => url_encode_data(option, &value),
         // `@-` is standard input, which a request can't name.
-        DataKind::Binary if value.starts_with('@') && value != "@-" => {
+        // A bare `@` names no file.
+        DataKind::Binary if value.len() > 1 && value.starts_with('@') && value != "@-" => {
             Ok(format!("< {}", &value[1..]))
         }
         DataKind::Plain | DataKind::Json | DataKind::Binary if value.starts_with('@') => {
@@ -1208,6 +1209,11 @@ mod tests {
             ("curl https://e.com -d @body.json", Problem::ReadsFile, "-d"),
             (
                 "curl https://e.com --data-binary @-",
+                Problem::ReadsFile,
+                "--data-binary",
+            ),
+            (
+                "curl https://e.com --data-binary @",
                 Problem::ReadsFile,
                 "--data-binary",
             ),

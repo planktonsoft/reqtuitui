@@ -61,7 +61,7 @@ def parts(body, content_type):
             "filename": filename,
             # Text parts may get a default type from one client and none from the other.
             "type": fields.get("content-type", "").split(";")[0] if filename else None,
-            "content": content.removesuffix(b"\r\n").decode(),
+            "content": content.removesuffix(b"\r\n").decode(errors="replace"),
         })
     return logged
 

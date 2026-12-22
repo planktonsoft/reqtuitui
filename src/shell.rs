@@ -835,8 +835,8 @@ pub async fn run_worker<F>(
     }
 }
 
-/// `pending` with the `<@` files its body names read in, and what its pre-request scripts,
-/// which see it as `seen`, did from `globals`; or why a file could not be read.
+/// The outcome of `pending`'s pre-request scripts, run on `seen` from `globals` once the
+/// `<@` files its body names are read into `pending`; or why a file could not be read.
 async fn read_then_run(
     mut pending: Pending,
     seen: prerequest::Seen,
