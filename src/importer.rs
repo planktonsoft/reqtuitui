@@ -352,8 +352,10 @@ enum HeaderOpt {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DataKind {
-    /// `-d`, `--data-ascii`, `--data-binary`: `@file` would read a file.
+    /// `-d`, `--data-ascii`: `@file` would read a file, with its line breaks taken out.
     Plain,
+    /// `--data-binary`: `@file` sends the file as it is, which a `< file` body line does.
+    Binary,
     /// `--data-raw`: sent exactly as given, `@` included.
     Raw,
     UrlEncode,
@@ -389,9 +391,10 @@ const OPTIONS: &[(&[&str], Opt)] = &[
     (&["-b", "--cookie"], Opt::Header(HeaderOpt::Cookie)),
     (&["-u", "--user"], Opt::Header(HeaderOpt::BasicAuth)),
     (
-        &["-d", "--data", "--data-ascii", "--data-binary"],
+        &["-d", "--data", "--data-ascii"],
         Opt::Data(DataKind::Plain),
     ),
+    (&["--data-binary"], Opt::Data(DataKind::Binary)),
     (&["--data-raw"], Opt::Data(DataKind::Raw)),
     (&["--data-urlencode"], Opt::Data(DataKind::UrlEncode)),
     (&["--json"], Opt::Data(DataKind::Json)),
@@ -694,10 +697,15 @@ fn data_value(option: &str, kind: DataKind, value: String) -> Result<String, Imp
     match kind {
         DataKind::Raw => Ok(value),
         DataKind::UrlEncode => url_encode_data(option, &value),
-        DataKind::Plain | DataKind::Json if value.starts_with('@') => {
+        // `@-` is standard input, which a request can't name.
+        // A bare `@` names no file.
+        DataKind::Binary if value.len() > 1 && value.starts_with('@') && value != "@-" => {
+            Ok(format!("< {}", &value[1..]))
+        }
+        DataKind::Plain | DataKind::Json | DataKind::Binary if value.starts_with('@') => {
             Err(ImportError::new(Problem::ReadsFile, option))
         }
-        DataKind::Plain | DataKind::Json => Ok(value),
+        DataKind::Plain | DataKind::Json | DataKind::Binary => Ok(value),
     }
 }
 
@@ -1190,9 +1198,25 @@ mod tests {
     }
 
     #[test]
+    fn data_binary_from_a_file_is_a_body_naming_that_file() {
+        let req = parse_curl("curl https://e.com --data-binary @'my photo.jpg'").unwrap();
+        assert_eq!(req.body.content.as_deref(), Some("< my photo.jpg"));
+    }
+
+    #[test]
     fn files_forms_and_uploads_are_errors_not_dropped() {
         let cases = [
             ("curl https://e.com -d @body.json", Problem::ReadsFile, "-d"),
+            (
+                "curl https://e.com --data-binary @-",
+                Problem::ReadsFile,
+                "--data-binary",
+            ),
+            (
+                "curl https://e.com --data-binary @",
+                Problem::ReadsFile,
+                "--data-binary",
+            ),
             (
                 "curl https://e.com --data-urlencode name@file",
                 Problem::ReadsFile,

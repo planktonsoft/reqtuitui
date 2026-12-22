@@ -163,8 +163,9 @@ pub enum UiMessage {
     RequestCompleted(String, Result<ApiResponse, String>),
     /// What request `id`'s response handlers did.
     HandlersRan(String, HandlerOutcome),
-    /// What `pending`'s pre-request scripts did.
-    PreRequestRan(Pending, Outcome),
+    /// What `pending`'s pre-request scripts did, with its body's `<@` files read in; or
+    /// why one of those files could not be read.
+    PreRequestRan(Pending, Result<Outcome, String>),
     /// Something an agent did through the window.
     Agent(crate::remote::Event),
 }

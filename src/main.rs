@@ -1,5 +1,6 @@
 mod app;
 mod auth;
+mod body_files;
 mod body_text;
 mod config;
 mod cookies;

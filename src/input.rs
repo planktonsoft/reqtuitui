@@ -17,6 +17,7 @@ use crate::app::{
     PendingDelete, Purpose, TreeSearch, UiMessage, VisibleNode,
 };
 use crate::auth;
+use crate::body_files;
 use crate::cookies::{CookieError, CookieJar};
 use crate::curl_export;
 use crate::errors;
@@ -1847,17 +1848,17 @@ fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
 /// `req` waiting to go out under the active environment, for `purpose`.
 fn pending(app: &App, req: ApiRequest, purpose: Purpose) -> Pending {
     Pending {
-        request: Box::new(req),
+        request: Box::new(body_files::rebase_request(req, crate::WORKSPACE_ROOT)),
         env: app.active_env_idx.map(|idx| app.environments[idx].clone()),
         purpose,
     }
 }
 
-/// `pending`'s request handed to the worker to run its pre-request scripts first, if it
-/// has any; else what [`proceed`] does with it now.
+/// `pending`'s request handed to the worker to read the `<@` files its body names and run
+/// its pre-request scripts first, if it has either; else what [`proceed`] does with it now.
 fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
-    let scripts = &pending.request.pre_request;
-    if scripts.is_empty() {
+    let body = pending.request.body.content.as_deref();
+    if pending.request.pre_request.is_empty() && !body.is_some_and(body_files::has_filled) {
         let globals = app.globals.clone();
         return proceed(app, pending, &globals);
     }
@@ -1879,8 +1880,12 @@ fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
 
 /// Keeps what `pending`'s pre-request scripts did to the globals and logged, then does
 /// what [`proceed`] does with it; or, when they failed, says it was not sent or copied.
-fn pre_request_ran(app: &mut App, pending: Pending, outcome: prerequest::Outcome) -> Vec<Effect> {
-    let outcome = match outcome.checked() {
+fn pre_request_ran(
+    app: &mut App,
+    pending: Pending,
+    outcome: Result<prerequest::Outcome, String>,
+) -> Vec<Effect> {
+    let outcome = match outcome.and_then(prerequest::Outcome::checked) {
         Ok(outcome) => outcome,
         Err(why) => {
             set_status(app, format!("{} {why}", refused(pending.purpose)));
@@ -5409,7 +5414,7 @@ mod tests {
             panic!("expected RunPreRequest, got {:?}", effect.io);
         };
         let outcome = prerequest::run_all(&pending.request.pre_request, &seen, &globals);
-        on_ui_message(app, UiMessage::PreRequestRan(pending, outcome))
+        on_ui_message(app, UiMessage::PreRequestRan(pending, Ok(outcome)))
     }
 
     #[test]
@@ -5464,6 +5469,55 @@ mod tests {
                 format!("{refused} pre-request script failed: Error: no key (unknown at :1:39)")
             );
             assert_eq!(app.globals["a"], "1", "what it set is dropped");
+        }
+    }
+
+    /// `app` with request r1 a text body, its editor reading `body`.
+    fn app_with_body(body: &str) -> App<'static> {
+        let mut app = app();
+        let mut r1 = tree_request(&app, "r1");
+        r1.body.body_type = BodyType::RawText;
+        app.update_request_in_tree(&r1);
+        app.body_input = tui_textarea::TextArea::from(body.lines());
+        app
+    }
+
+    #[test]
+    fn a_body_file_is_sent_from_the_requests_folder() {
+        let mut app = app_with_body("< ./photo.bin");
+        let Io::SendRequest(request, _) = only(step(&mut app, key(KeyCode::F(5)))).io else {
+            panic!("expected a send");
+        };
+        assert_eq!(request.body.content.as_deref(), Some("< http/photo.bin"));
+        let mut app = app_with_body("< ./photo.bin");
+        let Io::CopyToClipboard(text) = only(step(&mut app, ch('y'))).io else {
+            panic!("expected a copy");
+        };
+        assert!(text.ends_with("--data-binary @http/photo.bin"), "{text}");
+    }
+
+    #[test]
+    fn a_filled_body_file_is_read_by_the_worker_before_the_send() {
+        for (key_event, refused) in [
+            (key(KeyCode::F(5)), "❌ Not sent:"),
+            (ch('Y'), "❌ Not copied:"),
+        ] {
+            let mut app = app_with_body("<@ ./order.json");
+            let Io::RunPreRequest { pending, .. } = only(step(&mut app, key_event)).io else {
+                panic!("expected the worker to read the file");
+            };
+            assert_eq!(
+                pending.request.body.content.as_deref(),
+                Some("<@ http/order.json")
+            );
+            let gone = "body file \"http/order.json\": not found".to_string();
+            assert!(
+                on_ui_message(&mut app, UiMessage::PreRequestRan(pending, Err(gone))).is_empty()
+            );
+            assert_eq!(
+                status(&app),
+                format!("{refused} body file \"http/order.json\": not found")
+            );
         }
     }
 

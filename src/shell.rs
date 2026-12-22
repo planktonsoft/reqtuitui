@@ -26,7 +26,7 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::{Terminal, backend::Backend, layout::Position};
 use tokio::sync::mpsc;
 
-use crate::app::{App, CurrentScreen, UiMessage, WorkMessage};
+use crate::app::{App, CurrentScreen, Pending, UiMessage, WorkMessage};
 use crate::config;
 use crate::cookies::{CookieJar, unix_now};
 use crate::curl_export;
@@ -808,8 +808,7 @@ pub async fn run_worker<F>(
             } => {
                 let results = results.clone();
                 tokio::spawn(async move {
-                    let scripts = pending.request.pre_request.clone();
-                    let outcome = run_scripts(scripts, *seen, globals).await;
+                    let (pending, outcome) = read_then_run(pending, *seen, globals).await;
                     let ran = UiMessage::PreRequestRan(pending, outcome);
                     results.send(ran).await.ok();
                 });
@@ -834,6 +833,35 @@ pub async fn run_worker<F>(
                 .ok();
         });
     }
+}
+
+/// The outcome of `pending`'s pre-request scripts, run on `seen` from `globals` once the
+/// `<@` files its body names are read into `pending`; or why a file could not be read.
+async fn read_then_run(
+    mut pending: Pending,
+    seen: prerequest::Seen,
+    globals: std::collections::BTreeMap<String, String>,
+) -> (Pending, Result<prerequest::Outcome, String>) {
+    let request = match inline_body_files(&pending.request) {
+        Ok(request) => request,
+        Err(why) => return (pending, Err(why)),
+    };
+    let scripts = request.pre_request.clone();
+    pending.request = Box::new(request);
+    (pending, Ok(run_scripts(scripts, seen, globals).await))
+}
+
+/// `request` with each `<@ path` line of its body replaced by that file's text, so its
+/// `{{variables}}` are filled in with the body's; or the file that can't be read. Paths
+/// are as [`body_files::rebase_request`] left them, relative to the working directory.
+pub fn inline_body_files(request: &ApiRequest) -> Result<ApiRequest, String> {
+    let mut request = request.clone();
+    if let Some(body) = &request.body.content {
+        let read = |path: &str| std::fs::read_to_string(path).map_err(|e| format!("read: {e}"));
+        let body = crate::body_files::inlined(body, read).map_err(|e| crate::errors::chain(&e))?;
+        request.body.content = Some(body);
+    }
+    Ok(request)
 }
 
 /// What `request`'s pre-request scripts did, run on a blocking thread as the engine is
@@ -2350,11 +2378,49 @@ mod tests {
             .unwrap();
         drop(to_worker);
         worker.await.unwrap();
-        let Some(UiMessage::PreRequestRan(pending, outcome)) = from_worker.recv().await else {
+        let Some(UiMessage::PreRequestRan(pending, Ok(outcome))) = from_worker.recv().await else {
             panic!("no outcome");
         };
         assert_eq!(pending.request.id, "a");
         assert_eq!(outcome.variables["v"], pending.request.url);
+    }
+
+    #[tokio::test]
+    async fn the_worker_reads_filled_body_files_in_before_the_scripts_run() {
+        let path = std::env::temp_dir().join(format!("reqtuitui-filled-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "{\"to\": \"{{who}}\"}").unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let pending = |body: String| {
+            let mut request = sample_request("a");
+            request.body.content = Some(format!("a\n{body}\nz"));
+            crate::app::Pending {
+                request: Box::new(request),
+                env: None,
+                purpose: crate::app::Purpose::Send,
+            }
+        };
+        let seen = || prerequest::seen(&sample_request("a"), &|t| t.to_string(), None);
+        let (read, outcome) =
+            read_then_run(pending(format!("<@ {path}")), seen(), BTreeMap::new()).await;
+        assert_eq!(
+            read.request.body.content.unwrap(),
+            "a\n{\"to\": \"{{who}}\"}\nz"
+        );
+        assert_eq!(outcome, Ok(prerequest::Outcome::none()));
+        let raw = format!("< {path}");
+        let (kept, _) = read_then_run(pending(raw.clone()), seen(), BTreeMap::new()).await;
+        assert_eq!(
+            kept.request.body.content.unwrap(),
+            format!("a\n{raw}\nz"),
+            "raw files go to the engine"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let (_, gone) = read_then_run(pending(format!("<@ {path}")), seen(), BTreeMap::new()).await;
+        let gone = gone.unwrap_err();
+        assert!(
+            gone.starts_with(&format!("body file \"{path}\": ")),
+            "{gone}"
+        );
     }
 
     #[tokio::test]

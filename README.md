@@ -14,6 +14,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Agents in the loop:** A coding agent can send requests through your open window with `reqtuitui remote`, or with `reqtuitui mcp`'s tools, while you watch. See [Letting an agent drive the open window](#letting-an-agent-drive-the-open-window).
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
+- **Files and uploads:** Send a body from a file, or upload files as `multipart/form-data`. See [Bodies from files and uploads](#bodies-from-files-and-uploads).
 - **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
 
@@ -378,6 +379,40 @@ Content-Type: application/json
 - The app, `run`, `send` and `mcp` draw values just before each request is sent, and `load` draws them on every send of the load. The response's URL and the request's history show the values sent; the `.http` file keeps the placeholders.
 - `export` and the filled curl copy (`Y`) can't draw values later, so they carry one value of each. The curl copy with `{{variables}}` kept (`y`) keeps them as written.
 - A `{{$...}}` reqtuitui doesn't know (such as faker's `$random.name`), or one with bad arguments, stops the request and says why. REST Client's `$localDatetime`, `$dotenv`, custom date formats and month or year offsets aren't read yet.
+
+### Bodies from files and uploads
+
+A body line `< ./path` sends that file's bytes in its place, and `<@ ./path` sends a text file with its `{{variables}}` filled in, as JetBrains HTTP Client and VS Code REST Client write them:
+
+```http
+### create
+POST {{host}}/orders
+Content-Type: application/json
+
+<@ ./order.json
+
+### upload
+POST {{host}}/photos
+Content-Type: multipart/form-data; boundary=WebAppBoundary
+
+--WebAppBoundary
+Content-Disposition: form-data; name="title"
+
+Holiday
+--WebAppBoundary
+Content-Disposition: form-data; name="photo"; filename="beach.jpg"
+Content-Type: image/jpeg
+
+< ./beach.jpg
+--WebAppBoundary--
+```
+
+- A relative path starts from the folder of the request's `.http` file (in the app, its folder under `http/`). `{{variables}}` in a path are filled in.
+- `<` sends the file exactly as it is, so images and other binaries go through untouched; nothing in it is filled in. `<@` fills globals, request variables, dynamic variables and the environment, like the rest of the body.
+- A multipart body is written out by hand: the `boundary` in its `Content-Type`, then `--boundary` before each part, each with its own headers, a blank line, and text or a file line, and `--boundary--` at the end. Its lines go out ending in CRLF, as multipart needs, whatever line ends the file has.
+- A file that can't be read stops the request: it is not sent (or copied), and the status line or the run names the file and says why.
+- The app, `run`, `send` and `mcp` read the files as each request goes out, so an edited file goes as it now is; `load` reads each once and sends the same bytes every time. A pre-request script sees the body as written, `<@` lines included.
+- The curl copies (`y`, `Y`) send a body that is one `<` file line as `--data-binary @path`, and a multipart body of text and file fields as `--form-string` and `-F name=@path` options; `export oha` writes `-D path` and `-F`. The paths are written from the directory reqtuitui runs in, so the command reads the same files. A body that mixes text and file lines any other way is copied as written. The curl import (`Ctrl + O`) reads `--data-binary @path` back as a `< path` body.
 
 ### Running requests in CI
 

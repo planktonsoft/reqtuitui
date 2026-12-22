@@ -10,6 +10,7 @@ use reqwest::{
 };
 
 use crate::auth;
+use crate::body_files;
 use crate::cookies::{CookieJar, cookie_header, unix_now};
 use crate::errors;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, RequestBody};
@@ -24,6 +25,36 @@ pub struct HttpManager {
     parser: TemplateParser,
     /// OAuth2 access tokens by the config they were fetched for, kept until the app quits.
     tokens: tokio::sync::Mutex<HashMap<ClientCredentials, Token>>,
+    /// Where the files a body names (`< path`) are read from.
+    files: Files,
+}
+
+/// Where the engine reads the files a body names.
+enum Files {
+    /// From disk at each send, so an edited file goes out as it now is.
+    Disk,
+    /// From disk once each, then from memory: a load sends the same bytes every time, and
+    /// its rate is not held back by reading.
+    Once(std::sync::Mutex<HashMap<String, Vec<u8>>>),
+}
+
+impl Files {
+    /// The bytes of the file at `path`, or why they can't be read.
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        let from_disk = || std::fs::read(path).map_err(|e| format!("read: {e}"));
+        let Files::Once(read) = self else {
+            return from_disk();
+        };
+        // A poisoned lock only means another send panicked mid-insert; the map is still
+        // a valid cache.
+        let mut read = read.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bytes) = read.get(path) {
+            return Ok(bytes.clone());
+        }
+        let bytes = from_disk()?;
+        read.insert(path.to_string(), bytes.clone());
+        Ok(bytes)
+    }
 }
 
 fn map_method(method: HttpMethod) -> Method {
@@ -241,6 +272,8 @@ pub enum RequestStage {
     ReadBody {
         status: u16,
     },
+    /// Reading a file the body names.
+    Body,
 }
 
 /// A request failed; names the step, the method and the URL actually sent
@@ -260,6 +293,7 @@ impl std::fmt::Display for RequestError {
             RequestStage::Header { name } => {
                 write!(f, "header {name:?} of {method} {url}: {source}")
             }
+            RequestStage::Body => write!(f, "body of {method} {url}: {source}"),
             RequestStage::Token { id } => {
                 write!(f, "auth token {id:?} for {method} {url}: {source}")
             }
@@ -306,7 +340,16 @@ impl HttpManager {
             unverified: build_client(true)?,
             parser: TemplateParser::new(),
             tokens: Default::default(),
+            files: Files::Disk,
         })
+    }
+
+    /// This engine with each body file cached in memory after its first read.
+    pub fn reading_files_once(self) -> Self {
+        Self {
+            files: Files::Once(Default::default()),
+            ..self
+        }
     }
 
     /// The client for a request in `env`: certificates are checked unless that environment
@@ -380,17 +423,27 @@ impl HttpManager {
     }
 
     /// `builder` with `body`'s content, `{{variables}}` filled from `active_env`, unless its
-    /// type is None: switching type keeps the old content, which None must not send.
+    /// type is None: switching type keeps the old content, which None must not send. A
+    /// body that names files, or is `multipart`, goes out as [`body_files::assembled`]
+    /// makes it; or the file that can't be read.
     fn with_body(
         &self,
         builder: reqwest::RequestBuilder,
         body: RequestBody,
+        multipart: bool,
         active_env: Option<&Environment>,
-    ) -> reqwest::RequestBuilder {
-        match (body.body_type, body.content) {
-            (BodyType::None, _) | (_, None) => builder,
-            (_, Some(raw)) => builder.body(self.parser.parse_string(&raw, active_env)),
+    ) -> Result<reqwest::RequestBuilder, body_files::FileError> {
+        let (BodyType::RawJson | BodyType::RawText | BodyType::FormData, Some(raw)) =
+            (body.body_type, body.content)
+        else {
+            return Ok(builder);
+        };
+        let text = self.parser.parse_string(&raw, active_env);
+        if !multipart && !body_files::has_files(&text) {
+            return Ok(builder.body(text));
         }
+        let bytes = body_files::assembled(&text, multipart, |path| self.files.read(path))?;
+        Ok(builder.body(bytes))
     }
 
     /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
@@ -423,12 +476,18 @@ impl HttpManager {
             add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
         }
         let host_over_https = host_over_https(&parsed_url, &headers);
+        let multipart = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(body_files::is_multipart);
 
         let request_builder = self
             .client(active_env)
             .request(method.clone(), &parsed_url)
             .headers(headers);
-        let request_builder = self.with_body(request_builder, req_data.body, active_env);
+        let request_builder = self
+            .with_body(request_builder, req_data.body, multipart, active_env)
+            .map_err(|e| error(RequestStage::Body, e.into()))?;
 
         let response = request_builder.send().await.map_err(|e| {
             let failure = SendFailure {
@@ -909,6 +968,118 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.body, sent, "{req_type}");
         }
+    }
+
+    /// A file under the system's temp folder holding `bytes`, and its path.
+    fn temp_file(bytes: &[u8]) -> String {
+        let path = std::env::temp_dir().join(format!("reqtuitui-body-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn posted(addr: std::net::SocketAddr, headers: &[(&str, &str)], body: &str) -> ApiRequest {
+        let mut req = get_request(format!("http://{addr}"));
+        req.method = HttpMethod::POST;
+        req.headers = headers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect();
+        req.body = RequestBody {
+            body_type: BodyType::RawText,
+            content: Some(body.to_string()),
+        };
+        req
+    }
+
+    #[tokio::test]
+    async fn a_body_file_goes_out_as_its_bytes_inside_crlf_multipart_lines() {
+        let photo = temp_file(&[0, 255, b'\n', 7]);
+        let body = format!("--X\nContent-Disposition: form-data; name=\"p\"\n\n< {photo}\n--X--");
+        let addr = body_echo_server().await;
+        let req = posted(
+            addr,
+            &[("Content-Type", "multipart/form-data; boundary=X")],
+            &body,
+        );
+        let resp = HttpManager::new()
+            .unwrap()
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.raw.unwrap(),
+            b"--X\r\nContent-Disposition: form-data; name=\"p\"\r\n\r\n\x00\xff\n\x07\r\n--X--"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multipart_body_without_files_still_goes_out_with_crlf_lines() {
+        let addr = body_echo_server().await;
+        let body = "--X\nContent-Disposition: form-data; name=\"a\"\n\nv\n--X--";
+        let req = posted(
+            addr,
+            &[("Content-Type", "multipart/form-data; boundary=X")],
+            body,
+        );
+        let resp = HttpManager::new()
+            .unwrap()
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap();
+        assert_eq!(resp.body, body.replace('\n', "\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_load_engine_reads_each_body_file_once() {
+        let path = temp_file(b"first");
+        let manager = HttpManager::new().unwrap().reading_files_once();
+        for want in ["first", "first"] {
+            let addr = body_echo_server().await;
+            let resp = manager
+                .execute(
+                    posted(addr, &[], &format!("< {path}")),
+                    None,
+                    &CookieJar::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.body, want);
+            std::fs::write(&path, b"second").unwrap();
+        }
+        let addr = body_echo_server().await;
+        let fresh = HttpManager::new().unwrap();
+        let resp = fresh
+            .execute(
+                posted(addr, &[], &format!("< {path}")),
+                None,
+                &CookieJar::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.body, "second",
+            "an app engine reads the file as it now is"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_file_that_cannot_be_read_stops_the_send() {
+        let addr = body_echo_server().await;
+        let gone = std::env::temp_dir().join("reqtuitui-no-such-body-file");
+        let gone = gone.to_str().unwrap();
+        let req = posted(addr, &[], &format!("a\n< {gone}"));
+        let error = HttpManager::new()
+            .unwrap()
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap_err();
+        let text = errors::chain(&error);
+        assert!(
+            text.starts_with(&format!(
+                "body of POST http://{addr}: body file \"{gone}\": "
+            )),
+            "{text}"
+        );
     }
 
     fn get_request(url: String) -> ApiRequest {

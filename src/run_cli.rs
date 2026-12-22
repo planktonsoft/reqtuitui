@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use crate::body_files;
 use crate::cookies::{CookieJar, unix_now};
 use crate::engine::HttpManager;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
@@ -508,10 +509,16 @@ pub(crate) async fn prepared(
     response_of: &(dyn Fn(&str) -> Result<ApiResponse, String> + Sync),
     env: Option<&Environment>,
 ) -> Result<(ApiRequest, prerequest::Outcome), String> {
+    // Relative to its own file's folder; `run` and the commands built on it name files
+    // from the working directory.
+    let request = body_files::rebase_request(request, "");
+    // Files are read first, so a missing one stops the request before any script runs;
+    // the scripts still see the body as written, `<@` lines included, as in the app.
+    let inlined = shell::inline_body_files(&request)?;
     let scripts = shell::run_pre_request(&request, globals, response_of, env)
         .await
         .checked()?;
-    let ready = run::prepare(request, &scripts.names(globals), response_of, env)?;
+    let ready = run::prepare(inlined, &scripts.names(globals), response_of, env)?;
     Ok((ready, scripts))
 }
 
@@ -681,6 +688,52 @@ GET http://h/{{g}}
             runs[3].outcome,
             Outcome::NotSent("pre-request script failed: Error: no key (unknown at :1:39)".into())
         );
+    }
+
+    #[tokio::test]
+    async fn body_files_are_found_from_the_requests_folder_and_filled_files_read_in() {
+        let dir =
+            std::env::temp_dir().join(format!("reqtuitui-run-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("order.json"), r#"{"by": "{{t}}"}"#).unwrap();
+        let file = format!("{}/api.http", dir.display());
+        let text = "### login\nPOST http://h/login\n\n> {% client.global.set('t', 'ann'); %}\n\n### order\n< {% request.variables.set('first', request.body.getRaw().split('\\n')[0]) %}\nPOST http://h/orders?first={{first}}\n\n<@ ./order.json\n< ./photo.bin\n\n### gone\nPOST http://h/gone\n\n<@ ./gone.json\n";
+        let bodies: Arc<Mutex<Vec<Option<String>>>> = Default::default();
+        let urls: Arc<Mutex<Vec<String>>> = Default::default();
+        let record = {
+            let bodies = Arc::clone(&bodies);
+            let urls = Arc::clone(&urls);
+            let answer = fake(Sent::default());
+            move |req: ApiRequest, env, jar| {
+                bodies.lock().unwrap().push(req.body.content.clone());
+                urls.lock().unwrap().push(req.url.clone());
+                answer(req, env, jar)
+            }
+        };
+        let files = [(file, text.to_string())];
+        let runs = run_files(&files, None, &record, &mut vec![]).await.unwrap();
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(
+            bodies[1].as_deref(),
+            Some(format!("{{\"by\": \"ann\"}}\n< {}/photo.bin", dir.display()).as_str()),
+            "the filled file's text is filled in; the raw one is left for the engine"
+        );
+        assert_eq!(
+            urls.lock().unwrap()[1],
+            format!("http://h/orders?first=<@ {}/order.json", dir.display()),
+            "the pre-request script sees the body as written, as in the app"
+        );
+        let Outcome::NotSent(why) = &runs[2].outcome else {
+            panic!("{:?}", runs[2]);
+        };
+        let gone = format!("body file \"{}/gone.json\": ", dir.display());
+        assert!(why.starts_with(&gone), "{why}");
+        assert_eq!(
+            bodies.len(),
+            2,
+            "the request whose file is gone is not sent"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
