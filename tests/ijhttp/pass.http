@@ -1,4 +1,3 @@
-@twice = first
 ### login
 POST http://{{host}}/login
 Content-Type: application/json
@@ -109,15 +108,13 @@ GRAPHQL http://{{host}}/graphql
 
 ### in-place variables
 # An @ line applies to every request in its file, above it too (`early`, used by
-# "signed"), and the later of two lines for a name wins (`twice`, first set at the top).
-# It fills ahead of a global (`seen`) and the environment (`place`), and behind a request
+# "signed"). It fills ahead of a global (`seen`) and the environment (`place`), and behind a request
 # variable (`mine`); a value can use other names (`query`).
 @seen = in-place
 @place = file
 @mine = in-place
 @early = from-below
-@twice = second
-@query = place={{place}}&twice={{twice}}
+@query = place={{place}}
 < {%
     client.global.set("seen", "global");
     request.variables.set("mine", "script");

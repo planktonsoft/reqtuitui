@@ -152,7 +152,8 @@ GET {{base}}/users
 GET {{base}}/orders
 ```
 
-- A line applies to the requests above it too. Of two lines for the same name, the later one wins everywhere in the file. A line inside a request's body is body text.
+- A line applies to the requests above it too. A line inside a request's body is body text.
+- Set each name once. Of two lines for the same name, reqtuitui uses the later one everywhere in the file; JetBrains' `ijhttp` was seen filling such a name as empty.
 - `{{name}}` is filled from, in order: the request variables a pre-request script sets, the file's in-place variables, the globals, then the environment.
 - A value can use other names: `{{host}}` in `@base` is filled from the in-place variables before it or the globals, else from the environment.
 - They apply in the app, `Y`, `run`, `send`, `mcp`, `load` and `export`. The app keeps the lines as written; change them in the file (`F6` opens your editor). `list` leaves a name an in-place variable sets out of `needs`, but lists what its value needs, such as `host` above.
