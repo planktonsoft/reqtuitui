@@ -523,6 +523,17 @@ impl HttpManager {
         Ok(client)
     }
 
+    /// The client `directives` ask for, presenting `env`'s client certificate; on failure,
+    /// with the stage that failed.
+    fn client_presenting(
+        &self,
+        env: Option<&Environment>,
+        directives: &Directives,
+    ) -> Result<Client, (RequestStage, BoxError)> {
+        let identity = (self.identity(env)).map_err(|e| (RequestStage::Certificate, e))?;
+        (self.client_for(env, directives, identity)).map_err(|e| (RequestStage::Client, e.into()))
+    }
+
     /// The client certificate `env` presents, read from its files now; none without one.
     fn identity(&self, env: Option<&Environment>) -> Result<Option<Identity>, BoxError> {
         let Some(cert) = env.and_then(|env| env.client_certificate.as_ref()) else {
@@ -700,12 +711,9 @@ impl HttpManager {
             .and_then(|value| value.to_str().ok())
             .is_some_and(body_files::is_multipart);
 
-        let identity = self
-            .identity(active_env)
-            .map_err(|e| error(RequestStage::Certificate, e))?;
         let client = self
-            .client_for(active_env, &directives, identity)
-            .map_err(|e| error(RequestStage::Client, e.into()))?;
+            .client_presenting(active_env, &directives)
+            .map_err(|(stage, e)| error(stage, e))?;
         let request_builder = client.request(method.clone(), &parsed_url).headers(headers);
         let request_builder = with_timeout(request_builder, directives.timeout);
         let request_builder = self

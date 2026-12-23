@@ -242,7 +242,11 @@ mod tests {
     #[test]
     fn relative_paths_are_taken_from_the_folder_and_absolute_ones_kept() {
         let dir = Path::new("/work/http");
-        assert_eq!(rooted(dir, "certs/me.crt"), "/work/http/certs/me.crt");
+        // Compared as paths, which read `\\` and `/` alike on Windows.
+        assert_eq!(
+            Path::new(&rooted(dir, "certs/me.crt")),
+            Path::new("/work/http/certs/me.crt")
+        );
         assert_eq!(rooted(dir, "/keys/me.key"), "/keys/me.key");
     }
 

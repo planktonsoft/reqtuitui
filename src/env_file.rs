@@ -609,13 +609,19 @@ mod tests {
             envs[0].client_certificate
         );
 
+        // Compared as paths, which read `\\` and `/` alike on Windows.
+        let paths = |env: &Environment| {
+            let cert = env.client_certificate.clone()?;
+            let key = cert.key.map(std::path::PathBuf::from);
+            Some((std::path::PathBuf::from(cert.certificate), key))
+        };
         let rooted = read.environments_in(Path::new("/team"), Path::new("/me"));
         assert_eq!(
-            rooted[0].client_certificate,
-            cert("/me/mine.crt", Some("/team/shared.key"))
+            paths(&rooted[0]),
+            Some(("/me/mine.crt".into(), Some("/team/shared.key".into())))
         );
-        assert_eq!(rooted[1].client_certificate, cert("/team/both.pem", None));
-        assert_eq!(rooted[3].client_certificate, None);
+        assert_eq!(paths(&rooted[1]), Some(("/team/both.pem".into(), None)));
+        assert_eq!(paths(&rooted[3]), None);
     }
 
     #[test]
