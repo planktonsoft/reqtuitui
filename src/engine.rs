@@ -286,10 +286,10 @@ pub enum RequestStage {
     Client,
 }
 
-/// Adds the jar's cookies for `url`. A URL that does not parse gets none; sending it
-/// fails later with its own error.
-fn add_cookies_for(headers: &mut HeaderMap, jar: &CookieJar, url: &str) {
-    if let Ok(url) = Url::parse(url) {
+/// Adds the jar's cookies for `url`, unless `@no-cookie-jar` says not to. A URL that does
+/// not parse gets none; sending it fails later with its own error.
+fn add_cookies_for(headers: &mut HeaderMap, jar: &CookieJar, url: &str, directives: &Directives) {
+    if let (Ok(url), false) = (Url::parse(url), directives.no_cookie_jar) {
         add_jar_cookies(headers, jar, &url, unix_now());
     }
 }
@@ -593,9 +593,7 @@ impl HttpManager {
             active_env,
         )
         .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
-        if !directives.no_cookie_jar {
-            add_cookies_for(&mut headers, cookie_jar, &parsed_url);
-        }
+        add_cookies_for(&mut headers, cookie_jar, &parsed_url, &directives);
         let host_over_https = host_over_https(&parsed_url, &headers);
         let multipart = headers
             .get(reqwest::header::CONTENT_TYPE)

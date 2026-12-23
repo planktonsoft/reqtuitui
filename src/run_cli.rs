@@ -459,18 +459,12 @@ impl State {
             .as_ref()
             .map(|save| save_to::filled(save, env, &mut dynamic::Live::now()))
             .transpose()?;
-        let response = match execute(request, env.cloned(), self.jar.clone()).await {
-            Ok(response) => response,
-            Err(why) => return Err(why),
-        };
+        let response = execute(request, env.cloned(), self.jar.clone()).await?;
         let cookie_notes = match use_jar {
             true => self.store_cookies(&response),
             false => vec![],
         };
-        let handlers = match handlers.is_empty() {
-            true => None,
-            false => Some(self.run_handlers(handlers, &response).await),
-        };
+        let handlers = self.handlers_on(handlers, &response).await;
         let answer = Answer {
             target: String::new(),
             status: response.status_code,
@@ -484,6 +478,18 @@ impl State {
         };
         responses.insert(id, response);
         Ok(answer)
+    }
+
+    /// What `handlers` did with `response`; none to run is no result at all.
+    async fn handlers_on(
+        &mut self,
+        handlers: Vec<crate::models::Handler>,
+        response: &ApiResponse,
+    ) -> Option<handler::HandlerOutcome> {
+        match handlers.is_empty() {
+            true => None,
+            false => Some(self.run_handlers(handlers, response).await),
+        }
     }
 
     /// Stores `response`'s cookies; returns why any were left out.
