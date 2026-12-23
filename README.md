@@ -366,7 +366,7 @@ curl \
 - **`y`** keeps `{{variables}}` as written and adds no cookies from the jar, so nothing secret is copied. **`Y`** fills in globals, request variables and the active environment, and adds the jar's cookies for the URL (a `Cookie` header on the request wins a clash), so the command sends what the app would. The status line warns that it may hold secrets.
 - The command copies what is in the editors, saved or not. Headers come sorted by name, one per name, as the app holds them. The `Content-Type` the body type implies is added when the request sets none.
 - `-L` follows redirects, as the app does; `-k` is added when the active environment turns certificate checks off, and `--cert` and `--key`, with absolute paths, when it has a [client certificate](#client-certificates).
-- Every word is quoted for a POSIX shell (bash, zsh), and the app's own curl import (`Ctrl + O`) reads the command back as the same request.
+- Every word is quoted for a POSIX shell (bash, zsh), and the app's own curl import (`Ctrl + O`) reads the command back as the same request. It skips `--cert` and `--key`, as the client certificate belongs to the environment.
 
 ### Chaining requests
 

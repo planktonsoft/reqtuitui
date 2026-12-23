@@ -23,7 +23,7 @@ pub fn rooted(dir: &Path, path: &str) -> String {
     dir.join(path).to_string_lossy().into_owned()
 }
 
-/// A PEM file as read: where it is, and its bytes.
+/// A PEM file as read: its path with its bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct Pem<'a> {
     pub path: &'a str,

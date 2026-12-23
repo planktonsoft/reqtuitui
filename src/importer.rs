@@ -439,6 +439,11 @@ const OPTIONS: &[(&[&str], Opt)] = &[
             "--retry",
             "-w",
             "--write-out",
+            // A client certificate belongs to the environment, not the request: reqtuitui's
+            // curl copies write it from there.
+            "-E",
+            "--cert",
+            "--key",
         ],
         Opt::Ignored { takes_value: true },
     ),

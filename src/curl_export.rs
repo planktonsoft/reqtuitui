@@ -716,8 +716,11 @@ mod tests {
         fn importing_the_command_gives_back_the_same_request(
             request in request_strategy(),
             insecure in any::<bool>(),
+            certificate in proptest::option::of(("[ -~]{1,12}", proptest::option::of("[ -~]{1,12}"))),
         ) {
-            let text = command(&request, insecure, None);
+            // A client certificate belongs to the environment, so importing leaves it out.
+            let certificate = certificate.map(|(certificate, key)| ClientCertificate { certificate, key });
+            let text = command(&request, insecure, certificate.as_ref());
             let back = parse_curl(&text).map_err(|e| TestCaseError::fail(format!("{e}\n{text}")))?;
             prop_assert_eq!(imported(&back), sent(&request), "{}", text);
         }
