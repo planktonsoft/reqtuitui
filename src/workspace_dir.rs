@@ -419,6 +419,7 @@ mod tests {
     fn saving_environments_writes_only_changed_env_files() {
         let dir = TempDir::new();
         let env = |private: bool| Environment {
+            client_certificate: None,
             auth: Default::default(),
             id: "dev".into(),
             name: "dev".into(),

@@ -143,13 +143,29 @@ pub fn named_environment(
         return Ok(None);
     };
     let dir = env_folder(first, files.root)?;
-    let shared = env_text(files.shared, &dir.join(SHARED_FILE))?;
-    let private = env_text(files.private, &dir.join(PRIVATE_FILE))?;
-    let envs = env_file::parse(shared.as_deref(), private.as_deref())?.environments();
+    let envs = environments(&files, &dir)?;
     match envs.iter().find(|env| env.name == name) {
         Some(env) => Ok(Some(env.clone())),
         None => Err(unknown_env(name, &dir, &envs).into()),
     }
+}
+
+/// The environments of `files`, those not given read from `dir`.
+fn environments(files: &EnvFiles, dir: &Path) -> Result<Vec<Environment>, Box<dyn Error>> {
+    let shared = env_text(files.shared, &dir.join(SHARED_FILE))?;
+    let private = env_text(files.private, &dir.join(PRIVATE_FILE))?;
+    // Each file's client certificate paths are taken from that file's own folder.
+    Ok(
+        env_file::parse(shared.as_deref(), private.as_deref())?.environments_in(
+            &file_folder(files.shared, dir)?,
+            &file_folder(files.private, dir)?,
+        ),
+    )
+}
+
+/// The absolute folder of the env file `given`, or `dir` where none was given.
+fn file_folder(given: Option<&Path>, dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    crate::shell::absolute(given.and_then(Path::parent).unwrap_or(dir))
 }
 
 /// The folder the env files are looked for in: `path` if it is one, else its parent.
@@ -733,6 +749,7 @@ GET {{host}}/{{who}}
             .to_string(),
         )];
         let env = Environment {
+            client_certificate: None,
             id: "e".into(),
             name: "ci".into(),
             variables: ["host", "only_env"]

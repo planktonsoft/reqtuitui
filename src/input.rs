@@ -1114,6 +1114,7 @@ fn add_new_environment(app: &mut App) -> Vec<Effect> {
     }
     app.new_env_popup_open = false;
     let env = Environment {
+        client_certificate: None,
         auth: Default::default(),
         accept_invalid_certs: false,
         id: name.clone(),
@@ -1752,7 +1753,11 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
                     return vec![];
                 }
             };
-            let io = Io::CopyToClipboard(curl_export::command(&sent, insecure));
+            let certificate = pending
+                .env
+                .as_ref()
+                .and_then(|env| env.client_certificate.as_ref());
+            let io = Io::CopyToClipboard(curl_export::command(&sent, insecure, certificate));
             let copied = "📋 Copied as curl, {{variables}} kept (Y fills them in).";
             vec![Effect::report(io, copied, "Copy failed")]
         }
@@ -2632,6 +2637,7 @@ mod tests {
 
     fn env(name: &str) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             accept_invalid_certs: false,
             id: format!("e-{name}"),

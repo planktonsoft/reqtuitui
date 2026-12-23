@@ -78,6 +78,7 @@ mod tests {
     #[test]
     fn a_save_path_is_filled_from_the_environment_then_with_dynamic_variables() {
         let env = Environment {
+            client_certificate: None,
             auth: Default::default(),
             accept_invalid_certs: false,
             id: "e-dev".into(),

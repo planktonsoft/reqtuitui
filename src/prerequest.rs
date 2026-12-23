@@ -323,6 +323,7 @@ mod tests {
 
     fn env() -> Environment {
         Environment {
+            client_certificate: None,
             id: "e".into(),
             name: "dev".into(),
             variables: [

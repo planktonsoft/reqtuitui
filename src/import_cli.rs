@@ -678,6 +678,7 @@ paths:
         if envs {
             storage
                 .save_environment(&Environment {
+                    client_certificate: None,
                     id: "e".into(),
                     name: "old".into(),
                     variables: vec![EnvVariable {

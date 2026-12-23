@@ -105,8 +105,7 @@ pub(crate) async fn start(
         .map_err(|why| format!("{}#{}: {why}", plan.name, asked_name(options)))?;
     match tokens(filled, env.clone()).await {
         Ok(filled) => {
-            let insecure = env.is_some_and(|e| e.accept_invalid_certs);
-            writeln!(out, "{}", oha_export::command(&filled, insecure))?;
+            writeln!(out, "{}", oha_command(&filled, env.as_ref()))?;
             Ok(0)
         }
         Err(why) => {
@@ -114,6 +113,13 @@ pub(crate) async fn start(
             Ok(1)
         }
     }
+}
+
+/// `filled` as an oha command with `env`'s TLS settings: checks off, a client certificate.
+fn oha_command(filled: &ApiRequest, env: Option<&Environment>) -> String {
+    let insecure = env.is_some_and(|env| env.accept_invalid_certs);
+    let certificate = env.and_then(|env| env.client_certificate.as_ref());
+    oha_export::command(filled, insecure, certificate)
 }
 
 /// `ready` as the command sends it: filled from `env` and the cookies `jar` holds for it

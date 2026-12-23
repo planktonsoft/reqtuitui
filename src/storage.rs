@@ -364,6 +364,7 @@ mod tests {
 
     fn env(id: &str) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             accept_invalid_certs: false,
             id: id.to_string(),

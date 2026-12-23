@@ -61,6 +61,7 @@ mod tests {
 
     fn env(vars: &[(&str, &str, bool)]) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             accept_invalid_certs: false,
             id: "e".to_string(),
