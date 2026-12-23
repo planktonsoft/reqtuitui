@@ -13,7 +13,8 @@ pub struct Directives {
     /// `@no-redirect`: the 3xx response is the answer.
     #[serde(default)]
     pub no_redirect: bool,
-    /// `@no-cookie-jar`: no cookies from the jar go out, and none that come back are kept.
+    /// `@no-cookie-jar`: cookies that come back are not kept; the jar's cookies still go
+    /// out, as in JetBrains HTTP Client.
     #[serde(default)]
     pub no_cookie_jar: bool,
     /// `@timeout N`: how long to wait for the whole response.
