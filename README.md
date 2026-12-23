@@ -261,7 +261,7 @@ POST {{host}}/upload
 | Directive | Effect |
 |---|---|
 | `@no-redirect` | Redirects are not followed: the `3xx` response is the answer. |
-| `@no-cookie-jar` | No cookies from the [jar](#cookie-jar-management) are sent, and none the response sets are kept. Cookies in its own `Cookie` header still go. |
+| `@no-cookie-jar` | Cookies the response sets are not kept in the [jar](#cookie-jar-management). The jar's cookies still go out with it, as in JetBrains HTTP Client. |
 | `@timeout N` | Give up waiting for the response after `N`. |
 | `@connection-timeout N` | Give up connecting after `N` (30 seconds without it). |
 | `@no-log` | The app keeps it out of the [request history](#request-history). |

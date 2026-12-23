@@ -286,10 +286,11 @@ pub enum RequestStage {
     Client,
 }
 
-/// Adds the jar's cookies for `url`, unless `@no-cookie-jar` says not to. A URL that does
-/// not parse gets none; sending it fails later with its own error.
-fn add_cookies_for(headers: &mut HeaderMap, jar: &CookieJar, url: &str, directives: &Directives) {
-    if let (Ok(url), false) = (Url::parse(url), directives.no_cookie_jar) {
+/// Adds the jar's cookies for `url`, `@no-cookie-jar` or not: as in JetBrains HTTP Client,
+/// it only keeps the response's cookies out of the jar. A URL that does not parse gets
+/// none; sending it fails later with its own error.
+fn add_cookies_for(headers: &mut HeaderMap, jar: &CookieJar, url: &str) {
+    if let Ok(url) = Url::parse(url) {
         add_jar_cookies(headers, jar, &url, unix_now());
     }
 }
@@ -593,7 +594,7 @@ impl HttpManager {
             active_env,
         )
         .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
-        add_cookies_for(&mut headers, cookie_jar, &parsed_url, &directives);
+        add_cookies_for(&mut headers, cookie_jar, &parsed_url);
         let host_over_https = host_over_https(&parsed_url, &headers);
         let multipart = headers
             .get(reqwest::header::CONTENT_TYPE)
@@ -1462,8 +1463,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_cookie_jar_sends_no_cookies_from_the_jar() {
-        for (lines, sent) in [(&[][..], true), (&["# @no-cookie-jar"][..], false)] {
+    async fn no_cookie_jar_still_sends_the_jars_cookies_as_jetbrains_does() {
+        for (lines, sent) in [(&[][..], true), (&["# @no-cookie-jar"][..], true)] {
             let addr = head_echo_server().await;
             let jar = jar_for(&format!("http://{addr}/"), &["sid=1"]);
             let req = directed(format!("http://{addr}/a"), lines);

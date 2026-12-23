@@ -57,8 +57,10 @@ const KNOWN: [(&str, Effect); 5] = [
 pub fn read<'a>(lines: impl IntoIterator<Item = &'a str>) -> Directives {
     lines
         .into_iter()
-        .filter_map(|line| directive(line.trim()).map(|parts| (line.trim(), parts)))
-        .filter(|(_, (name, _))| *name != "name")
+        .map(str::trim)
+        // `@name` names the request, in whichever form the request reader takes it.
+        .filter(|line| crate::http_file::name_directive(line).is_none())
+        .filter_map(|line| directive(line).map(|parts| (line, parts)))
         .fold(
             Directives::default(),
             |mut directives, (line, (name, value))| {
@@ -131,6 +133,9 @@ mod tests {
             "# @timeout 2 m",
             "# @connection-timeout 500ms",
             "# @name login",
+            "# @name=login",
+            "// @name\tlogin",
+            "# @names",
             "# a comment",
             "@host = x",
             "# @no-auto-encoding",
@@ -144,12 +149,17 @@ mod tests {
                 timeout: Some(Duration::from_secs(120)),
                 connection_timeout: Some(Duration::from_millis(500)),
                 no_log: true,
-                unused: vec!["# @no-auto-encoding".into(), "# @timeout soon".into()],
+                unused: vec![
+                    "# @names".into(),
+                    "# @no-auto-encoding".into(),
+                    "# @timeout soon".into()
+                ],
             }
         );
         assert_eq!(
             notes(&read),
             [
+                "directive not used: # @names",
                 "directive not used: # @no-auto-encoding",
                 "directive not used: # @timeout soon"
             ]

@@ -133,7 +133,7 @@ POST {{host}}/orders
 POST {{host}}/upload
 ```
 
-- `# @` lines above the request line: `@no-redirect` answers with the `3xx` itself; `@no-cookie-jar` sends no jar cookies and keeps none; `@timeout N` and `@connection-timeout N` (seconds, or `ms`, `s`, `m`) give up waiting; `@no-log` keeps the app's history out of it.
+- `# @` lines above the request line: `@no-redirect` answers with the `3xx` itself; `@no-cookie-jar` keeps the response's cookies out of the jar (the jar's cookies still go); `@timeout N` and `@connection-timeout N` (seconds, or `ms`, `s`, `m`) give up waiting; `@no-log` keeps the app's history out of it.
 - Any other `# @` line (or a timeout it can't read) still sends the request: `send`, `run` and `list` print `note directive not used: # @...` and put it in `directive_notes`.
 
 ## Bodies from files and uploads

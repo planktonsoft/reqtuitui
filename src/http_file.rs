@@ -391,7 +391,7 @@ fn is_variable(line: &str) -> bool {
 }
 
 /// The name in `# @name login`, `// @name login` or `# @name = login`.
-fn name_directive(line: &str) -> Option<&str> {
+pub(crate) fn name_directive(line: &str) -> Option<&str> {
     let rest = line
         .strip_prefix('#')
         .or_else(|| line.strip_prefix("//"))?
