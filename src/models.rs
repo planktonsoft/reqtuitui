@@ -53,6 +53,8 @@ pub enum HttpMethod {
     PATCH,
     OPTIONS,
     HEAD,
+    /// A GraphQL query, sent as a JSON `POST` (see [`crate::graphql`]).
+    GRAPHQL,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]

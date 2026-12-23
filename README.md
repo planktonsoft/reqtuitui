@@ -15,6 +15,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Agents in the loop:** A coding agent can send requests through your open window with `reqtuitui remote`, or with `reqtuitui mcp`'s tools, while you watch. See [Letting an agent drive the open window](#letting-an-agent-drive-the-open-window).
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
 - **Request directives:** `# @no-redirect`, `# @no-cookie-jar`, `# @timeout`, `# @connection-timeout` and `# @no-log` above a request change how it is sent. See [Request directives](#request-directives).
+- **GraphQL:** A `GRAPHQL` request holds a query and its variables as written, and goes out as the JSON `POST` a GraphQL server reads. See [GraphQL requests](#graphql-requests).
 - **Files and uploads:** Send a body from a file, or upload files as `multipart/form-data`. See [Bodies from files and uploads](#bodies-from-files-and-uploads).
 - **Chained requests:** Capture values from one response for the next, check responses with tests that show pass or fail, keep scripts in their own files, and save responses with `>>`. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
@@ -77,7 +78,7 @@ reqtuitui
 - **`Ctrl + E`**: Open Environment variables popup
 - **`Ctrl + G`**: Open the Global Cookie Jar popup editor
 - **`Ctrl + O`**: Import cURL command
-- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD)
+- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, [GRAPHQL](#graphql-requests))
 - **`Ctrl + B`**: Cycle request body type (None, RawJson, RawText, FormData)
 - **`Ctrl + R`**: Rename selected folder or request
 - **`F2`**: Toggle Zen Mode (zoom/unzoom) for the Params, Headers and Body editors
@@ -269,6 +270,28 @@ POST {{host}}/upload
 - A timeout is in seconds unless it ends in `ms`, `s` or `m`: `600`, `600 ms`, `30s`, `2 m`. Without `@timeout`, a slow response is waited for.
 - They apply in the app, `run`, `send`, `mcp` and each send of a `load`. The curl copies drop `-L` for `@no-redirect` and add `--max-time` and `--connect-timeout`; `export oha` writes `-r 0` and `-t`, and leaves `@connection-timeout` out, as oha has no connect timeout.
 - A `# @` line reqtuitui doesn't act on, such as `# @no-auto-encoding` or `# @timeout soon`, doesn't stop the request. `run`, `send` and `list` print `note directive not used: # @...` under it (`directive_notes` in their `--json`), and the app shows it with the response and in the status line. `# @name` names the request.
+
+### GraphQL requests
+
+A `GRAPHQL` request's body is the query, then, after a blank line, its variables as a JSON object, as in JetBrains HTTP Client:
+
+```http
+### user
+GRAPHQL {{host}}/graphql
+Authorization: Bearer {{token}}
+
+query ($name: String!) {
+  user(name: $name) { id name }
+}
+
+{"name": "{{user}}"}
+```
+
+- It goes out as a `POST` with `Content-Type: application/json` and the body `{"query": "...", "variables": {...}}`; without a variables block there is no `variables` key. `{{variables}}` are filled in first, so a value with a quote in it stays inside its JSON string.
+- The variables are the JSON object that ends the body after a blank line, from the first block that starts as one does: `{` then `"` or `}`. A query never does (`{ users { id } }` starts with a field name), so a shorthand query on its own stays the query. A block that starts as an object and isn't one stops the request: `GraphQL variables are not a JSON object: ...`.
+- `{{variables}}`, dynamic variables, pre-request scripts, response handlers and `# @` directives work as for any request, in the app, `run`, `send`, `mcp` and `load`. In the app, `Ctrl + Y` reaches `GRAPHQL` after `HEAD`; the body editor holds the query and the variables as the file does.
+- A GraphQL server answers `200` with an `errors` array when it can't answer all of a query. `run` and `send` print `note GraphQL errors: <first message>` under the request, and `send --json` lists the messages as `graphql_errors`; the request still passes. Fail it with a handler test, such as `client.test("no errors", () => client.assert(!response.body.errors))`.
+- The curl copies (`y`, `Y`) and `export oha` write the same JSON `POST`. `y` keeps `{{variables}}` inside the JSON strings, so a variables block with a bare `{{n}}` (`{"n": {{n}}}`) can only be copied with `Y`, once it is filled in.
 
 ### When a request fails
 
@@ -640,7 +663,7 @@ reqtuitui import postman Shop.postman_collection.json dev.postman_environment.js
 
 Run it in the directory you start reqtuitui in. It writes into `./http`:
 
-- The collection becomes one folder named after it, with its folders and requests: method, URL (enabled query parameters; path variables like `:id` filled with their values, or written as `{{id}}`), enabled headers, the body (raw, `x-www-form-urlencoded` and GraphQL), and the auth each request has or inherits from its folder (Bearer, Basic, API key) as a header or query parameter.
+- The collection becomes one folder named after it, with its folders and requests: method, URL (enabled query parameters; path variables like `:id` filled with their values, or written as `{{id}}`), enabled headers, the body (raw, `x-www-form-urlencoded`, and GraphQL as a [`GRAPHQL` request](#graphql-requests)), and the auth each request has or inherits from its folder (Bearer, Basic, API key) as a header or query parameter.
 - Each Postman environment export becomes an environment in the env files. Variables Postman marks *secret*, and those whose name says they are one (`password`, `token`, `apiKey`, `secret`...), go into the git-ignored `http-client.private.env.json`. The collection's own variables are added to every imported environment that doesn't set them; with no environment given, they make one named after the collection.
 - Nothing is overwritten: if the folder or an environment name is already taken, or two environment exports share a name, nothing is written. Collection v2.1 only (in Postman: *Export* → *Collection v2.1*).
 

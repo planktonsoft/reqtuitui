@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use crate::http_file::{self, HttpFile, HttpRequest, RequestError};
-use crate::models::{ApiRequest, BodyType, Collection, CollectionItem, Folder, RequestBody};
+use crate::models::{
+    ApiRequest, BodyType, Collection, CollectionItem, Folder, HttpMethod, RequestBody,
+};
 
 pub const ROOT_ID: &str = "root_workspace";
 /// The root folder's own file.
@@ -485,7 +487,7 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
     let has_type = headers
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case("content-type"));
-    let default_type = crate::engine::default_content_type(&request.body.body_type);
+    let default_type = written_content_type(request);
     if let (true, false, Some(ct)) = (body.is_some(), has_type, default_type) {
         headers.push(("Content-Type".to_string(), ct.to_string()));
         headers.sort();
@@ -501,6 +503,15 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
         save_to: None,
         directives: Default::default(),
     })
+}
+
+/// The `Content-Type` a saved request gets when it sets none: its body type's, except for
+/// a GraphQL request, which the engine always sends as JSON, so the file needs none.
+fn written_content_type(request: &ApiRequest) -> Option<&'static str> {
+    match request.method {
+        HttpMethod::GRAPHQL => None,
+        _ => crate::engine::default_content_type(&request.body.body_type),
+    }
 }
 
 fn one_line(what: &str, text: &str) -> Result<(), String> {
@@ -552,7 +563,6 @@ fn written_body(request: &ApiRequest) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::HttpMethod;
     use proptest::prelude::*;
 
     fn files(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -917,6 +927,26 @@ Content-Type: application/json
                 BodyType::RawText,
                 BodyType::None,
             ]
+        );
+    }
+
+    #[test]
+    fn a_graphql_request_is_read_and_written_back_with_its_query_and_variables() {
+        let src = "### users\nGRAPHQL /graphql\n\nquery { users { id } }\n\n{\"n\": 3}\n";
+        let (mut tree, snapshot, _) = load("ws", files(&[("g.http", src)]));
+        let CollectionItem::Folder(g) = &mut tree.items[0] else {
+            panic!()
+        };
+        let CollectionItem::Request(users) = &mut g.items[0] else {
+            panic!()
+        };
+        assert_eq!(users.method, HttpMethod::GRAPHQL);
+        assert_eq!(users.body.body_type, BodyType::RawText);
+        users.url = "/gql".into();
+        let after = texts(&render(&tree, &snapshot).unwrap());
+        assert_eq!(
+            after["g.http"],
+            "### users\nGRAPHQL /gql\n\nquery { users { id } }\n\n{\"n\": 3}\n\n"
         );
     }
 

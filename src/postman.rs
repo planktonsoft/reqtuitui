@@ -352,6 +352,7 @@ type Built = Result<(ApiRequest, Vec<String>), String>;
 fn build(name: &str, request: &Request, auth: Option<&Auth>) -> Built {
     let method = method(request.method.as_deref().unwrap_or("GET"))?;
     let mut notes = vec![];
+    let method = graphql_method(method, request.body.as_ref(), &mut notes);
     let mut url = url(request.url.as_ref(), &mut notes);
     let mut headers = headers(&request.header, &mut notes);
     let body = body(request.body.as_ref(), &mut headers, &mut notes);
@@ -400,6 +401,25 @@ const METHODS: [(&str, HttpMethod); 7] = [
     ("HEAD", HttpMethod::HEAD),
     ("OPTIONS", HttpMethod::OPTIONS),
 ];
+
+/// The method a request with `body` is written with: `GRAPHQL` for a GraphQL query, which
+/// the engine sends as POST, as Postman does unless told to use GET; `method` otherwise.
+fn graphql_method(method: HttpMethod, body: Option<&Body>, notes: &mut Vec<String>) -> HttpMethod {
+    let has_query = body
+        .filter(|b| !b.disabled && b.mode == "graphql")
+        .and_then(|b| b.graphql.as_ref())
+        .is_some_and(|g| !g.query.trim().is_empty());
+    match (has_query, method) {
+        (false, method) => method,
+        (true, HttpMethod::POST) => HttpMethod::GRAPHQL,
+        (true, other) => {
+            notes.push(format!(
+                "GraphQL over {other:?} written as GRAPHQL, sent as POST"
+            ));
+            HttpMethod::GRAPHQL
+        }
+    }
+}
 
 fn method(name: &str) -> Result<HttpMethod, String> {
     METHODS
@@ -530,7 +550,7 @@ fn body(
         "raw" => Some(raw_body(body)),
         "urlencoded" => Some((
             form_body(&body.urlencoded, notes),
-            "application/x-www-form-urlencoded",
+            Some("application/x-www-form-urlencoded"),
             BodyType::FormData,
         )),
         "graphql" => Some(graphql_body(body.graphql.as_ref(), notes)),
@@ -548,7 +568,7 @@ fn body(
     let has_type = headers
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case("content-type"));
-    if !has_type {
+    if let (false, Some(content_type)) = (has_type, content_type) {
         headers.push(("Content-Type".into(), content_type.into()));
     }
     RequestBody {
@@ -559,7 +579,7 @@ fn body(
 
 /// A raw body's text, with the `Content-Type` and body type its language implies (text
 /// when Postman names none or one the table lacks).
-fn raw_body(body: &Body) -> (String, &'static str, BodyType) {
+fn raw_body(body: &Body) -> (String, Option<&'static str>, BodyType) {
     let language = body
         .options
         .as_ref()
@@ -572,7 +592,7 @@ fn raw_body(body: &Body) -> (String, &'static str, BodyType) {
         .unwrap_or(&RAW_LANGUAGES[4]);
     (
         body.raw.clone().unwrap_or_default(),
-        content_type,
+        Some(content_type),
         body_type.clone(),
     )
 }
@@ -625,24 +645,36 @@ fn encode(text: &str) -> String {
         .collect()
 }
 
-/// A GraphQL body as the JSON Postman sends: `{"query": ..., "variables": ...}`.
+/// A GraphQL body as a `GRAPHQL` request holds it: the query, then its variables as a
+/// JSON object after a blank line when it has any. It needs no `Content-Type`: the engine
+/// sends it as JSON.
 fn graphql_body(
     graphql: Option<&Graphql>,
     notes: &mut Vec<String>,
-) -> (String, &'static str, BodyType) {
+) -> (String, Option<&'static str>, BodyType) {
     let Some(graphql) = graphql else {
-        return (String::new(), "application/json", BodyType::RawJson);
+        return (String::new(), None, BodyType::RawText);
     };
     let variables = match graphql.variables.as_deref().map(str::trim) {
-        None | Some("") => Value::Object(Default::default()),
-        Some(text) => serde_json::from_str(text).unwrap_or_else(|_| {
-            notes.push("GraphQL variables are not JSON; left out".into());
-            Value::Object(Default::default())
-        }),
+        None | Some("") => None,
+        Some(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(vars)) if vars.is_empty() => None,
+            Ok(vars @ Value::Object(_)) => Some(vars),
+            _ => {
+                notes.push("GraphQL variables are not a JSON object; left out".into());
+                None
+            }
+        },
     };
-    let json = serde_json::json!({ "query": graphql.query, "variables": variables });
-    let text = serde_json::to_string_pretty(&json).expect("a JSON value always prints");
-    (text, "application/json", BodyType::RawJson)
+    let query = graphql.query.trim_end();
+    let text = match variables {
+        None => query.to_string(),
+        Some(vars) => {
+            let vars = serde_json::to_string_pretty(&vars).expect("a JSON value always prints");
+            format!("{query}\n\n{vars}")
+        }
+    };
+    (text, None, BodyType::RawText)
 }
 
 /// Where an auth's value goes.
@@ -1326,23 +1358,73 @@ mod tests {
         );
         assert_eq!(notes(&form), ["Shop/r: disabled form field \"x\" left out"]);
 
-        let graphql = with_body(
-            json!({"mode": "graphql", "graphql": {"query": "{ a }", "variables": "{\"n\": 1}"}}),
-            json!([]),
-        );
-        let body: Value =
-            serde_json::from_str(only(&graphql).body.content.as_deref().unwrap()).unwrap();
-        assert_eq!(body, json!({"query": "{ a }", "variables": {"n": 1}}));
-        let bad = with_body(
-            json!({"mode": "graphql", "graphql": {"query": "{ a }", "variables": "{{vars}}"}}),
-            json!([]),
-        );
+        let graphql =
+            |graphql: Value| with_body(json!({"mode": "graphql", "graphql": graphql}), json!([]));
+        let written = |imported: &Imported| {
+            let r = only(imported);
+            (
+                r.method.clone(),
+                r.body.body_type.clone(),
+                r.body.content.clone(),
+                r.headers.is_empty(),
+            )
+        };
         assert_eq!(
-            notes(&bad),
-            ["Shop/r: GraphQL variables are not JSON; left out"]
+            written(&graphql(
+                json!({"query": "query ($n: Int) { a(n: $n) }\n", "variables": "{\"n\": 1}"})
+            )),
+            (
+                HttpMethod::GRAPHQL,
+                BodyType::RawText,
+                Some("query ($n: Int) { a(n: $n) }\n\n{\n  \"n\": 1\n}".into()),
+                true
+            )
         );
+        for variables in [json!(null), json!(""), json!(" {} ")] {
+            let none = graphql(json!({"query": "{ a }", "variables": variables}));
+            assert_eq!(
+                written(&none),
+                (
+                    HttpMethod::GRAPHQL,
+                    BodyType::RawText,
+                    Some("{ a }".into()),
+                    true
+                ),
+                "{variables}"
+            );
+            assert!(notes(&none).is_empty(), "{variables}");
+        }
+        for variables in ["{{vars}}", "[1]"] {
+            let bad = graphql(json!({"query": "{ a }", "variables": variables}));
+            assert_eq!(written(&bad).2.as_deref(), Some("{ a }"));
+            assert_eq!(
+                notes(&bad),
+                ["Shop/r: GraphQL variables are not a JSON object; left out"]
+            );
+        }
         let none = with_body(json!({"mode": "graphql"}), json!([]));
         assert_eq!(only(&none).body.body_type, BodyType::None);
+        assert_eq!(only(&none).method, HttpMethod::POST);
+        let blank = graphql(json!({"query": "  "}));
+        assert_eq!(
+            only(&blank).method,
+            HttpMethod::POST,
+            "no query: no GraphQL request"
+        );
+        let over_get = items(
+            json!([{"name": "r", "request": {"method": "GET", "url": "http://h/",
+            "body": {"mode": "graphql", "graphql": {"query": "{ a }"}}}}]),
+        );
+        assert_eq!(only(&over_get).method, HttpMethod::GRAPHQL);
+        assert_eq!(
+            notes(&over_get),
+            ["Shop/r: GraphQL over GET written as GRAPHQL, sent as POST"]
+        );
+        let disabled = items(
+            json!([{"name": "r", "request": {"method": "POST", "url": "http://h/",
+            "body": {"mode": "graphql", "disabled": true, "graphql": {"query": "{ a }"}}}}]),
+        );
+        assert_eq!(only(&disabled).method, HttpMethod::POST);
 
         let file = with_body(json!({"mode": "formdata", "formdata": []}), json!([]));
         assert_eq!(only(&file).body.body_type, BodyType::None);

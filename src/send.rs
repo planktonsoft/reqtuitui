@@ -304,6 +304,8 @@ pub fn json(run: &RequestRun, asked: bool) -> String {
             "saved_to": answer.saved.as_ref().and_then(|s| s.as_ref().ok()),
             // And this one: a note for each `# @` line it doesn't act on.
             "directive_notes": answer.directive_notes,
+            // And this one: the messages of a GraphQL response's `errors` array.
+            "graphql_errors": answer.graphql_errors,
         });
         if let (Value::Object(object), Value::Object(response)) = (&mut object, response) {
             object.extend(response);
@@ -474,6 +476,7 @@ NOPE
                 body: r#"{"token":"t"}"#.into(),
                 cookie_notes: vec!["x: no domain".into()],
                 directive_notes: vec!["directive not used: # @what".into()],
+                graphql_errors: vec!["no user".into()],
                 handlers: Some(HandlerOutcome {
                     changes: vec![],
                     tests,
@@ -510,6 +513,7 @@ content-type: application/json
     FAIL is one: expected 1
     note cookie not stored: x: no domain
     note directive not used: # @what
+    note GraphQL errors: no user
     log  hi"
         );
     }
@@ -535,6 +539,7 @@ content-type: application/json
             answer.body.clear();
             answer.headers.clear();
             answer.directive_notes.clear();
+            answer.graphql_errors.clear();
             answer.cookie_notes.clear();
             answer.handlers = None;
         }
@@ -578,6 +583,7 @@ content-type: application/json
                 "logs": ["hi"],
                 "saved_to": null,
                 "directive_notes": ["directive not used: # @what"],
+                "graphql_errors": ["no user"],
             })
         );
         let mut saved = answered(vec![]);

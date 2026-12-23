@@ -84,7 +84,7 @@ impl fmt::Display for RequestError {
 impl std::error::Error for RequestError {}
 
 /// The methods a request line may start with, as the model names them.
-const METHODS: [(&str, HttpMethod); 7] = [
+const METHODS: [(&str, HttpMethod); 8] = [
     ("GET", HttpMethod::GET),
     ("POST", HttpMethod::POST),
     ("PUT", HttpMethod::PUT),
@@ -92,6 +92,7 @@ const METHODS: [(&str, HttpMethod); 7] = [
     ("PATCH", HttpMethod::PATCH),
     ("OPTIONS", HttpMethod::OPTIONS),
     ("HEAD", HttpMethod::HEAD),
+    ("GRAPHQL", HttpMethod::GRAPHQL),
 ];
 
 /// Methods the spec allows that the app cannot send yet: a line starting with one is a
