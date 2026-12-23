@@ -63,3 +63,19 @@ GET http://{{host}}/me?stamp={{stamp}}
 
 > ./scripts/check.js
 >> ./saved/me.json
+
+### no redirect
+# @no-redirect
+# @timeout 10
+# @connection-timeout 5 s
+GET http://{{host}}/hop
+
+> {%
+    client.test("the redirect is the answer", function () {
+        client.assert(response.status === 302, "status " + response.status);
+    });
+%}
+
+### no cookie jar
+# @no-cookie-jar
+GET http://{{host}}/me?jar=0

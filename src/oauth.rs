@@ -523,6 +523,7 @@ mod tests {
                 content: body.map(str::to_string),
             },
             save_to: None,
+            directives: Default::default(),
         }
     }
 

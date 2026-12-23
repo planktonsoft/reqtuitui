@@ -88,6 +88,10 @@ pub struct ApiRequest {
     /// Where a `>> path` (or `>>! path`) line after the request saves its response's body.
     #[serde(default)]
     pub save_to: Option<SaveTo>,
+    /// What its `# @` lines ask of its send: redirects, the jar, timeouts, history.
+    /// Boxed: most requests have none, and the tree holds requests by value.
+    #[serde(default)]
+    pub directives: Box<crate::directives::Directives>,
     // No `deny_unknown_fields`: requests saved by older versions still carry
     // the removed `pre_script`/`post_script` fields and must keep loading.
 }

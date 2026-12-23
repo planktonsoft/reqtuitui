@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use crate::cookies::{CookieJar, unix_now};
+use crate::directives;
 use crate::dynamic;
 use crate::engine::HttpManager;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
@@ -449,6 +450,8 @@ impl State {
         logs: Vec<String>,
     ) -> Result<Answer, String> {
         let (id, handlers) = (request.id.clone(), request.response_handlers.clone());
+        let use_jar = !request.directives.no_cookie_jar;
+        let directive_notes = directives::notes(&request.directives);
         // A save path that can't be filled stops the request, as the engine stops one
         // whose URL can't be.
         let save_to = request
@@ -460,7 +463,10 @@ impl State {
             Ok(response) => response,
             Err(why) => return Err(why),
         };
-        let cookie_notes = self.store_cookies(&response);
+        let cookie_notes = match use_jar {
+            true => self.store_cookies(&response),
+            false => vec![],
+        };
         let handlers = match handlers.is_empty() {
             true => None,
             false => Some(self.run_handlers(handlers, &response).await),
@@ -472,6 +478,7 @@ impl State {
             headers: response.headers.clone(),
             body: response.body.clone(),
             cookie_notes,
+            directive_notes,
             handlers: handler::after_logs(logs, handlers),
             saved: save_to.map(|save| shell::save_response(&save, response.bytes())),
         };
@@ -627,6 +634,30 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_cookie_jar_keeps_its_cookies_out_and_notes_what_it_ignores() {
+        let sent = Sent::default();
+        let files = [(
+            "a.http".to_string(),
+            "### first\n# @no-cookie-jar\n# @what\nGET http://h/a\n\n### then\nGET http://h/b\n"
+                .to_string(),
+        )];
+        let runs = run_files(&files, None, &fake(sent.clone()), &mut vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [("http://h/a".to_string(), 0), ("http://h/b".to_string(), 0)],
+            "the jar took nothing from the first response"
+        );
+        let Outcome::Answered(first) = &runs[0].outcome else {
+            panic!("{:?}", runs[0]);
+        };
+        assert!(first.cookie_notes.is_empty(), "{:?}", first.cookie_notes);
+        assert_eq!(first.directive_notes, ["directive not used: # @what"]);
+        assert!(runs[0].passed(), "a note doesn't fail it");
     }
 
     const API: &str = "### login

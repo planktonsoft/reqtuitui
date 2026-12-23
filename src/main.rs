@@ -6,6 +6,7 @@ mod config;
 mod cookies;
 mod curl_export;
 mod digest;
+mod directives;
 mod dynamic;
 mod engine;
 mod env_file;

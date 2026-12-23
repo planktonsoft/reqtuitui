@@ -893,6 +893,7 @@ mod tests {
                 content: Some("{}".to_string()),
             },
             save_to: None,
+            directives: Default::default(),
         };
         let root = Collection {
             id: "root".to_string(),

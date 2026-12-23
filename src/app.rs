@@ -748,6 +748,7 @@ mod tests {
                 content: None,
             },
             save_to: None,
+            directives: Default::default(),
         }
     }
 

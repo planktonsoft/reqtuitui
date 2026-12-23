@@ -25,13 +25,14 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
     let mut words: Vec<String> = vec!["curl".into()];
     words.extend(method(request));
     words.push(quote(request.url.trim()));
-    let flags = [("-L", true), ("-k", insecure)];
+    let flags = [("-L", !request.directives.no_redirect), ("-k", insecure)];
     words.extend(
         flags
             .iter()
             .filter(|(_, on)| *on)
             .map(|(f, _)| f.to_string()),
     );
+    words.extend(timeouts(&request.directives));
     words.extend(
         headers(request)
             .into_iter()
@@ -39,6 +40,17 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
     );
     words.extend(body_words(request));
     words.join(" \\\n  ")
+}
+
+/// curl's options for the timeouts `directives` set, in seconds as curl reads them.
+fn timeouts(directives: &crate::directives::Directives) -> Vec<String> {
+    [
+        ("--max-time", directives.timeout),
+        ("--connect-timeout", directives.connection_timeout),
+    ]
+    .into_iter()
+    .filter_map(|(option, time)| Some(format!("{option} {}", time?.as_secs_f64())))
+    .collect()
 }
 
 /// The options that send `request`'s body: its fields, the file it is, or its text.
@@ -247,6 +259,7 @@ mod tests {
                 content: body.map(str::to_string),
             },
             save_to: None,
+            directives: Default::default(),
         }
     }
 
@@ -292,6 +305,22 @@ mod tests {
     #[test]
     fn insecure_adds_k_after_l() {
         assert!(command(&get(), true).ends_with("-L \\\n  -k"));
+    }
+
+    #[test]
+    fn directives_drop_l_and_add_curls_timeouts_in_seconds() {
+        let request = ApiRequest {
+            directives: Box::new(crate::directives::read([
+                "# @no-redirect",
+                "# @timeout 2 m",
+                "# @connection-timeout 500 ms",
+            ])),
+            ..get()
+        };
+        assert_eq!(
+            command(&request, true),
+            "curl \\\n  'https://example.com/a?b=1' \\\n  -k \\\n  --max-time 120 \\\n  --connect-timeout 0.5"
+        );
     }
 
     #[test]
@@ -623,6 +652,7 @@ mod tests {
                     pre_request: vec![],
                     body: RequestBody { body_type, content },
                     save_to: None,
+                    directives: Default::default(),
                 }
             })
     }

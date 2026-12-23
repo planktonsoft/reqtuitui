@@ -98,6 +98,7 @@ mod tests {
             response_handlers: vec![],
             pre_request: vec![],
             save_to: None,
+            directives: Default::default(),
         }
     }
 

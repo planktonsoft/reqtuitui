@@ -455,6 +455,7 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         response_handlers: request.response_handlers.clone(),
         pre_request: request.pre_request.clone(),
         save_to: request.save_to.clone(),
+        directives: Box::new(request.directives.clone()),
         body: RequestBody {
             body_type,
             content: request.body.clone(),
@@ -498,6 +499,7 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
         headers,
         body,
         save_to: None,
+        directives: Default::default(),
     })
 }
 
@@ -597,6 +599,7 @@ mod tests {
                 content: None,
             },
             save_to: None,
+            directives: Default::default(),
         }
     }
 
