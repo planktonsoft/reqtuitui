@@ -51,6 +51,8 @@ pub struct HttpRequest {
     pub pre_request: Vec<Handler>,
     /// The first `>>` / `>>!` line after the request.
     pub save_to: Option<SaveTo>,
+    /// The `# @` directives above the request line.
+    pub directives: crate::directives::Directives,
 }
 
 /// A block that does not hold a request the app can read.
@@ -359,6 +361,7 @@ fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, 
                 read_scripts(handlers(rest), '>', RequestError::UnclosedHandler)?;
             let pre_request = read_scripts(above, '<', RequestError::UnclosedPreRequest)?;
             let save_to = read_save(handlers(rest));
+            let directives = crate::directives::read(above.lines());
             let name = match separator_name {
                 "" => directive_name.unwrap_or_default(),
                 name => name.to_string(),
@@ -367,6 +370,7 @@ fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, 
                 response_handlers,
                 pre_request,
                 save_to,
+                directives,
                 name,
                 method,
                 url,
@@ -387,7 +391,7 @@ fn is_variable(line: &str) -> bool {
 }
 
 /// The name in `# @name login`, `// @name login` or `# @name = login`.
-fn name_directive(line: &str) -> Option<&str> {
+pub(crate) fn name_directive(line: &str) -> Option<&str> {
     let rest = line
         .strip_prefix('#')
         .or_else(|| line.strip_prefix("//"))?
@@ -528,6 +532,7 @@ mod tests {
             headers: vec![],
             body: None,
             save_to: None,
+            directives: Default::default(),
         }
     }
 
@@ -583,6 +588,10 @@ Content-Type: application/json
                     headers: vec![("Content-Type".into(), "application/json".into())],
                     body: Some("{\n  \"name\": \"ann\"\n}".into()),
                     save_to: None,
+                    directives: crate::directives::Directives {
+                        no_log: true,
+                        ..Default::default()
+                    },
                 },
             ]
         );
@@ -787,7 +796,29 @@ Content-Type: application/json
         let file = parse("###\n# @name old\n# @no-log\nGET /a\n");
         let out = print(&file.with_request(0, &get("/a")).unwrap());
         assert_eq!(out, "###\n# @no-log\nGET /a\n\n");
-        assert_eq!(parse(&out).requests(), [Ok(get("/a"))]);
+        let kept = HttpRequest {
+            directives: crate::directives::read(["# @no-log"]),
+            ..get("/a")
+        };
+        assert_eq!(parse(&out).requests(), [Ok(kept)]);
+    }
+
+    #[test]
+    fn directives_are_read_from_above_the_request_line_only() {
+        let got = requests(
+            "### a\n# @no-redirect\n// @timeout 5\n# @what\nGET /a\n# @no-log\n\n{}\n\n### b\nGET /b\n",
+        );
+        assert!(got[0].directives.no_redirect);
+        assert_eq!(
+            got[0].directives.timeout,
+            Some(std::time::Duration::from_secs(5))
+        );
+        assert_eq!(got[0].directives.unused, ["# @what"]);
+        assert!(
+            !got[0].directives.no_log,
+            "a header-like line below it is not one"
+        );
+        assert_eq!(got[1].directives, Default::default());
     }
 
     #[test]
@@ -904,6 +935,7 @@ Content-Type: application/json
                 headers,
                 body,
                 save_to: None,
+                directives: Default::default(),
             })
     }
 
@@ -958,13 +990,15 @@ Content-Type: application/json
             prop_assert_eq!(after.len(), before.len());
             for (j, (a, b)) in after.iter().zip(&before).enumerate() {
                 if j == i {
-                    // The edit keeps the old script text, so its scripts, or an unclosed
-                    // one's error, stay; everything else reads back as written.
+                    // The edit keeps the old script and `# @` text, so its scripts (or an
+                    // unclosed one's error) and directives stay; the rest reads back as
+                    // written.
                     match a {
                         Ok(a) => prop_assert_eq!(
                             HttpRequest {
                                 response_handlers: vec![],
                                 pre_request: vec![],
+                                directives: Default::default(),
                                 ..a.clone()
                             },
                             r.clone()

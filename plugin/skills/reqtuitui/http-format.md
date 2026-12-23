@@ -121,6 +121,21 @@ POST {{host}}/orders
 - `>> ./out/order.json` saves the response body as received. A file already there is kept and the body goes to `order-1.json` (then `-2`, ...); `>>! path` replaces it. Folders are made. `{{variables}}` in the path are filled, dynamic ones (`{{$uuid}}`) too, and `list` counts them in `reads` and `needs`. `send` prints `note response saved to <path>` and puts the path in `saved_to`; a save that fails fails the request.
 - `run`, `send`, `mcp` and the app save; `load` doesn't. Relative paths start from the `.http` file's folder.
 
+## Request directives
+
+```http http/upload.http
+### upload
+# @no-redirect
+# @no-cookie-jar
+# @timeout 2 m
+# @connection-timeout 500 ms
+# @no-log
+POST {{host}}/upload
+```
+
+- `# @` lines above the request line: `@no-redirect` answers with the `3xx` itself; `@no-cookie-jar` keeps the response's cookies out of the jar (the jar's cookies still go); `@timeout N` and `@connection-timeout N` (seconds, or `ms`, `s`, `m`) give up waiting; `@no-log` keeps the app's history out of it.
+- Any other `# @` line (or a timeout it can't read) still sends the request: `send`, `run` and `list` print `note directive not used: # @...` and put it in `directive_notes`.
+
 ## Bodies from files and uploads
 
 A body line `< ./path` sends that file's bytes as they are; `<@ ./path` sends a text file with its `{{variables}}` filled in. A relative path starts from the `.http` file's folder.

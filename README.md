@@ -14,6 +14,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Agents in the loop:** A coding agent can send requests through your open window with `reqtuitui remote`, or with `reqtuitui mcp`'s tools, while you watch. See [Letting an agent drive the open window](#letting-an-agent-drive-the-open-window).
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
+- **Request directives:** `# @no-redirect`, `# @no-cookie-jar`, `# @timeout`, `# @connection-timeout` and `# @no-log` above a request change how it is sent. See [Request directives](#request-directives).
 - **Files and uploads:** Send a body from a file, or upload files as `multipart/form-data`. See [Bodies from files and uploads](#bodies-from-files-and-uploads).
 - **Chained requests:** Capture values from one response for the next, check responses with tests that show pass or fail, keep scripts in their own files, and save responses with `>>`. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
@@ -130,7 +131,7 @@ reqtuitui reads every `.http` file in the `http/` folder of the directory it sta
 - A directory is a folder, and a `.http` file is a folder of the requests in it.
 - Requests directly in a folder are kept in that folder's own file, `<folder>/<folder>.http`; at the top level, `http/requests.http`.
 - Requests are separated by `###` lines, and the text after `###` is the request's name.
-- Saving rewrites only the requests you changed. Comments, `@variables`, `# @directives` and `> {% %}` response handlers stay as they are.
+- Saving rewrites only the requests you changed. Comments, `@variables`, [`# @directives`](#request-directives) and `> {% %}` response handlers stay as they are.
 - A request reqtuitui can't read (a `TRACE` request, say) is named in the status line and left in its file untouched.
 
 Workspaces saved by earlier versions in the local database are moved to `.http` files in `http/` on first start, when it has none yet.
@@ -243,6 +244,32 @@ A header given twice, in the editor, a `.http` file or an imported command, is s
 
 Header names are sent in lower case and in no fixed order. This is a limit of the HTTP library (hyper), shared with other tools built on it (xh #484); HTTP itself ignores case and order, but a server that depends on them will not work with reqtuitui.
 
+### Request directives
+
+`# @` lines above a request line change how that request is sent, as in JetBrains HTTP Client:
+
+```http
+### upload
+# @no-redirect
+# @no-cookie-jar
+# @timeout 2 m
+# @connection-timeout 500 ms
+# @no-log
+POST {{host}}/upload
+```
+
+| Directive | Effect |
+|---|---|
+| `@no-redirect` | Redirects are not followed: the `3xx` response is the answer. |
+| `@no-cookie-jar` | Cookies the response sets are not kept in the [jar](#cookie-jar-management). The jar's cookies still go out with it, as in JetBrains HTTP Client. |
+| `@timeout N` | Give up waiting for the response after `N`. |
+| `@connection-timeout N` | Give up connecting after `N` (30 seconds without it). |
+| `@no-log` | The app keeps it out of the [request history](#request-history). |
+
+- A timeout is in seconds unless it ends in `ms`, `s` or `m`: `600`, `600 ms`, `30s`, `2 m`. Without `@timeout`, a slow response is waited for.
+- They apply in the app, `run`, `send`, `mcp` and each send of a `load`. The curl copies drop `-L` for `@no-redirect` and add `--max-time` and `--connect-timeout`; `export oha` writes `-r 0` and `-t`, and leaves `@connection-timeout` out, as oha has no connect timeout.
+- A `# @` line reqtuitui doesn't act on, such as `# @no-auto-encoding` or `# @timeout soon`, doesn't stop the request. `run`, `send` and `list` print `note directive not used: # @...` under it (`directive_notes` in their `--json`), and the app shows it with the response and in the status line. `# @name` names the request.
+
 ### When a request fails
 
 The status line names the step that failed, the method and the URL as sent, and every cause. For the common failures it also says, first, what is likely wrong:
@@ -252,7 +279,8 @@ The status line names the step that failed, the method and the URL as sent, and 
 | Host name not found | the host name could not be found (DNS) |
 | Nothing at the host and port | nothing is listening at that host and port |
 | Untrusted or self-signed certificate | the server's TLS certificate is not trusted; turn checks off for its environment (`c`) |
-| No connection within 30 seconds | no connection within 30 s |
+| No connection within 30 seconds (or the request's [`@connection-timeout`](#request-directives)) | no connection within 30 s |
+| No whole answer within the request's [`@timeout`](#request-directives) | no complete answer within the request's @timeout |
 | Redirect loop | the server redirected too many times |
 | `Host` header on an HTTPS request answered over HTTP/2 | remove the `Host` header: the host comes from the URL (xh #493) |
 

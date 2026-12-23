@@ -303,6 +303,8 @@ pub struct Answer {
     pub body: String,
     /// Why each `Set-Cookie` the jar did not take was left out.
     pub cookie_notes: Vec<String>,
+    /// A note for each `# @` line of the request reqtuitui doesn't act on.
+    pub directive_notes: Vec<String>,
     /// What the response handlers did, if the request has any.
     pub handlers: Option<HandlerOutcome>,
     /// Where a `>>` line saved the body, or why it couldn't; `None` without one.
@@ -396,6 +398,10 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .cookie_notes
         .iter()
         .map(|n| format!("    note cookie not stored: {n}"));
+    let directives = answer
+        .directive_notes
+        .iter()
+        .map(|n| format!("    note {n}"));
     let logs = answer
         .handlers
         .iter()
@@ -406,6 +412,7 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .chain(error)
         .chain(saved)
         .chain(cookies)
+        .chain(directives)
         .chain(logs)
         .collect()
 }
@@ -786,6 +793,7 @@ mod tests {
                 headers: vec![("content-type".into(), "application/json".into())],
                 body: r#"{"ok":true}"#.into(),
                 cookie_notes: vec![],
+                directive_notes: vec![],
                 handlers: Some(HandlerOutcome {
                     changes: vec![],
                     tests,

@@ -89,6 +89,7 @@ mod tests {
                 path: "./out/{{id}}.json".into(),
                 overwrite: true,
             }),
+            directives: Default::default(),
         };
         let got = rebase_request(request, "http");
         assert_eq!(got.body.content.as_deref(), Some("< http/api/photo.bin"));

@@ -321,6 +321,7 @@ fn sample_workspace() -> Collection {
                     content: None,
                 },
                 save_to: None,
+                directives: Default::default(),
             })],
         })],
     }

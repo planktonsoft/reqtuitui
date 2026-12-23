@@ -91,6 +91,8 @@ pub enum Entry {
         reads: Vec<String>,
         /// The variables an environment must set, sorted.
         needs: Vec<String>,
+        /// A note for each `# @` line above it that reqtuitui doesn't act on.
+        notes: Vec<String>,
     },
     Unreadable {
         name: String,
@@ -155,6 +157,7 @@ fn entry(request: &ApiRequest, globals: &BTreeSet<String>) -> Entry {
         url: request.url.trim().to_string(),
         reads,
         needs: needs.into_iter().collect(),
+        notes: crate::directives::notes(&request.directives),
     }
 }
 
@@ -258,13 +261,24 @@ pub fn has_errors(files: &[FileEntry], envs: &[EnvFolder]) -> bool {
 /// The list as text: each file and its requests, then each folder's environments.
 pub fn text(files: &[FileEntry], envs: &[EnvFolder]) -> Vec<String> {
     let requests = files.iter().flat_map(|file| {
-        std::iter::once(file.file.clone()).chain(file.requests.iter().map(request_line))
+        std::iter::once(file.file.clone()).chain(file.requests.iter().flat_map(request_lines))
     });
     let environments = envs.iter().flat_map(|folder| {
         let heading = format!("environments in {}", folder.folder);
         std::iter::once(heading).chain(env_lines(&folder.environments))
     });
     requests.chain(environments).collect()
+}
+
+/// One request's line, then a line for each of its notes.
+fn request_lines(entry: &Entry) -> Vec<String> {
+    let notes = match entry {
+        Entry::Request { notes, .. } => notes.as_slice(),
+        Entry::Unreadable { .. } => &[],
+    };
+    std::iter::once(request_line(entry))
+        .chain(notes.iter().map(|note| format!("    note {note}")))
+        .collect()
 }
 
 /// One request's line: name, method and URL, then what it reads and needs.
@@ -276,6 +290,7 @@ fn request_line(entry: &Entry) -> String {
             url,
             reads,
             needs,
+            ..
         } => {
             let mut line = format!("  {name}: {method} {url}");
             if !reads.is_empty() {
@@ -341,7 +356,11 @@ fn entry_json(entry: &Entry) -> Value {
             url,
             reads,
             needs,
-        } => json!({"name": name, "method": method, "url": url, "reads": reads, "needs": needs}),
+            notes,
+        } => json!({
+            "name": name, "method": method, "url": url, "reads": reads, "needs": needs,
+            "directive_notes": notes,
+        }),
         Entry::Unreadable { name, error } => json!({"name": name, "error": error}),
     }
 }
@@ -434,7 +453,26 @@ X-Sig: {{sig}}
             url: url.into(),
             reads: reads.iter().map(|s| s.to_string()).collect(),
             needs: needs.iter().map(|s| s.to_string()).collect(),
+            notes: vec![],
         }
+    }
+
+    #[test]
+    fn a_directive_it_does_not_act_on_is_noted_under_its_request() {
+        let listed = file_entry("d.http", "### a\n# @no-log\n# @what\nGET /a\n");
+        assert_eq!(
+            text(&[listed], &[]),
+            [
+                "d.http",
+                "  a: GET /a",
+                "    note directive not used: # @what"
+            ]
+        );
+        let listed = file_entry("d.http", "### a\n# @what\nGET /a\n");
+        assert_eq!(
+            entry_json(&listed.requests[0])["directive_notes"],
+            json!(["directive not used: # @what"])
+        );
     }
 
     #[test]
@@ -635,6 +673,7 @@ X-Sig: {{sig}}
                 "url": "https://{{host}}/me?id={{$random.uuid}}",
                 "reads": ["login"],
                 "needs": ["host"],
+                "directive_notes": [],
             })
         );
         assert_eq!(value["files"][1]["requests"][0]["name"], "request 1");

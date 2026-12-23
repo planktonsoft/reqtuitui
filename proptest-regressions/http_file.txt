@@ -7,3 +7,4 @@
 cc 97c67f806708f836c0bbeca4fdfeea5a1dbb60a5202e3fa44f6a465b7af37e87 # shrinks to src = "GET /\n> {%  %}", r = HttpRequest { name: "", method: GET, url: "/", headers: [], body: None, response_handlers: [] }, pick = Index(0)
 cc 8ec2efdf21c14277c9dbe245cdc4f373a2fad395dd5f5f66bdb414b7b8b1f2f2 # shrinks to src = "< {% \n###", r = HttpRequest { name: "", method: GET, url: "/", headers: [], body: None, response_handlers: [], pre_request: [] }, pick = Index(0)
 cc 1f5f31bfd078297ac2713034ced22ab208cab190c15ad7aaea420c5e12fb31ad # shrinks to src = "< {% ", pick = Index(0)
+cc 83dfcd20a937c2fa869b07b4ea0b3bd843529802b60c8d37857bce70a17535ab # shrinks to src = "###\n#@=\nGET /", r = HttpRequest { name: "", method: GET, url: "/", headers: [], body: None, response_handlers: [], pre_request: [], save_to: None, directives: Directives { no_redirect: false, no_cookie_jar: false, timeout: None, connection_timeout: None, no_log: false, unused: [] } }, pick = Index(0)

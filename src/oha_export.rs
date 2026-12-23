@@ -32,7 +32,15 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
         words.push(quote(&format!("{name}: {}", value.trim())));
     }
     words.extend(body_words(request, fields));
-    words.extend(["-r".into(), REDIRECTS.into()]);
+    let redirects = match request.directives.no_redirect {
+        true => "0",
+        false => REDIRECTS,
+    };
+    words.extend(["-r".into(), redirects.into()]);
+    // oha has no connect timeout of its own, so `@connection-timeout` stays out.
+    if let Some(timeout) = request.directives.timeout {
+        words.extend(["-t".into(), format!("{}ms", timeout.as_millis())]);
+    }
     if insecure {
         words.push("--insecure".into());
     }
@@ -97,6 +105,7 @@ mod tests {
                 content: content.map(String::from),
             },
             save_to: None,
+            directives: Default::default(),
         }
     }
 
@@ -107,6 +116,19 @@ mod tests {
         assert_eq!(
             command(&get, true),
             "oha -m GET -r 10 --insecure 'https://h/me?x=1'"
+        );
+        let directed = ApiRequest {
+            directives: Box::new(crate::directives::read([
+                "# @no-redirect",
+                "# @timeout 1500 ms",
+                "# @connection-timeout 2",
+            ])),
+            ..get
+        };
+        assert_eq!(
+            command(&directed, false),
+            "oha -m GET -r 0 -t 1500ms 'https://h/me?x=1'",
+            "oha has no connect timeout"
         );
     }
 

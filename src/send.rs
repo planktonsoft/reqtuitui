@@ -302,6 +302,8 @@ pub fn json(run: &RequestRun, asked: bool) -> String {
             "logs": answer.handlers.iter().flat_map(|h| &h.logs).collect::<Vec<_>>(),
             // Version 1 adds this field: where `>>` saved the body (`null` when nothing was).
             "saved_to": answer.saved.as_ref().and_then(|s| s.as_ref().ok()),
+            // And this one: a note for each `# @` line it doesn't act on.
+            "directive_notes": answer.directive_notes,
         });
         if let (Value::Object(object), Value::Object(response)) = (&mut object, response) {
             object.extend(response);
@@ -471,6 +473,7 @@ NOPE
                 headers: vec![("content-type".into(), "application/json".into())],
                 body: r#"{"token":"t"}"#.into(),
                 cookie_notes: vec!["x: no domain".into()],
+                directive_notes: vec!["directive not used: # @what".into()],
                 handlers: Some(HandlerOutcome {
                     changes: vec![],
                     tests,
@@ -506,6 +509,7 @@ content-type: application/json
     ok   has a token
     FAIL is one: expected 1
     note cookie not stored: x: no domain
+    note directive not used: # @what
     log  hi"
         );
     }
@@ -530,6 +534,7 @@ content-type: application/json
         if let Outcome::Answered(answer) = &mut run.outcome {
             answer.body.clear();
             answer.headers.clear();
+            answer.directive_notes.clear();
             answer.cookie_notes.clear();
             answer.handlers = None;
         }
@@ -572,6 +577,7 @@ content-type: application/json
                 "cookie_notes": ["x: no domain"],
                 "logs": ["hi"],
                 "saved_to": null,
+                "directive_notes": ["directive not used: # @what"],
             })
         );
         let mut saved = answered(vec![]);

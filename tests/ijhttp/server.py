@@ -88,6 +88,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send(200, {"ok": True})
         elif self.path == "/login":
             self.send(200, {"token": "t-42"}, [("Set-Cookie", "sid=s-7; Path=/")])
+        elif self.path == "/hop":
+            # Followed, the runner asks for /me?hopped=1 too; with @no-redirect it doesn't.
+            self.send(302, {"to": "/me?hopped=1"}, [("Location", "/me?hopped=1")])
         elif self.path.startswith("/me"):
             self.send(200, {"auth": self.headers.get("Authorization"), "path": self.path})
         else:

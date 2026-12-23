@@ -12,6 +12,7 @@ use reqwest::{
 use crate::auth;
 use crate::body_files;
 use crate::cookies::{CookieJar, cookie_header, unix_now};
+use crate::directives::Directives;
 use crate::errors;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, RequestBody};
 use crate::oauth::{self, ClientCredentials, Token};
@@ -22,6 +23,9 @@ pub struct HttpManager {
     verified: Client,
     /// Accepts any certificate; used only for environments with `accept_invalid_certs`.
     unverified: Client,
+    /// Clients for requests whose directives turn redirects off or set their own connect
+    /// timeout, built on first use and kept, so `load` reuses their connections.
+    custom: std::sync::Mutex<HashMap<ClientSettings, Client>>,
     parser: TemplateParser,
     /// OAuth2 access tokens by the config they were fetched for, kept until the app quits.
     tokens: tokio::sync::Mutex<HashMap<ClientCredentials, Token>>,
@@ -155,6 +159,8 @@ fn add_jar_cookies(headers: &mut HeaderMap, jar: &CookieJar, url: &Url, now: i64
 /// What a failed send looked like, for [`hint`].
 struct SendFailure {
     timeout: bool,
+    /// It failed while connecting: a timeout then is the connect timeout, not `@timeout`.
+    connecting: bool,
     redirect: bool,
     /// The request was HTTPS and set its own `Host` header.
     host_over_https: bool,
@@ -174,8 +180,14 @@ type Matches = fn(&SendFailure) -> bool;
 /// would not hold, such as rustls' "invalid peer certificate" rather than "certificate".
 const HINTS: &[(Matches, &str)] = &[
     (
+        |f| f.timeout && f.connecting,
+        "no connection within 30 s (or the request's @connection-timeout); check the host, \
+         port and network",
+    ),
+    (
+        // Only `@timeout` limits the whole exchange; without it a slow answer is waited for.
         |f| f.timeout,
-        "no connection within 30 s; check the host, port and network",
+        "no complete answer within the request's @timeout",
     ),
     (|f| f.redirect, "the server redirected too many times"),
     (
@@ -225,24 +237,20 @@ fn host_over_https(url: &str, headers: &HeaderMap) -> bool {
     https && headers.contains_key(reqwest::header::HOST)
 }
 
-/// An HTTP client could not be built; names which certificate setting it was for and
-/// keeps reqwest's error as the cause.
+/// An HTTP client could not be built; names the settings it was for and keeps reqwest's
+/// error as the cause.
 #[derive(Debug)]
 pub struct ClientBuildError {
-    accept_invalid_certs: bool,
+    settings: ClientSettings,
     source: reqwest::Error,
 }
 
 impl std::fmt::Display for ClientBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let checks = if self.accept_invalid_certs {
-            "off"
-        } else {
-            "on"
-        };
         write!(
             f,
-            "build HTTP client (certificate checks {checks}): {}",
+            "build HTTP client ({}): {}",
+            self.settings.describe(),
             self.source
         )
     }
@@ -274,6 +282,43 @@ pub enum RequestStage {
     },
     /// Reading a file the body names.
     Body,
+    /// Building the client its directives ask for.
+    Client,
+}
+
+/// Adds the jar's cookies for `url`, `@no-cookie-jar` or not: as in JetBrains HTTP Client,
+/// it only keeps the response's cookies out of the jar. A URL that does not parse gets
+/// none; sending it fails later with its own error.
+fn add_cookies_for(headers: &mut HeaderMap, jar: &CookieJar, url: &str) {
+    if let Ok(url) = Url::parse(url) {
+        add_jar_cookies(headers, jar, &url, unix_now());
+    }
+}
+
+/// `builder` with a limit on the whole exchange when `@timeout` set one.
+fn with_timeout(
+    builder: reqwest::RequestBuilder,
+    timeout: Option<Duration>,
+) -> reqwest::RequestBuilder {
+    match timeout {
+        Some(timeout) => builder.timeout(timeout),
+        None => builder,
+    }
+}
+
+/// The send stage for `e`, with a hint at the likely cause.
+fn send_stage(e: &reqwest::Error, host_over_https: bool) -> RequestStage {
+    let failure = SendFailure {
+        timeout: e.is_timeout(),
+        connecting: e.is_connect(),
+        redirect: e.is_redirect(),
+        host_over_https,
+        refused: refused(e),
+        chain: errors::chain(e),
+    };
+    RequestStage::Send {
+        hint: hint(&failure),
+    }
 }
 
 /// A request failed; names the step, the method and the URL actually sent
@@ -289,20 +334,25 @@ pub struct RequestError {
 impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (method, url, source) = (&self.method, &self.url, &self.source);
-        match &self.stage {
-            RequestStage::Header { name } => {
-                write!(f, "header {name:?} of {method} {url}: {source}")
-            }
-            RequestStage::Body => write!(f, "body of {method} {url}: {source}"),
-            RequestStage::Token { id } => {
-                write!(f, "auth token {id:?} for {method} {url}: {source}")
-            }
-            RequestStage::Send { hint: None } => write!(f, "send {method} {url}: {source}"),
-            RequestStage::Send { hint: Some(hint) } => {
-                write!(f, "send {method} {url}: {hint}: {source}")
-            }
+        let (before, after) = self.stage.words();
+        write!(f, "{before} {method} {url}{after}: {source}")
+    }
+}
+
+impl RequestStage {
+    /// The words a failure at this stage puts before and after the method and URL.
+    fn words(&self) -> (String, String) {
+        match self {
+            RequestStage::Header { name } => (format!("header {name:?} of"), String::new()),
+            RequestStage::Body => ("body of".into(), String::new()),
+            RequestStage::Client => ("client for".into(), String::new()),
+            RequestStage::Token { id } => (format!("auth token {id:?} for"), String::new()),
+            RequestStage::Send { hint } => (
+                "send".into(),
+                hint.as_ref().map(|h| format!(": {h}")).unwrap_or_default(),
+            ),
             RequestStage::ReadBody { status } => {
-                write!(f, "read body of {method} {url} (status {status}): {source}")
+                ("read body of".into(), format!(" (status {status})"))
             }
         }
     }
@@ -319,16 +369,66 @@ impl std::error::Error for RequestError {
 /// for, as a long download or report is not a failure.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One client per certificate setting; each pools its own connections.
-fn build_client(accept_invalid_certs: bool) -> Result<Client, ClientBuildError> {
-    Client::builder()
-        .danger_accept_invalid_certs(accept_invalid_certs)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .build()
-        .map_err(|source| ClientBuildError {
+/// What a client is built with. reqwest sets redirects and the connect timeout per
+/// client, not per request, so each combination a request asks for gets its own client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ClientSettings {
+    accept_invalid_certs: bool,
+    follow_redirects: bool,
+    connect_timeout: Duration,
+}
+
+impl ClientSettings {
+    /// The settings a request asks for in `env` with `directives`.
+    fn for_request(env: Option<&Environment>, directives: &Directives) -> Self {
+        Self {
+            accept_invalid_certs: env.is_some_and(|env| env.accept_invalid_certs),
+            follow_redirects: !directives.no_redirect,
+            connect_timeout: directives.connection_timeout.unwrap_or(CONNECT_TIMEOUT),
+        }
+    }
+
+    /// The settings of the client built at start for a certificate setting.
+    fn shared(accept_invalid_certs: bool) -> Self {
+        Self::for_request(None, &Directives::default()).with_certs(accept_invalid_certs)
+    }
+
+    fn with_certs(self, accept_invalid_certs: bool) -> Self {
+        Self {
             accept_invalid_certs,
-            source,
-        })
+            ..self
+        }
+    }
+
+    /// The settings in words, naming only what differs from a shared client's.
+    fn describe(&self) -> String {
+        let checks = match self.accept_invalid_certs {
+            true => "certificate checks off",
+            false => "certificate checks on",
+        };
+        let redirects = (!self.follow_redirects).then(|| "redirects not followed".to_string());
+        let connect = (self.connect_timeout != CONNECT_TIMEOUT)
+            .then(|| format!("connect timeout {:?}", self.connect_timeout));
+        std::iter::once(checks.to_string())
+            .chain(redirects)
+            .chain(connect)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// A client built with `settings`; each pools its own connections.
+fn build_client(settings: ClientSettings) -> Result<Client, ClientBuildError> {
+    let redirects = match settings.follow_redirects {
+        true => reqwest::redirect::Policy::default(),
+        false => reqwest::redirect::Policy::none(),
+    };
+    Client::builder()
+        .danger_accept_invalid_certs(settings.accept_invalid_certs)
+        .connect_timeout(settings.connect_timeout)
+        .redirect(redirects)
+        .build()
+        .map_err(|source| ClientBuildError { settings, source })
 }
 
 impl HttpManager {
@@ -336,8 +436,9 @@ impl HttpManager {
     /// certificate setting it was built for.
     pub fn new() -> Result<Self, ClientBuildError> {
         Ok(Self {
-            verified: build_client(false)?,
-            unverified: build_client(true)?,
+            verified: build_client(ClientSettings::shared(false))?,
+            unverified: build_client(ClientSettings::shared(true))?,
+            custom: Default::default(),
             parser: TemplateParser::new(),
             tokens: Default::default(),
             files: Files::Disk,
@@ -359,6 +460,27 @@ impl HttpManager {
             true => &self.unverified,
             false => &self.verified,
         }
+    }
+
+    /// The client for a request in `env` with `directives`: a shared one unless they ask
+    /// for other redirects or connect timeout, then the one built for those, kept.
+    fn client_for(
+        &self,
+        env: Option<&Environment>,
+        directives: &Directives,
+    ) -> Result<Client, ClientBuildError> {
+        let settings = ClientSettings::for_request(env, directives);
+        if settings == ClientSettings::shared(settings.accept_invalid_certs) {
+            return Ok(self.client(env).clone());
+        }
+        // A panic elsewhere while holding the lock leaves the map whole: keep using it.
+        let mut custom = self.custom.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = custom.get(&settings) {
+            return Ok(client.clone());
+        }
+        let client = build_client(settings)?;
+        custom.insert(settings, client.clone());
+        Ok(client)
     }
 
     /// `req` with each `{{$auth.token("id")}}` filled with an access token for the config
@@ -457,6 +579,7 @@ impl HttpManager {
         let start_time = Instant::now();
         let req_data = self.with_tokens(req_data, active_env).await?;
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
+        let directives = req_data.directives.clone();
         let method = map_method(req_data.method);
         let error = |stage, source: BoxError| RequestError {
             stage,
@@ -471,39 +594,26 @@ impl HttpManager {
             active_env,
         )
         .map_err(|e| error(RequestStage::Header { name: e.name }, e.source))?;
-        // A URL that does not parse gets no cookies; sending it fails below with its own error.
-        if let Ok(url) = Url::parse(&parsed_url) {
-            add_jar_cookies(&mut headers, cookie_jar, &url, unix_now());
-        }
+        add_cookies_for(&mut headers, cookie_jar, &parsed_url);
         let host_over_https = host_over_https(&parsed_url, &headers);
         let multipart = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(body_files::is_multipart);
 
-        let request_builder = self
-            .client(active_env)
-            .request(method.clone(), &parsed_url)
-            .headers(headers);
+        let client = self
+            .client_for(active_env, &directives)
+            .map_err(|e| error(RequestStage::Client, e.into()))?;
+        let request_builder = client.request(method.clone(), &parsed_url).headers(headers);
+        let request_builder = with_timeout(request_builder, directives.timeout);
         let request_builder = self
             .with_body(request_builder, req_data.body, multipart, active_env)
             .map_err(|e| error(RequestStage::Body, e.into()))?;
 
-        let response = request_builder.send().await.map_err(|e| {
-            let failure = SendFailure {
-                timeout: e.is_timeout(),
-                redirect: e.is_redirect(),
-                host_over_https,
-                refused: refused(&e),
-                chain: errors::chain(&e),
-            };
-            error(
-                RequestStage::Send {
-                    hint: hint(&failure),
-                },
-                e.into(),
-            )
-        })?;
+        let response = request_builder
+            .send()
+            .await
+            .map_err(|e| error(send_stage(&e, host_over_https), e.into()))?;
         let duration_ms = start_time.elapsed().as_millis();
         let status_code = response.status().as_u16();
         let final_url = response.url().to_string();
@@ -776,7 +886,7 @@ mod tests {
     fn a_client_build_error_says_so_and_keeps_reqwest_as_the_cause() {
         let cause = Client::new().get("not a url").build().unwrap_err();
         let err = ClientBuildError {
-            accept_invalid_certs: true,
+            settings: ClientSettings::shared(true),
             source: cause,
         };
 
@@ -786,6 +896,18 @@ mod tests {
             "{err}"
         );
         assert!(std::error::Error::source(&err).is_some_and(|s| s.is::<reqwest::Error>()));
+        let request_error = RequestError {
+            stage: RequestStage::Client,
+            method: Method::GET,
+            url: "http://h/".into(),
+            source: err.into(),
+        };
+        assert!(
+            request_error.to_string().starts_with(
+                "client for GET http://h/: build HTTP client (certificate checks off): "
+            ),
+            "{request_error}"
+        );
     }
 
     #[test]
@@ -889,6 +1011,7 @@ mod tests {
                 content: Some("ping".to_string()),
             },
             save_to: None,
+            directives: Default::default(),
         };
 
         let origin = format!("http://{}/", addr);
@@ -1097,6 +1220,7 @@ mod tests {
                 content: None,
             },
             save_to: None,
+            directives: Default::default(),
         }
     }
 
@@ -1133,6 +1257,7 @@ mod tests {
     fn failure(chain: &str) -> SendFailure {
         SendFailure {
             timeout: false,
+            connecting: false,
             redirect: false,
             host_over_https: false,
             refused: false,
@@ -1181,6 +1306,7 @@ mod tests {
 
         let timeout = SendFailure {
             timeout: true,
+            connecting: true,
             ..failure("operation timed out")
         };
         assert!(
@@ -1188,8 +1314,17 @@ mod tests {
                 .unwrap()
                 .starts_with("no connection within 30 s")
         );
+        let answer_timeout = SendFailure {
+            connecting: false,
+            ..timeout
+        };
+        assert_eq!(
+            hint(&answer_timeout),
+            Some("no complete answer within the request's @timeout")
+        );
         let timeout_at_a_certificate_url = SendFailure {
             timeout: true,
+            connecting: true,
             ..failure("error sending request for url (https://a/certificates): timed out")
         };
         assert!(
@@ -1290,6 +1425,128 @@ mod tests {
             socket.write_all(body).await.unwrap();
         });
         addr
+    }
+
+    /// A server that answers one request with its own head as the body.
+    async fn head_echo_server() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_request(&mut socket).await;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{head}",
+                head.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        addr
+    }
+
+    fn directed(url: String, lines: &[&str]) -> ApiRequest {
+        ApiRequest {
+            directives: Box::new(crate::directives::read(lines.iter().copied())),
+            ..get_request(url)
+        }
+    }
+
+    #[tokio::test]
+    async fn no_redirect_answers_with_the_redirect_itself() {
+        let addr = answering("HTTP/1.1 302 Found\r\nLocation: /elsewhere", b"").await;
+        let req = directed(format!("http://{addr}/a"), &["# @no-redirect"]);
+        let response = HttpManager::new()
+            .unwrap()
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, 302);
+    }
+
+    #[tokio::test]
+    async fn no_cookie_jar_still_sends_the_jars_cookies_as_jetbrains_does() {
+        for (lines, sent) in [(&[][..], true), (&["# @no-cookie-jar"][..], true)] {
+            let addr = head_echo_server().await;
+            let jar = jar_for(&format!("http://{addr}/"), &["sid=1"]);
+            let req = directed(format!("http://{addr}/a"), lines);
+            let response = HttpManager::new()
+                .unwrap()
+                .execute(req, None, &jar)
+                .await
+                .unwrap();
+            let body = response.body.to_ascii_lowercase();
+            assert_eq!(body.contains("cookie: sid=1"), sent, "{lines:?}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_gives_up_on_a_server_that_never_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let req = directed(format!("http://{addr}/slow"), &["# @timeout 100 ms"]);
+        let started = Instant::now();
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "{err}");
+        assert!(
+            err.to_string()
+                .starts_with(&format!("send GET http://{addr}/slow: ")),
+            "{err}"
+        );
+        assert_eq!(
+            err_hint(&err),
+            Some("no complete answer within the request's @timeout")
+        );
+    }
+
+    /// The hint `err` was sent with, if it failed sending.
+    fn err_hint(err: &RequestError) -> Option<&'static str> {
+        match err.stage {
+            RequestStage::Send { hint } => hint,
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_request_gets_its_own_client_only_for_redirects_or_a_connect_timeout() {
+        let none = Directives::default();
+        let checks_off = Some(environment(true));
+        assert_eq!(
+            ClientSettings::for_request(checks_off.as_ref(), &none),
+            ClientSettings::shared(true)
+        );
+        let asked =
+            crate::directives::read(["# @no-redirect", "# @connection-timeout 2", "# @timeout 1"]);
+        let settings = ClientSettings::for_request(None, &asked);
+        assert_eq!(
+            (settings.follow_redirects, settings.connect_timeout),
+            (false, Duration::from_secs(2))
+        );
+        assert_eq!(
+            settings.describe(),
+            "certificate checks on, redirects not followed, connect timeout 2s"
+        );
+        assert_eq!(
+            ClientSettings::shared(true).describe(),
+            "certificate checks off"
+        );
+        let timeout_only = crate::directives::read(["# @timeout 1"]);
+        assert_eq!(
+            ClientSettings::for_request(None, &timeout_only),
+            ClientSettings::shared(false),
+            "a timeout is set per request"
+        );
+        let manager = HttpManager::new().unwrap();
+        manager.client_for(None, &asked).unwrap();
+        manager.client_for(None, &asked).unwrap();
+        manager.client_for(None, &timeout_only).unwrap();
+        assert_eq!(manager.custom.lock().unwrap().len(), 1, "built once, kept");
     }
 
     #[tokio::test]

@@ -1396,6 +1396,7 @@ fn new_request(app: &mut App) -> Vec<Effect> {
             content: None,
         },
         save_to: None,
+        directives: Default::default(),
     });
     vec![Effect::new(
         Io::SaveCollection,
@@ -2318,7 +2319,11 @@ fn request_completed(
     let Some(answered) = answered else {
         return vec![];
     };
-    // After `show_result`, so "Request completed." cannot hide the error.
+    // After `show_result`, so "Request completed." cannot hide them; a cookie problem
+    // goes over a directive note.
+    if let Some(note) = answered.note {
+        set_status(app, note);
+    }
     let stored = report_cookies(app, answered.stored);
     answered
         .recorded
@@ -2331,6 +2336,8 @@ fn request_completed(
 /// What a response sets going: its history entry, storing its cookies (reported once the
 /// response shows), then its handlers and its `>>` save.
 struct Answered {
+    /// The status line for its first `# @` line reqtuitui doesn't act on.
+    note: Option<String>,
     recorded: Option<Effect>,
     stored: Result<(Vec<Effect>, Vec<String>), CookieError>,
     after: Vec<Effect>,
@@ -2343,14 +2350,40 @@ fn answered(
     response: &ApiResponse,
     save: Option<crate::models::SaveTo>,
 ) -> Answered {
+    let directives = sent_directives(app, id);
     Answered {
-        recorded: record_history(app, id, response),
+        note: show_directive_notes(app, id, &directives),
+        // `@no-log` keeps it out of history.
+        recorded: record_history(app, id, response).filter(|_| !directives.no_log),
         after: run_handlers(app, id, response)
             .into_iter()
             .chain(save.map(|save| save_response(id, save, response)))
             .collect(),
-        stored: store_response(app, id, response),
+        stored: store_response(app, id, response, !directives.no_cookie_jar),
     }
+}
+
+/// The directives of request `id` as the tree has them; none once it is gone.
+fn sent_directives(app: &App, id: &str) -> crate::directives::Directives {
+    history::find(&app.root_collection, id)
+        .map(|(_, request)| (*request.directives).clone())
+        .unwrap_or_default()
+}
+
+/// Puts a note for each `# @` line of request `id` that reqtuitui doesn't act on where its
+/// handlers' results show; returns the status line for the first.
+fn show_directive_notes(
+    app: &mut App,
+    id: &str,
+    directives: &crate::directives::Directives,
+) -> Option<String> {
+    let notes = crate::directives::notes(directives);
+    let status = format!("📝 {}", notes.first()?);
+    let shown = app.handler_results.remove(id).map(|o| o.logs);
+    let logs = shown.into_iter().flatten().chain(notes).collect();
+    let shown = handler::after_logs(logs, None).expect("there are notes to show");
+    app.handler_results.insert(id.to_string(), shown);
+    Some(status)
 }
 
 /// Puts what request `id`'s pre-request scripts logged for this send where its handlers'
@@ -2440,9 +2473,9 @@ fn record_history(app: &App, id: &str, response: &ApiResponse) -> Option<Effect>
     ))
 }
 
-/// Keeps the response and stores its `Set-Cookie` cookies in the jar, under the rules of
-/// the URL that set them (the final URL after redirects); returns the effects and why each
-/// cookie that was not stored was left out.
+/// Keeps the response and, if `use_jar`, stores its `Set-Cookie` cookies in the jar, under
+/// the rules of the URL that set them (the final URL after redirects); returns the effects
+/// and why each cookie that was not stored was left out.
 ///
 /// Runs on the UI thread, never the worker, so two requests in flight cannot lose each
 /// other's cookies.
@@ -2450,8 +2483,12 @@ fn store_response(
     app: &mut App,
     id: &str,
     response: &ApiResponse,
+    use_jar: bool,
 ) -> Result<(Vec<Effect>, Vec<String>), CookieError> {
     app.responses.insert(id.to_string(), response.clone());
+    if !use_jar {
+        return Ok((vec![], vec![]));
+    }
     let (jar, rejected) =
         app.cookie_jar
             .clone()
@@ -2574,6 +2611,7 @@ mod tests {
                 content: Some("{}".to_string()),
             },
             save_to: None,
+            directives: Default::default(),
         }
     }
 
@@ -5567,6 +5605,40 @@ mod tests {
         app.update_request_in_tree(&r1);
         app.body_input = tui_textarea::TextArea::from(body.lines());
         app
+    }
+
+    #[test]
+    fn directives_keep_a_response_out_of_history_and_the_jar_and_note_the_unknown() {
+        let mut app = app();
+        let mut r1 = tree_request(&app, "r1");
+        *r1.directives = crate::directives::read(["# @no-log", "# @no-cookie-jar", "# @what"]);
+        app.update_request_in_tree(&r1);
+        let effects = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("ok", &["sid=1"]))),
+        );
+        assert!(
+            effects.is_empty(),
+            "no history, no cookies to save: {effects:?}"
+        );
+        assert_eq!(app.cookie_jar, CookieJar::default());
+        assert_eq!(app.responses["r1"].body, "ok", "the response is still kept");
+        assert_eq!(status(&app), "📝 directive not used: # @what");
+        assert_eq!(
+            app.handler_results["r1"].logs,
+            ["directive not used: # @what"]
+        );
+
+        *r1.directives = Default::default();
+        app.update_request_in_tree(&r1);
+        on_ui_message(&mut app, UiMessage::RequestStarted("r1".into()));
+        let effects = on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("ok", &["sid=1"]))),
+        );
+        assert_eq!(effects.len(), 2, "history and cookies: {effects:?}");
+        assert_ne!(app.cookie_jar, CookieJar::default());
+        assert!(!app.handler_results.contains_key("r1"));
     }
 
     #[test]

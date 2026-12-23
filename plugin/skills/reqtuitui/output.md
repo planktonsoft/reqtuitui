@@ -24,13 +24,15 @@ One object per request sent, one per line, in the order sent. The requests sent 
  "tests": [{"name": "authorized", "passed": true, "message": null}],
  "request": "GET {{host}}/me", "status": 200, "duration_ms": 12,
  "headers": [{"name": "content-type", "value": "application/json"}],
- "body": "{\"id\":7}", "cookie_notes": [], "logs": [], "saved_to": null}
+ "body": "{\"id\":7}", "cookie_notes": [], "logs": [], "saved_to": null,
+ "directive_notes": []}
 ```
 
 - `request` is the method and URL as written, `{{variables}}` unfilled, so it is safe to quote.
 - A request that wasn't answered has its `error` (why) and none of the fields from `request` on.
 - `body` is the body as text; parse it yourself when it is JSON.
 - `saved_to` is the file a `>>` line saved the body to (it may be a new `-N` name), else `null`.
+- `directive_notes` has a note for each `# @` line above the request that reqtuitui doesn't act on (`directive not used: # @what`); the request was still sent. The text output prints each as `    note directive not used: ...`.
 
 ## `list --json`
 
@@ -39,12 +41,14 @@ One object: the requests of each file, then the environments beside them:
 ```json list-json
 {"version": 1,
  "files": [{"file": "http/api.http", "requests": [
-   {"name": "me", "method": "GET", "url": "{{host}}/me", "reads": ["login"], "needs": ["host"]}]}],
+   {"name": "me", "method": "GET", "url": "{{host}}/me", "reads": ["login"], "needs": ["host"],
+    "directive_notes": []}]}],
  "environments": [{"folder": "http", "environments": [
    {"name": "dev", "variables": [{"name": "host", "private": false}, {"name": "password", "private": true}]}]}]}
 ```
 
 - `reads`: the requests whose responses it reads, which `send` sends first.
+- `directive_notes`: a note for each `# @` line above the request that reqtuitui doesn't act on; the text output prints each under its request as `    note directive not used: ...`.
 - `needs`: the variables the environment must set. Request variables, `{{$auth.token(…)}}` and globals set by a handler in the same file are left out.
 - A request that can't be read has `name` (`request 3`) and `error` instead; so does an env folder whose files can't be read.
 - Variable values are never listed; `private` marks those from the private env file.
