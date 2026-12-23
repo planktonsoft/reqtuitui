@@ -390,9 +390,9 @@ struct ClientSettings {
     identity: Option<Identity>,
 }
 
-/// A client certificate as presented: the certificate file it came from, and the PEM of the
-/// certificate and its key. Its bytes key the client cache, so a renewed file gets a new
-/// client.
+/// A client certificate as presented: its certificate file's path with the PEM it sends.
+///
+/// The PEM bytes key the client cache, so a renewed file gets a new client.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Identity {
     certificate: String,

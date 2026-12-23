@@ -49,7 +49,7 @@ pub fn command(
     words.join(" \\\n  ")
 }
 
-/// The options that present `certificate`, each path quoted; curl and oha spell them alike.
+/// The options that present `certificate`, each path quoted, as curl or oha read them.
 pub fn certificate_words(certificate: Option<&ClientCertificate>) -> Vec<String> {
     let Some(certificate) = certificate else {
         return vec![];

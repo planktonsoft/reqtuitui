@@ -102,9 +102,10 @@ fn has(bytes: &[u8], label: &str) -> bool {
     contains(bytes, &format!("-----BEGIN {label}-----"))
 }
 
-/// Whether `bytes` hold `text` anywhere.
+/// Whether `bytes` hold `text` anywhere. Empty text is in everything; it is checked first
+/// as `windows(0)` panics.
 fn contains(bytes: &[u8], text: &str) -> bool {
-    bytes.windows(text.len()).any(|w| w == text.as_bytes())
+    text.is_empty() || bytes.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
 enum KeyKind {
@@ -237,6 +238,14 @@ mod tests {
             err.to_string(),
             "\"certs/me.p12\": not a PEM file (PKCS#12 .p12/.pfx bundles aren't read; convert with `openssl pkcs12 -nodes`)"
         );
+    }
+
+    #[test]
+    fn empty_text_is_in_any_bytes_and_text_is_found_only_whole() {
+        assert!(contains(b"", ""));
+        assert!(contains(b"abc", ""));
+        assert!(contains(b"xabcx", "abc"));
+        assert!(!contains(b"ab", "abc"));
     }
 
     #[test]
