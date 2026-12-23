@@ -661,6 +661,29 @@ mod tests {
     }
 
     #[test]
+    fn every_request_read_from_a_file_has_the_files_in_place_variables() {
+        fn all(items: &[CollectionItem]) -> Vec<&ApiRequest> {
+            items
+                .iter()
+                .flat_map(|item| match item {
+                    CollectionItem::Request(r) => vec![r],
+                    CollectionItem::Folder(f) => all(&f.items),
+                })
+                .collect()
+        }
+        let (tree, _, _) = load("ws", files(&SAMPLE));
+        let host = vec![("host".to_string(), "x".to_string())];
+        for request in all(&tree.items) {
+            let want = if ["Ban", "Unban"].contains(&request.name.as_str()) {
+                host.clone()
+            } else {
+                vec![]
+            };
+            assert_eq!(request.in_place, want, "{}", request.name);
+        }
+    }
+
+    #[test]
     fn a_request_read_from_a_file_has_its_method_headers_and_body() {
         let (tree, _, _) = load("ws", files(&SAMPLE));
         let users = folder_mut(&mut tree.items.clone(), "users").clone();

@@ -1913,7 +1913,8 @@ fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
     let response_of =
         |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
     let env = pending.env.as_ref();
-    let substitute = |text: &str| prerequest::substitute(text, &app.globals, &response_of, env);
+    let names = crate::in_place::names(&app.globals, &pending.request.in_place, &BTreeMap::new());
+    let substitute = |text: &str| prerequest::substitute(text, &names, &response_of, env);
     let seen = prerequest::seen(&pending.request, &substitute, env);
     Some(Effect::new(
         Io::RunPreRequest {

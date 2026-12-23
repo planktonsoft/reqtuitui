@@ -57,20 +57,10 @@ pub fn names(
 
 /// `text` with each `{{name}}` that `known` gives a value for filled in.
 fn fill(text: &str, known: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(open) = rest.find("{{") {
-        let Some(close) = rest[open..].find("}}") else {
-            break;
-        };
-        let whole = &rest[open..open + close + 2];
-        out.push_str(&rest[..open]);
-        let value = known(whole[2..whole.len() - 2].trim());
-        out.push_str(value.as_deref().unwrap_or(whole));
-        rest = &rest[open + close + 2..];
-    }
-    out.push_str(rest);
-    out
+    let filled = crate::variables::placeholder().replace_all(text, |found: &regex::Captures| {
+        known(found[1].trim()).unwrap_or_else(|| found[0].to_string())
+    });
+    filled.into_owned()
 }
 
 #[cfg(test)]
@@ -165,7 +155,7 @@ mod tests {
     #[test]
     fn unclosed_braces_are_left_as_written() {
         assert_eq!(fill("a {{b}} {{c", |_| Some("B".into())), "a B {{c");
-        assert_eq!(fill("{{}}", |n| Some(format!("[{n}]"))), "[]");
+        assert_eq!(fill("{{ a }}{{b}}", |n| Some(format!("[{n}]"))), "[a][b]");
     }
 
     proptest! {

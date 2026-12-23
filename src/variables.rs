@@ -201,7 +201,7 @@ pub fn placeholders(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// `{{ ... }}`, as the environment's substitution reads it.
-fn placeholder() -> &'static Regex {
+pub(crate) fn placeholder() -> &'static Regex {
     static PLACEHOLDER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     PLACEHOLDER.get_or_init(|| Regex::new(r"\{\{(.+?)\}\}").expect("a valid regex"))
 }
