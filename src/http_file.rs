@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::models::{Handler, HttpMethod};
+use crate::models::{Handler, HttpMethod, SaveTo};
 
 /// A `.http` file as blocks of its original text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct HttpRequest {
     pub response_handlers: Vec<Handler>,
     /// The pre-request scripts above the request line, in order.
     pub pre_request: Vec<Handler>,
+    /// The first `>>` / `>>!` line after the request.
+    pub save_to: Option<SaveTo>,
 }
 
 /// A block that does not hold a request the app can read.
@@ -356,6 +358,7 @@ fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, 
             let response_handlers =
                 read_scripts(handlers(rest), '>', RequestError::UnclosedHandler)?;
             let pre_request = read_scripts(above, '<', RequestError::UnclosedPreRequest)?;
+            let save_to = read_save(handlers(rest));
             let name = match separator_name {
                 "" => directive_name.unwrap_or_default(),
                 name => name.to_string(),
@@ -363,6 +366,7 @@ fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, 
             Ok(HttpRequest {
                 response_handlers,
                 pre_request,
+                save_to,
                 name,
                 method,
                 url,
@@ -466,6 +470,22 @@ fn read_scripts(
     Ok(scripts)
 }
 
+/// The first `>> path` or `>>! path` line of `text`, the part of a request from its first
+/// `>` line on. JetBrains reads one; a line naming no path saves nothing.
+fn read_save(text: &str) -> Option<SaveTo> {
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix(">>")?;
+        let (overwrite, path) = match rest.strip_prefix('!') {
+            Some(path) => (true, path.trim()),
+            None => (false, rest.trim()),
+        };
+        (!path.is_empty()).then(|| SaveTo {
+            path: path.to_string(),
+            overwrite,
+        })
+    })
+}
+
 /// The script from `first`, the text after `{%`, to the closing `%}`, reading more of
 /// `lines` until one holds it; `unclosed` when none does.
 fn read_script<'a>(
@@ -507,6 +527,7 @@ mod tests {
             url: url.to_string(),
             headers: vec![],
             body: None,
+            save_to: None,
         }
     }
 
@@ -561,6 +582,7 @@ Content-Type: application/json
                     url: "{{host}}/users".into(),
                     headers: vec![("Content-Type".into(), "application/json".into())],
                     body: Some("{\n  \"name\": \"ann\"\n}".into()),
+                    save_to: None,
                 },
             ]
         );
@@ -653,6 +675,28 @@ Content-Type: application/json
             ]
         );
         assert!(got[1].response_handlers.is_empty());
+    }
+
+    #[test]
+    fn the_first_save_line_names_where_the_response_goes() {
+        let save = |path: &str, overwrite| {
+            Some(SaveTo {
+                path: path.into(),
+                overwrite,
+            })
+        };
+        let src = "### A\nGET /a\n\n> {% x %}\n>> ./out/a.json\n>>! ./b.json\n### B\nGET /b\n\n>>! {{dir}}/b.json\n### C\nGET /c\n\n>>\n>  ./c.js\n";
+        let got = requests(src);
+        assert_eq!(got[0].save_to, save("./out/a.json", false));
+        assert_eq!(got[1].save_to, save("{{dir}}/b.json", true));
+        assert_eq!(got[2].save_to, None, "a line naming no path saves nothing");
+        assert_eq!(got[2].response_handlers, [Handler::File("./c.js".into())]);
+        let edited = parse(src).with_request(0, &get("/z")).unwrap();
+        assert_eq!(
+            edited.requests()[0].as_ref().unwrap().save_to,
+            save("./out/a.json", false),
+            "an edited request keeps its save line"
+        );
     }
 
     #[test]
@@ -859,6 +903,7 @@ Content-Type: application/json
                 url,
                 headers,
                 body,
+                save_to: None,
             })
     }
 

@@ -320,6 +320,7 @@ fn sample_workspace() -> Collection {
                     body_type: BodyType::None,
                     content: None,
                 },
+                save_to: None,
             })],
         })],
     }
@@ -438,15 +439,7 @@ impl Shell<'_> {
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
             Io::EditText { .. } | Io::CaptureMouse(_) => Ok(self.terminal_io(io)),
-            Io::WriteFile {
-                path,
-                bytes,
-                replace,
-            } => {
-                // dirs knows the home folder on every platform; Windows sets no HOME.
-                let path = save_response::resolve(&path, dirs::home_dir().as_deref());
-                Ok(write_file(&path, &bytes, replace))
-            }
+            Io::WriteFile { .. } | Io::SaveResponse { .. } => Ok(file_io(io)),
         }
     }
 
@@ -851,9 +844,45 @@ async fn read_then_run(
     (pending, Ok(run_scripts(scripts, seen, globals).await))
 }
 
+/// Writes a response's body to a file: one the user named in the save popup, or the one a
+/// request's `>>` line names.
+fn file_io(io: Io) -> Result<Output, String> {
+    match io {
+        Io::WriteFile {
+            path,
+            bytes,
+            replace,
+        } => {
+            // dirs knows the home folder on every platform; Windows sets no HOME.
+            let path = save_response::resolve(&path, dirs::home_dir().as_deref());
+            write_file(&path, &bytes, replace)
+        }
+        Io::SaveResponse { save, bytes } => save_response(&save, &bytes).map(Output::Text),
+        other => unreachable!("not a file effect: {other:?}"),
+    }
+}
+
+/// Saves `bytes`, a response's body, where `save` says (see [`crate::save_to::target`]),
+/// making any folders it needs: the path written, or why it couldn't be.
+pub fn save_response(save: &crate::models::SaveTo, bytes: &[u8]) -> Result<String, String> {
+    let path = crate::save_to::target(save, |p| std::path::Path::new(p).exists())?;
+    let parent = std::path::Path::new(&path).parent();
+    if let Some(dir) = parent.filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, bytes).map_err(|e| format!("write {path}: {e}"))?;
+    Ok(path)
+}
+
+/// The script in the file at `path`, a path [`crate::request_paths::rebase_request`] left
+/// relative to the working directory. Read on every run, so an edited file runs as it is.
+pub fn read_script_file(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))
+}
+
 /// `request` with each `<@ path` line of its body replaced by that file's text, so its
 /// `{{variables}}` are filled in with the body's; or the file that can't be read. Paths
-/// are as [`body_files::rebase_request`] left them, relative to the working directory.
+/// are as [`crate::request_paths::rebase_request`] left them, relative to the working directory.
 pub fn inline_body_files(request: &ApiRequest) -> Result<ApiRequest, String> {
     let mut request = request.clone();
     if let Some(body) = &request.body.content {
@@ -889,7 +918,9 @@ pub async fn run_scripts(
     seen: prerequest::Seen,
     globals: std::collections::BTreeMap<String, String>,
 ) -> prerequest::Outcome {
-    let work = tokio::task::spawn_blocking(move || prerequest::run_all(&scripts, &seen, &globals));
+    let work = tokio::task::spawn_blocking(move || {
+        prerequest::run_all(&scripts, &read_script_file, &seen, &globals)
+    });
     match tokio::time::timeout(Duration::from_secs(HANDLER_SECONDS), work).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) => prerequest::Outcome::stopped(format!("crashed: {e}")),
@@ -911,8 +942,9 @@ pub async fn run_handlers(
     response: ApiResponse,
     globals: std::collections::BTreeMap<String, String>,
 ) -> HandlerOutcome {
-    let work =
-        tokio::task::spawn_blocking(move || handler::run_all(&handlers, &response, &globals));
+    let work = tokio::task::spawn_blocking(move || {
+        handler::run_all(&handlers, &read_script_file, &response, &globals)
+    });
     match tokio::time::timeout(Duration::from_secs(HANDLER_SECONDS), work).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) => handler::stopped(format!("crashed: {e}")),

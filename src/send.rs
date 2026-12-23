@@ -300,6 +300,8 @@ pub fn json(run: &RequestRun, asked: bool) -> String {
             "body": answer.body,
             "cookie_notes": answer.cookie_notes,
             "logs": answer.handlers.iter().flat_map(|h| &h.logs).collect::<Vec<_>>(),
+            // Version 1 adds this field: where `>>` saved the body (`null` when nothing was).
+            "saved_to": answer.saved.as_ref().and_then(|s| s.as_ref().ok()),
         });
         if let (Value::Object(object), Value::Object(response)) = (&mut object, response) {
             object.extend(response);
@@ -461,7 +463,8 @@ NOPE
         RequestRun {
             file: "a.http".into(),
             name: "login".into(),
-            outcome: Outcome::Answered(Answer {
+            outcome: Outcome::Answered(Box::new(Answer {
+                saved: None,
                 target: "POST http://h/login".into(),
                 status: 201,
                 duration_ms: 7,
@@ -474,7 +477,7 @@ NOPE
                     logs: vec!["hi".into()],
                     error: None,
                 }),
-            }),
+            })),
         }
     }
 
@@ -568,7 +571,27 @@ content-type: application/json
                 "body": "{\"token\":\"t\"}",
                 "cookie_notes": ["x: no domain"],
                 "logs": ["hi"],
+                "saved_to": null,
             })
+        );
+        let mut saved = answered(vec![]);
+        if let Outcome::Answered(answer) = &mut saved.outcome {
+            answer.saved = Some(Ok("out/a-1.json".into()));
+        }
+        let value: Value = serde_json::from_str(&json(&saved, true)).unwrap();
+        assert_eq!(value["saved_to"], "out/a-1.json");
+        if let Outcome::Answered(answer) = &mut saved.outcome {
+            answer.saved = Some(Err("write out/a.json: denied".into()));
+        }
+        let value: Value = serde_json::from_str(&json(&saved, true)).unwrap();
+        assert_eq!(value["saved_to"], Value::Null);
+        assert_eq!(
+            value["error"],
+            "response not saved: write out/a.json: denied"
+        );
+        assert_eq!(
+            text(&saved, false)[1],
+            "    FAIL response not saved: write out/a.json: denied"
         );
     }
 

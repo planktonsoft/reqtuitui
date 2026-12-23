@@ -892,6 +892,7 @@ mod tests {
                 body_type: BodyType::RawJson,
                 content: Some("{}".to_string()),
             },
+            save_to: None,
         };
         let root = Collection {
             id: "root".to_string(),

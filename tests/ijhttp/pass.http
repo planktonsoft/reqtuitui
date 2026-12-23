@@ -56,3 +56,10 @@ Content-Type: application/json
 
 < ./note.json
 --WebAppBoundary--
+
+### script files
+< ./scripts/stamp.js
+GET http://{{host}}/me?stamp={{stamp}}
+
+> ./scripts/check.js
+>> ./saved/me.json

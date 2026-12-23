@@ -9,15 +9,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use crate::body_files;
 use crate::cookies::{CookieJar, unix_now};
+use crate::dynamic;
 use crate::engine::HttpManager;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors::{self, file_error};
 use crate::handler;
 use crate::models::{ApiRequest, ApiResponse, Environment};
 use crate::prerequest;
+use crate::request_paths;
 use crate::run::{self, Answer, Command, Options, Outcome, RequestRun};
+use crate::save_to;
 use crate::shell::{self, Execution};
 use crate::variables;
 use crate::workspace_dir;
@@ -429,15 +431,15 @@ impl State {
             .send(ready, sent.env, execute, sent.responses, scripts.logs)
             .await
         {
-            Ok(answer) => Outcome::Answered(Answer { target, ..answer }),
+            Ok(answer) => Outcome::Answered(Box::new(Answer { target, ..answer })),
             Err(why) => Outcome::Failed(why),
         }
     }
 
     /// Sends `request` and runs its handlers, keeping the response (by request id) in
-    /// `responses`, its cookies in the jar, and the handlers' changes in the globals; or
-    /// why it failed. `logs`, its pre-request scripts' lines, go before the handlers'.
-    /// The answer's `target` is left for the caller.
+    /// `responses`, its cookies in the jar, the handlers' changes in the globals, and its
+    /// body where a `>>` line says; or why it failed. `logs`, its pre-request scripts'
+    /// lines, go before the handlers'. The answer's `target` is left for the caller.
     async fn send(
         &mut self,
         request: ApiRequest,
@@ -447,6 +449,13 @@ impl State {
         logs: Vec<String>,
     ) -> Result<Answer, String> {
         let (id, handlers) = (request.id.clone(), request.response_handlers.clone());
+        // A save path that can't be filled stops the request, as the engine stops one
+        // whose URL can't be.
+        let save_to = request
+            .save_to
+            .as_ref()
+            .map(|save| save_to::filled(save, env, &mut dynamic::Live::now()))
+            .transpose()?;
         let response = match execute(request, env.cloned(), self.jar.clone()).await {
             Ok(response) => response,
             Err(why) => return Err(why),
@@ -464,6 +473,7 @@ impl State {
             body: response.body.clone(),
             cookie_notes,
             handlers: handler::after_logs(logs, handlers),
+            saved: save_to.map(|save| shell::save_response(&save, response.bytes())),
         };
         responses.insert(id, response);
         Ok(answer)
@@ -511,7 +521,7 @@ pub(crate) async fn prepared(
 ) -> Result<(ApiRequest, prerequest::Outcome), String> {
     // Relative to its own file's folder; `run` and the commands built on it name files
     // from the working directory.
-    let request = body_files::rebase_request(request, "");
+    let request = request_paths::rebase_request(request, "");
     // Files are read first, so a missing one stops the request before any script runs;
     // the scripts still see the body as written, `<@` lines included, as in the app.
     let inlined = shell::inline_body_files(&request)?;
@@ -688,6 +698,73 @@ GET http://h/{{g}}
             runs[3].outcome,
             Outcome::NotSent("pre-request script failed: Error: no key (unknown at :1:39)".into())
         );
+    }
+
+    #[tokio::test]
+    async fn script_files_run_and_responses_are_saved_beside_the_requests_file() {
+        let dir =
+            std::env::temp_dir().join(format!("reqtuitui-run-scripts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("js")).unwrap();
+        std::fs::write(
+            dir.join("js/sign.js"),
+            "request.variables.set('who', 'ann')",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("js/check.js"),
+            "client.test('token', () => client.assert(response.body.token === 't-1'))",
+        )
+        .unwrap();
+        std::fs::write(dir.join("taken.txt"), "a file, not a folder").unwrap();
+        let file = format!("{}/api.http", dir.display());
+        let text = "### a\n< ./js/sign.js\nGET http://h/{{who}}\n\n> ./js/check.js\n>> ./out/{{who}}.json\n\n### again\nGET http://h/b\n\n>> ./out/ann.json\n\n### replace\nGET http://h/c\n\n>>! ./out/ann.json\n\n### blocked\nGET http://h/d\n\n>> ./taken.txt/r.json\n\n### gone\nGET http://h/e\n\n> ./js/gone.js\n";
+        let sent = Sent::default();
+        let files = [(file, text.to_string())];
+        let runs = run_files(&files, None, &fake(sent.clone()), &mut vec![])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sent.lock().unwrap()[0].0,
+            "http://h/ann",
+            "the pre-request file ran"
+        );
+        assert_eq!(runs[0].tests().len(), 1, "the handler file ran");
+        let saved = |i: usize| match &runs[i].outcome {
+            Outcome::Answered(answer) => answer.saved.clone(),
+            other => panic!("{other:?}"),
+        };
+        let out = |name: &str| format!("{}/out/{name}", dir.display());
+        assert_eq!(saved(0), Some(Ok(out("ann.json"))));
+        assert_eq!(
+            saved(1),
+            Some(Ok(out("ann-1.json"))),
+            ">> keeps the file there"
+        );
+        assert_eq!(saved(2), Some(Ok(out("ann.json"))), ">>! replaces it");
+        assert_eq!(
+            std::fs::read_to_string(out("ann-1.json")).unwrap(),
+            r#"{"token":"t-1"}"#
+        );
+        let Some(Err(why)) = saved(3) else {
+            panic!("{:?}", saved(3));
+        };
+        assert!(why.starts_with("create "), "{why}");
+        assert!(
+            !runs[3].passed(),
+            "a response that can't be saved fails its request"
+        );
+        assert!(runs[..3].iter().all(RequestRun::passed));
+        let gone = runs[4].problem().unwrap();
+        assert!(
+            // The path is quoted as Debug, which doubles a Windows backslash.
+            gone.starts_with(&format!(
+                "handler error: handler file {:?}: read: ",
+                format!("{}/js/gone.js", dir.display())
+            )),
+            "{gone}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

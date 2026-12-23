@@ -24,12 +24,13 @@ One object per request sent, one per line, in the order sent. The requests sent 
  "tests": [{"name": "authorized", "passed": true, "message": null}],
  "request": "GET {{host}}/me", "status": 200, "duration_ms": 12,
  "headers": [{"name": "content-type", "value": "application/json"}],
- "body": "{\"id\":7}", "cookie_notes": [], "logs": []}
+ "body": "{\"id\":7}", "cookie_notes": [], "logs": [], "saved_to": null}
 ```
 
 - `request` is the method and URL as written, `{{variables}}` unfilled, so it is safe to quote.
 - A request that wasn't answered has its `error` (why) and none of the fields from `request` on.
 - `body` is the body as text; parse it yourself when it is JSON.
+- `saved_to` is the file a `>>` line saved the body to (it may be a new `-N` name), else `null`.
 
 ## `list --json`
 

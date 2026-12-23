@@ -454,6 +454,7 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         headers: crate::headers::merge(request.headers.iter().cloned()),
         response_handlers: request.response_handlers.clone(),
         pre_request: request.pre_request.clone(),
+        save_to: request.save_to.clone(),
         body: RequestBody {
             body_type,
             content: request.body.clone(),
@@ -496,6 +497,7 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
         url: request.url.trim().to_string(),
         headers,
         body,
+        save_to: None,
     })
 }
 
@@ -594,6 +596,7 @@ mod tests {
                 body_type: BodyType::None,
                 content: None,
             },
+            save_to: None,
         }
     }
 

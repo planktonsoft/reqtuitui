@@ -187,6 +187,9 @@ pub fn fill_request(
     if let Some(body) = &req.body.content {
         req.body.content = Some(fill(body)?);
     }
+    if let Some(save) = &mut req.save_to {
+        save.path = fill(&save.path)?;
+    }
     Ok(req)
 }
 
@@ -356,6 +359,7 @@ mod tests {
                 body_type: crate::models::BodyType::None,
                 content: None,
             },
+            save_to: None,
         }
     }
 

@@ -96,6 +96,7 @@ mod tests {
                 body_type,
                 content: content.map(String::from),
             },
+            save_to: None,
         }
     }
 

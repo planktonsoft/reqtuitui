@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use crate::models::ApiRequest;
+use crate::request_paths;
 
 /// What a body line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,28 +56,6 @@ pub fn has_filled(body: &str) -> bool {
     lines(body).any(|l| matches!(line(l), Line::Filled(_)))
 }
 
-/// The folder a request's relative file paths start from: the folder of the file in its id
-/// (`file#place`), under `root`; `root` itself for a request read from no file.
-pub fn dir_of(id: &str, root: &str) -> String {
-    let dir = id
-        .rsplit_once('#')
-        .and_then(|(file, _)| file.rfind(['/', '\\']).map(|end| &file[..end]))
-        .unwrap_or("");
-    join(root, dir)
-}
-
-/// `path` under `dir`, joined with `/` (which Windows reads too); `path` as is when it is
-/// absolute or `dir` is empty. A leading `./` goes, so the path reads as a person writes it.
-fn join(dir: &str, path: &str) -> String {
-    let path = path.strip_prefix("./").unwrap_or(path);
-    let absolute = path.starts_with(['/', '\\']) || std::path::Path::new(path).is_absolute();
-    match (path.is_empty(), dir.is_empty() || absolute) {
-        (true, _) => dir.to_string(),
-        (false, true) => path.to_string(),
-        (false, false) => format!("{}/{path}", dir.trim_end_matches(['/', '\\'])),
-    }
-}
-
 /// `body` with each relative file path made relative to the working directory instead of
 /// to `dir`, its file's folder, so whatever reads it later (the engine, a pasted curl
 /// command) finds the same file. Text lines are untouched.
@@ -85,19 +63,11 @@ pub fn rebased(body: &str, dir: &str) -> String {
     lines(body)
         .map(|text| match line(text) {
             Line::Text(_) => text.to_string(),
-            Line::Raw(path) => format!("< {}", join(dir, path)),
-            Line::Filled(path) => format!("<@ {}", join(dir, path)),
+            Line::Raw(path) => format!("< {}", request_paths::join(dir, path)),
+            Line::Filled(path) => format!("<@ {}", request_paths::join(dir, path)),
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// `request` with its body's relative file paths made relative to the working directory,
-/// from the folder of its own file under `root` (see [`dir_of`] and [`rebased`]).
-pub fn rebase_request(mut request: ApiRequest, root: &str) -> ApiRequest {
-    let dir = dir_of(&request.id, root);
-    request.body.content = request.body.content.map(|body| rebased(&body, &dir));
-    request
 }
 
 /// A file a body names could not be read.
@@ -301,12 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_start_from_the_folder_of_the_requests_file() {
-        assert_eq!(dir_of("api/users.http#2", "http"), "http/api");
-        assert_eq!(dir_of("users.http#0", "http"), "http");
-        assert_eq!(dir_of("api\\users.http#0", ""), "api");
-        assert_eq!(dir_of("a/b/c.http#1", ""), "a/b");
-        assert_eq!(dir_of("new-request-7", "http"), "http");
+    fn body_paths_start_from_the_folder_of_the_requests_file() {
         let body = "{\n< ./photo.jpg\n<@ order.json\n< /abs/x\n}";
         assert_eq!(
             rebased(body, "http/api"),

@@ -235,6 +235,7 @@ fn undefined(request: &ApiRequest, env: Option<&Environment>) -> Option<String> 
                 .flat_map(|(name, value)| [name.as_str(), value.as_str()]),
         )
         .chain(body)
+        .chain(request.save_to.as_ref().map(|save| save.path.as_str()))
         .find_map(|text| {
             let filled = parser.parse_string(text, env);
             // The engine fills auth tokens, and dynamic variables are drawn as the request
@@ -287,7 +288,8 @@ pub enum Outcome {
     NotSent(String),
     /// The request was sent and failed: no connection, a bad certificate, ...
     Failed(String),
-    Answered(Answer),
+    // Boxed: an answer is many times the size of the other outcomes.
+    Answered(Box<Answer>),
 }
 
 /// A response to a request, with what its handlers made of it.
@@ -303,6 +305,8 @@ pub struct Answer {
     pub cookie_notes: Vec<String>,
     /// What the response handlers did, if the request has any.
     pub handlers: Option<HandlerOutcome>,
+    /// Where a `>>` line saved the body, or why it couldn't; `None` without one.
+    pub saved: Option<Result<String, String>>,
 }
 
 impl RequestRun {
@@ -320,16 +324,18 @@ impl RequestRun {
                 .handlers
                 .as_ref()
                 .and_then(|h| h.error.as_ref())
-                .map(|e| format!("handler error: {}", first_line(e))),
+                .map(|e| format!("handler error: {}", first_line(e)))
+                .or_else(|| match &answer.saved {
+                    Some(Err(why)) => Some(format!("response not saved: {why}")),
+                    _ => None,
+                }),
         }
     }
 
     /// The results of the tests its response handlers ran; none when it wasn't answered.
     pub(crate) fn tests(&self) -> &[crate::handler::TestResult] {
         match &self.outcome {
-            Outcome::Answered(Answer {
-                handlers: Some(h), ..
-            }) => &h.tests,
+            Outcome::Answered(answer) => answer.handlers.as_ref().map_or(&[], |h| &h.tests),
             _ => &[],
         }
     }
@@ -382,6 +388,10 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .as_ref()
         .and_then(|h| h.error.as_ref())
         .map(|e| format!("    FAIL handler error: {}", first_line(e)));
+    let saved = answer.saved.as_ref().map(|saved| match saved {
+        Ok(path) => format!("    note response saved to {path}"),
+        Err(why) => format!("    FAIL response not saved: {why}"),
+    });
     let cookies = answer
         .cookie_notes
         .iter()
@@ -394,6 +404,7 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
     std::iter::once(head)
         .chain(tests)
         .chain(error)
+        .chain(saved)
         .chain(cookies)
         .chain(logs)
         .collect()
@@ -767,7 +778,8 @@ mod tests {
         RequestRun {
             file: "api.http".into(),
             name: name.into(),
-            outcome: Outcome::Answered(Answer {
+            outcome: Outcome::Answered(Box::new(Answer {
+                saved: None,
                 target: "GET http://h/x".into(),
                 status: 200,
                 duration_ms: 12,
@@ -780,7 +792,7 @@ mod tests {
                     logs: vec!["hi".into()],
                     error: error.map(Into::into),
                 }),
-            }),
+            })),
         }
     }
 
@@ -825,14 +837,14 @@ mod tests {
         assert_eq!(exit_code(&mixed()[..1]), 0);
         assert_eq!(exit_code(&[]), 0);
         let no_handlers = RequestRun {
-            outcome: Outcome::Answered(Answer {
+            outcome: Outcome::Answered(Box::new(Answer {
                 handlers: None,
                 status: 500,
                 ..match answered("x", vec![], None).outcome {
-                    Outcome::Answered(a) => a,
+                    Outcome::Answered(a) => *a,
                     _ => unreachable!(),
                 }
-            }),
+            })),
             ..answered("x", vec![], None)
         };
         assert!(no_handlers.passed(), "a status alone fails nothing");

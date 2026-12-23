@@ -15,7 +15,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Agents in the loop:** A coding agent can send requests through your open window with `reqtuitui remote`, or with `reqtuitui mcp`'s tools, while you watch. See [Letting an agent drive the open window](#letting-an-agent-drive-the-open-window).
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
 - **Files and uploads:** Send a body from a file, or upload files as `multipart/form-data`. See [Bodies from files and uploads](#bodies-from-files-and-uploads).
-- **Chained requests:** Capture values from one response for the next, and check responses with tests that show pass or fail. See [Chaining requests](#chaining-requests).
+- **Chained requests:** Capture values from one response for the next, check responses with tests that show pass or fail, keep scripts in their own files, and save responses with `>>`. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
 
 ## Installation
@@ -346,7 +346,23 @@ X-Signature: {{sig}}
 - They run on every send: from the app, `Y` (the filled curl copy), `run`, `send`, `mcp`, `export`, and each send of a `load`. Their `client.log` lines show with the response, ahead of the handlers' lines.
 - A script that throws, has a syntax error or runs past the limits stops its request: it is not sent (or copied), the status line or the run says why, and what the script set is dropped.
 
-Not supported yet: scripts in a separate file (`> ./script.js`, `< ./script.js`, reported as an error when sent), and saving a response to a file (`>> file`, which is skipped). Globals are not kept after reqtuitui closes.
+**Script files and saved responses** (JetBrains): a script can live in a file of its own, and a response can be saved to a file:
+
+```http
+### orders
+< ./scripts/sign.js
+POST {{host}}/orders
+
+> ./scripts/check.js
+>> ./out/order-{{id}}.json
+```
+
+- `< ./sign.js` above the request line runs that file as a pre-request script, and `> ./check.js` after the request runs it as a response handler, exactly as if its text stood in `{% %}`. They run in the order written, mixed with inline scripts. Each file is read on every send, so an edited file runs as it now is. A file that can't be read stops its request, as a script that throws does; for a handler, it is a handler error.
+- `>> ./out/order.json` saves the response's body, as received, to that file. A file already there is kept, and the body goes to a new file beside it with a number added (`order-1.json`, `order-2.json`, ...); `>>! ./out/order.json` replaces it. Missing folders are made. Only the first `>>` line counts. Globals, request variables, the environment and dynamic variables (`{{$timestamp}}`) fill `{{variables}}` in the path; one that can't be filled stops the request before it is sent.
+- Responses are saved from the app (the response pane and the status line say where), `run` and `send` (a `note response saved to` line, and `saved_to` in `--json`), and `mcp`. `load` doesn't save, and `export` and the curl copies leave `>>` out. A response that can't be saved fails its request in `run` and `send`, and the app says why in the same places; the response still shows.
+- Relative paths start from the folder of the request's `.http` file, as for [body files](#bodies-from-files-and-uploads).
+
+Globals are not kept after reqtuitui closes.
 
 ### Dynamic variables
 
@@ -438,7 +454,7 @@ api/login.http
 - Results go to stdout, problems that stop the run to stderr. The exit status is 0 when every request passed, 1 when any request or test failed, and 2 when the run could not start (bad arguments, a file that can't be read, an unknown environment).
 - URLs print as written in the file, so tokens filled into them stay out of CI logs.
 
-Not supported yet in a run, as in the TUI: scripts in a separate file. [Pre-request scripts](#chaining-requests) run before each request and [dynamic variables](#dynamic-variables) get fresh values for each request. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
+[Script files and `>>` saves](#chaining-requests) work in a run as in the app. [Pre-request scripts](#chaining-requests) run before each request and [dynamic variables](#dynamic-variables) get fresh values for each request. CI checks that the files in `tests/ijhttp` send the same requests and pass or fail the same under `reqtuitui run` and JetBrains' `ijhttp`. `ijhttp` does not fill in request variables (`{{login.response...}}`, from REST Client): it sends them as text, so files meant for both should capture values with `client.global.set` instead.
 
 ### Sending one request from the command line
 
@@ -458,10 +474,10 @@ With `--json`, every request sent prints one JSON object on its own line, as it 
 {"version":1,"file":"api/users.http","name":"me","asked":true,"passed":true,"error":null,
  "tests":[{"name":"authorized","passed":true,"message":null}],"request":"GET {{base}}/me",
  "status":200,"duration_ms":12,"headers":[{"name":"content-type","value":"application/json"}],
- "body":"{\"id\":7}","cookie_notes":[],"logs":[]}
+ "body":"{\"id\":7}","cookie_notes":[],"logs":[],"saved_to":null}
 ```
 
-(shown wrapped). `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
+(shown wrapped). `saved_to` is where a `>>` line saved the body, else `null`. `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
 
 ### Listing requests and environments
 
