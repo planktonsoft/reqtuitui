@@ -1,15 +1,15 @@
 //! In-place variables: `@name = value` lines in a `.http` file, as JetBrains HTTP Client
 //! reads them.
 //!
-//! The rule: a line sets `name` for the requests below it in its file, until a later line
-//! sets it again. Its value fills `{{name}}` after the request variables a pre-request
-//! script sets and the globals, and before the environment; it may itself use `{{other}}`
-//! names, filled as the request's own text is.
+//! The rule: a line sets `name` for every request in its file, above or below it; of two
+//! lines for one name, the later wins. Its value fills `{{name}}` after the request
+//! variables a pre-request script sets, and before the globals and the environment; it may
+//! itself use `{{other}}` names.
 
 use std::collections::BTreeMap;
 
-/// The in-place variables in force for one request: each name once, with the value of the
-/// last line above the request that sets it, in the order the names first appear.
+/// A file's in-place variables: each name once, with the value of the last line that sets
+/// it, in the order the names first appear.
 pub type InPlace = Vec<(String, String)>;
 
 /// The `name` and `value` an `@name = value` line sets; none for any other line. The name
@@ -33,20 +33,26 @@ pub fn set<'a>(mut in_force: InPlace, lines: impl IntoIterator<Item = &'a str>) 
     in_force
 }
 
-/// The names that fill a request's `{{name}}`s ahead of the environment: `names` (the
-/// globals and the request variables its scripts set) over its `in_place` variables. Each
-/// in-place value is filled first from `names` and the in-place variables above it, so
-/// `@base = {{host}}/api` takes `host` from either; a name neither sets stays for the
-/// environment.
-pub fn under(names: &BTreeMap<String, String>, in_place: &InPlace) -> BTreeMap<String, String> {
+/// The names that fill a request's `{{name}}`s ahead of the environment, as JetBrains
+/// orders them: its `request` variables (set by its pre-request scripts), then its file's
+/// `in_place` variables, then the `globals`. Each in-place value is filled first from the
+/// in-place variables before it, then the globals, so `@base = {{host}}/api` takes `host`
+/// from either; a name neither sets stays for the environment.
+pub fn names(
+    globals: &BTreeMap<String, String>,
+    in_place: &InPlace,
+    request: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut names = globals.clone();
     let mut filled: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in in_place {
-        let known = |inner: &str| names.get(inner).or_else(|| filled.get(inner)).cloned();
+        let known = |inner: &str| filled.get(inner).or_else(|| globals.get(inner)).cloned();
         let value = fill(value, known);
         filled.insert(name.clone(), value);
     }
-    filled.extend(names.clone());
-    filled
+    names.extend(filled);
+    names.extend(request.clone());
+    names
 }
 
 /// `text` with each `{{name}}` that `known` gives a value for filled in.
@@ -113,37 +119,47 @@ mod tests {
     }
 
     #[test]
-    fn globals_and_script_variables_win_and_values_use_other_names() {
+    fn request_variables_win_then_in_place_then_globals_and_values_use_other_names() {
         let in_place = pairs(&[
             ("host", "file-host"),
             ("base", "{{host}}/api"),
             ("token", "{{ secret }}"),
             ("id", "{{$uuid}}"),
             ("user", "file-user"),
+            ("sig", "file-sig"),
         ]);
-        let names = map(&[("user", "global-user"), ("secret", "s")]);
+        let globals = map(&[
+            ("user", "global-user"),
+            ("host", "global-host"),
+            ("secret", "s"),
+        ]);
+        let request = map(&[("sig", "script-sig")]);
         assert_eq!(
-            under(&names, &in_place),
+            names(&globals, &in_place, &request),
             map(&[
                 ("host", "file-host"),
                 ("base", "file-host/api"),
                 ("token", "s"),
                 ("id", "{{$uuid}}"),
-                ("user", "global-user"),
+                ("user", "file-user"),
                 ("secret", "s"),
+                ("sig", "script-sig"),
             ])
         );
     }
 
     #[test]
-    fn a_value_takes_a_global_over_an_in_place_name_and_only_names_set_above_it() {
+    fn a_value_takes_an_earlier_in_place_name_over_a_global_and_no_later_one() {
         let in_place = pairs(&[
             ("base", "{{host}}/{{later}}"),
             ("host", "file"),
             ("later", "x"),
+            ("again", "{{host}}"),
         ]);
-        let names = map(&[("host", "global")]);
-        assert_eq!(under(&names, &in_place)["base"], "global/{{later}}");
+        let globals = map(&[("host", "global")]);
+        let names = names(&globals, &in_place, &BTreeMap::new());
+        assert_eq!(names["base"], "global/{{later}}");
+        assert_eq!(names["again"], "file");
     }
 
     #[test]
@@ -153,16 +169,23 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever the names, every one set ahead of the environment keeps its value.
+        /// Request variables always keep their value, every name set anywhere is there,
+        /// and a global keeps its value unless the file sets its name.
         #[test]
-        fn names_always_win_over_in_place_variables(
-            names in proptest::collection::btree_map("[a-c]", "[a-z]{0,4}", 0..3),
-            in_place in proptest::collection::vec(("[a-c]", "[a-z{}]{0,6}"), 0..4),
+        fn request_variables_win_and_globals_fill_what_the_file_leaves(
+            globals in proptest::collection::btree_map("[a-d]", "[a-z]{0,4}", 0..3),
+            request in proptest::collection::btree_map("[a-d]", "[a-z]{0,4}", 0..3),
+            lines in proptest::collection::vec(("[a-d]", "[a-z{}]{0,6}"), 0..4),
         ) {
-            let in_place = set(vec![], in_place.iter().map(|(n, v)| format!("@{n} = {v}")).collect::<Vec<_>>().iter().map(String::as_str));
-            let layered = under(&names, &in_place);
-            for (name, value) in &names {
+            let lines: Vec<String> = lines.iter().map(|(n, v)| format!("@{n} = {v}")).collect();
+            let in_place = set(vec![], lines.iter().map(String::as_str));
+            let layered = names(&globals, &in_place, &request);
+            for (name, value) in &request {
                 prop_assert_eq!(&layered[name], value);
+            }
+            for (name, value) in &globals {
+                let set_in_file = in_place.iter().any(|(n, _)| n == name);
+                prop_assert!(set_in_file || request.contains_key(name) || &layered[name] == value);
             }
             for (name, _) in &in_place {
                 prop_assert!(layered.contains_key(name));

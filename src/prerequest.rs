@@ -141,13 +141,17 @@ impl Outcome {
         }
     }
 
-    /// The names that fill the request's `{{name}}`s ahead of the environment: `globals`
-    /// after the scripts' changes, overridden by the request variables they set.
-    pub fn names(&self, globals: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        let mut names = globals.clone();
-        handler::apply(&mut names, &self.changes);
-        names.extend(self.variables.clone());
-        names
+    /// The names that fill the request's `{{name}}`s ahead of the environment: the request
+    /// variables the scripts set, over its file's `in_place` variables, over `globals` after
+    /// the scripts' changes.
+    pub fn names(
+        &self,
+        globals: &BTreeMap<String, String>,
+        in_place: &crate::in_place::InPlace,
+    ) -> BTreeMap<String, String> {
+        let mut globals = globals.clone();
+        handler::apply(&mut globals, &self.changes);
+        crate::in_place::names(&globals, in_place, &self.variables)
     }
 }
 
@@ -473,7 +477,7 @@ mod tests {
         );
         let before = globals(&[("a", "old"), ("b", "old"), ("c", "kept")]);
         assert_eq!(
-            outcome.names(&before),
+            outcome.names(&before, &vec![]),
             globals(&[("a", "script"), ("b", "set"), ("c", "kept")])
         );
     }
@@ -584,7 +588,7 @@ mod tests {
             before in prop::collection::btree_map("[a-e]", "[a-z]{0,3}", 0..5),
         ) {
             let outcome = Outcome { variables: vars.clone(), ..Outcome::stopped(String::new()) };
-            let names = outcome.names(&before);
+            let names = outcome.names(&before, &vec![]);
             for (k, v) in &vars {
                 prop_assert_eq!(names.get(k), Some(v));
             }

@@ -628,6 +628,7 @@ X-Sig: {{sig}}
 GET {{base}}/a?t={{token}}
 
 ### b
+# The file's last line for a name sets it for every request.
 @ver = {{env_ver}}
 GET {{ver}}/b
 ";
@@ -643,7 +644,7 @@ GET {{ver}}/b
         assert_eq!(
             needs,
             [
-                vec!["host".to_string(), "token".into()],
+                vec!["env_ver".to_string(), "host".into(), "token".into()],
                 vec!["env_ver".to_string()]
             ]
         );

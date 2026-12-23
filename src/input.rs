@@ -1905,8 +1905,9 @@ fn pending(app: &App, req: ApiRequest, purpose: Purpose) -> Pending {
 fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
     let body = pending.request.body.content.as_deref();
     if pending.request.pre_request.is_empty() && !body.is_some_and(body_files::has_filled) {
-        let globals = app.globals.clone();
-        return proceed(app, pending, &globals);
+        let none = BTreeMap::new();
+        let names = crate::in_place::names(&app.globals, &pending.request.in_place, &none);
+        return proceed(app, pending, &names);
     }
     let requests = variables::file_requests(&app.root_collection, &pending.request.id);
     let response_of =
@@ -1938,7 +1939,7 @@ fn pre_request_ran(
             return vec![];
         }
     };
-    let names = outcome.names(&app.globals);
+    let names = outcome.names(&app.globals, &pending.request.in_place);
     handler::apply(&mut app.globals, &outcome.changes);
     if pending.purpose == Purpose::Send && !outcome.logs.is_empty() {
         app.pre_request_logs
@@ -1955,8 +1956,8 @@ fn refused(purpose: Purpose) -> &'static str {
     }
 }
 
-/// Sends or copies `pending`'s request with `names` (the globals, and the request
-/// variables its scripts set), then its in-place variables, and request variables filled in, its own cookies in one
+/// Sends or copies `pending`'s request with `names` (the request variables its scripts set,
+/// its file's in-place variables and the globals) and request variables filled in, its own cookies in one
 /// `Cookie` header; or says why it can't be.
 fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) -> Option<Effect> {
     let Pending {
@@ -1964,8 +1965,7 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
         env,
         purpose,
     } = pending;
-    let names = crate::in_place::under(names, &request.in_place);
-    let mut req = with_variables(app, *request, &names)
+    let mut req = with_variables(app, *request, names)
         .map_err(|e| set_status(app, format!("{} {e}", refused(purpose))))
         .ok()?;
     req.headers = with_one_cookie_header(req.headers);
@@ -4283,7 +4283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_send_fills_in_place_variables_after_the_globals() {
+    fn a_send_fills_in_place_variables_ahead_of_the_globals() {
         let mut app = app();
         if let CollectionItem::Request(r1) = &mut app.root_collection.items[0] {
             r1.in_place = vec![
@@ -4296,7 +4296,7 @@ mod tests {
         let Io::SendRequest(req, _) = only(step(&mut app, key(KeyCode::F(5)))).io else {
             panic!("expected SendRequest");
         };
-        assert_eq!(req.url, "http://file/global/{{env}}");
+        assert_eq!(req.url, "http://file/file/{{env}}");
     }
 
     #[test]

@@ -16,7 +16,6 @@ use crate::engine::HttpManager;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors::{self, file_error};
 use crate::handler;
-use crate::in_place;
 use crate::models::{ApiRequest, ApiResponse, Environment, HttpMethod};
 use crate::prerequest;
 use crate::request_paths;
@@ -547,7 +546,7 @@ pub(crate) async fn prepared(
     let scripts = shell::run_pre_request(&request, globals, response_of, env)
         .await
         .checked()?;
-    let names = in_place::under(&scripts.names(globals), &inlined.in_place);
+    let names = scripts.names(globals, &inlined.in_place);
     let ready = run::prepare(inlined, &names, response_of, env)?;
     Ok((ready, scripts))
 }
@@ -709,7 +708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_place_variables_fill_after_globals_and_before_the_environment() {
+    async fn in_place_variables_fill_after_request_variables_and_before_globals() {
         let sent = Sent::default();
         let files = [(
             "a.http".to_string(),
@@ -726,6 +725,10 @@ GET {{path}}?env={{only_env}}
 ### then
 @host = http://later
 GET {{path}}
+
+### scripted
+< {% request.variables.set('who', 'script') %}
+GET {{host}}/{{who}}
 "
             .to_string(),
         )];
@@ -755,8 +758,13 @@ GET {{path}}
             .collect();
         assert_eq!(
             urls,
-            ["http://file/file?env={{only_env}}", "http://later/global"],
-            "the fake gets the request before the engine fills the environment"
+            [
+                "http://later/file?env={{only_env}}",
+                "http://later/file",
+                "http://later/script"
+            ],
+            "a line applies to the whole file, the later one winning; the fake gets the \
+             request before the engine fills the environment"
         );
     }
 

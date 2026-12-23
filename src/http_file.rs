@@ -147,25 +147,16 @@ impl HttpFile {
         std::iter::once(preamble).chain(blocks).flatten().collect()
     }
 
-    /// The in-place variables in force for each request, in the order
-    /// [`HttpFile::requests`] gives them: those the `@name = value` lines above it set,
-    /// from the top of the file. Lines inside a request (its body) set nothing.
-    pub fn in_place(&self) -> Vec<crate::in_place::InPlace> {
+    /// The file's in-place variables: what the `@name = value` lines outside its requests'
+    /// bodies set, from the top down. JetBrains applies them to every request in the file.
+    pub fn in_place(&self) -> crate::in_place::InPlace {
         let texts = std::iter::once(&self.preamble).chain(self.blocks.iter().map(|b| &b.text));
-        let mut in_force = vec![];
-        let mut each = vec![];
-        for text in texts {
-            let (above, holds_request) = match lead(text) {
-                Lead::Request { line, .. } => (&text[..line], true),
-                Lead::Unclosed { at } => (&text[..at], true),
-                Lead::Nothing => (text.as_str(), false),
-            };
-            in_force = crate::in_place::set(in_force, above.lines());
-            if holds_request {
-                each.push(in_force.clone());
-            }
-        }
-        each
+        let heads = texts.map(|text| match lead(text) {
+            Lead::Request { line, .. } => &text[..line],
+            Lead::Unclosed { at } => &text[..at],
+            Lead::Nothing => text.as_str(),
+        });
+        crate::in_place::set(vec![], heads.flat_map(str::lines))
     }
 
     /// The file with request number `index` (as [`HttpFile::requests`] counts) replaced by
@@ -961,17 +952,19 @@ Content-Type: application/json
             })
     }
 
-    fn in_place_of(src: &str) -> Vec<Vec<(&'static str, &'static str)>> {
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-        parse(src)
-            .in_place()
-            .into_iter()
-            .map(|vars| vars.into_iter().map(|(n, v)| (leak(n), leak(v))).collect())
+    fn in_place_of(src: &str) -> Vec<(String, String)> {
+        parse(src).in_place()
+    }
+
+    fn vars(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect()
     }
 
     #[test]
-    fn a_variable_line_sets_its_name_for_the_requests_below_it() {
+    fn the_variable_lines_outside_bodies_set_the_files_variables() {
         let src = "\
 @host = a
 GET {{host}}/0
@@ -988,34 +981,23 @@ GET /1
 < {% request.variables.set('x', 1) %}
 GET /2
 ";
-        assert_eq!(
-            in_place_of(src),
-            [
-                vec![("host", "a")],
-                vec![("host", "a"), ("n", "1")],
-                vec![("host", "b"), ("n", "1")],
-            ]
-        );
-        assert_eq!(in_place_of(src).len(), parse(src).requests().len());
+        assert_eq!(in_place_of(src), vars(&[("host", "b"), ("n", "1")]));
     }
 
     #[test]
-    fn a_broken_request_still_has_its_variables() {
-        let src = "@a = 1\n### bad\nTRACE /x\n### open\n@b = 2\n< {% never closed\n";
+    fn a_broken_request_still_sets_its_variables() {
+        let src = "@a = 1\n### bad\nTRACE /x\n### open\n@b = 2\n< {% never closed\n@c = 3\n";
         let file = parse(src);
         assert!(file.requests().iter().all(Result::is_err));
-        assert_eq!(
-            in_place_of(src),
-            [vec![("a", "1")], vec![("a", "1"), ("b", "2")]]
-        );
+        assert_eq!(in_place_of(src), vars(&[("a", "1"), ("b", "2")]));
     }
 
     proptest! {
-        /// Each request the file reads has its in-place variables, in the same order.
+        /// Adding a request leaves the file's in-place variables as they were.
         #[test]
-        fn every_request_has_its_in_place_variables(src in file_text()) {
+        fn a_new_request_keeps_the_files_variables(src in file_text(), r in request()) {
             let file = parse(&src);
-            prop_assert_eq!(file.in_place().len(), file.requests().len());
+            prop_assert_eq!(file.with_new_request(&r).in_place(), file.in_place());
         }
 
         /// Lossless: any text prints back as the same bytes.

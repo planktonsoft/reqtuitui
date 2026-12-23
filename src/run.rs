@@ -196,12 +196,11 @@ pub fn requests(file: &str, text: &str) -> Vec<(String, Result<ApiRequest, Strin
     file_text
         .requests()
         .into_iter()
-        .zip(in_place)
         .enumerate()
-        .map(|(i, (request, in_place))| match request {
+        .map(|(i, request)| match request {
             Ok(request) => {
                 let request = ApiRequest {
-                    in_place,
+                    in_place: in_place.clone(),
                     ..workspace::to_api(&request, format!("{file}#{i}"))
                 };
                 (request.name.clone(), Ok(request))

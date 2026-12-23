@@ -94,8 +94,8 @@ pub struct ApiRequest {
     /// Boxed: most requests have none, and the tree holds requests by value.
     #[serde(default)]
     pub directives: Box<crate::directives::Directives>,
-    /// The `@name = value` lines above it in its file, which fill its `{{name}}`s after
-    /// the globals and before the environment. The file keeps them; saving writes none.
+    /// Its file's `@name = value` lines, which fill its `{{name}}`s after its request
+    /// variables and before the globals. The file keeps them; saving writes none.
     #[serde(default)]
     pub in_place: crate::in_place::InPlace,
     // No `deny_unknown_fields`: requests saved by older versions still carry

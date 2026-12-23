@@ -178,14 +178,14 @@ fn requests_of(
         return vec![];
     };
     let mut items = Vec::new();
-    let requests = file.requests().into_iter().zip(file.in_place());
-    for (n, (request, in_place)) in requests.enumerate() {
+    let in_place = file.in_place();
+    for (n, request) in file.requests().into_iter().enumerate() {
         match request {
             Ok(request) => {
                 let id = format!("{path}#{n}");
                 snapshot.requests.insert(id.clone(), (path.to_string(), n));
                 let request = ApiRequest {
-                    in_place,
+                    in_place: in_place.clone(),
                     ..to_api(&request, id)
                 };
                 items.push(CollectionItem::Request(request));
