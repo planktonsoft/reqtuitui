@@ -109,14 +109,15 @@ GRAPHQL http://{{host}}/graphql
 ### in-place variables
 # An @ line applies to every request in its file, above it too (`early`, used by
 # "signed"). It fills ahead of a global (`seen`) and the environment (`place`), and behind a request
-# variable (`mine`); a value can use other names (`query`).
+# variable (`mine`); a value can use other names (`where`). Values hold no `=` or `&`:
+# ijhttp percent-encodes those when a value lands in the query.
 @seen = in-place
 @place = file
 @mine = in-place
 @early = from-below
-@query = place={{place}}
+@where = {{place}}-side
 < {%
     client.global.set("seen", "global");
     request.variables.set("mine", "script");
 %}
-GET http://{{host}}/me?seen={{seen}}&mine={{mine}}&{{query}}
+GET http://{{host}}/me?seen={{seen}}&mine={{mine}}&place={{place}}&where={{where}}
