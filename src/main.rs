@@ -23,6 +23,7 @@ mod history_store;
 mod http_file;
 mod import_cli;
 mod importer;
+mod in_place;
 mod input;
 mod json_filter;
 mod json_tree;

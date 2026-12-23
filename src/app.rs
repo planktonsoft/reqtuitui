@@ -736,6 +736,7 @@ mod tests {
 
     fn sample_request(id: &str, name: &str) -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
             url: "https://example.com".to_string(),

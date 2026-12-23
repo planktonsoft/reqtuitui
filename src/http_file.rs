@@ -147,6 +147,18 @@ impl HttpFile {
         std::iter::once(preamble).chain(blocks).flatten().collect()
     }
 
+    /// The file's in-place variables: what the `@name = value` lines outside its requests'
+    /// bodies set, from the top down. JetBrains applies them to every request in the file.
+    pub fn in_place(&self) -> crate::in_place::InPlace {
+        let texts = std::iter::once(&self.preamble).chain(self.blocks.iter().map(|b| &b.text));
+        let heads = texts.map(|text| match lead(text) {
+            Lead::Request { line, .. } => &text[..line],
+            Lead::Unclosed { at } => &text[..at],
+            Lead::Nothing => text.as_str(),
+        });
+        crate::in_place::set(vec![], heads.flat_map(str::lines))
+    }
+
     /// The file with request number `index` (as [`HttpFile::requests`] counts) replaced by
     /// `request`: its request lines are rewritten, and the comments and directives above
     /// them and the response handlers after them stay. Every other block keeps its text.
@@ -940,7 +952,54 @@ Content-Type: application/json
             })
     }
 
+    fn in_place_of(src: &str) -> Vec<(String, String)> {
+        parse(src).in_place()
+    }
+
+    fn vars(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_variable_lines_outside_bodies_set_the_files_variables() {
+        let src = "\
+@host = a
+GET {{host}}/0
+
+### one
+@n = 1
+GET /1
+
+@inside = body
+### variables only
+@host = b
+
+### two
+< {% request.variables.set('x', 1) %}
+GET /2
+";
+        assert_eq!(in_place_of(src), vars(&[("host", "b"), ("n", "1")]));
+    }
+
+    #[test]
+    fn a_broken_request_still_sets_its_variables() {
+        let src = "@a = 1\n### bad\nTRACE /x\n### open\n@b = 2\n< {% never closed\n@c = 3\n";
+        let file = parse(src);
+        assert!(file.requests().iter().all(Result::is_err));
+        assert_eq!(in_place_of(src), vars(&[("a", "1"), ("b", "2")]));
+    }
+
     proptest! {
+        /// Adding a request leaves the file's in-place variables as they were.
+        #[test]
+        fn a_new_request_keeps_the_files_variables(src in file_text(), r in request()) {
+            let file = parse(&src);
+            prop_assert_eq!(file.with_new_request(&r).in_place(), file.in_place());
+        }
+
         /// Lossless: any text prints back as the same bytes.
         #[test]
         fn printing_a_parsed_file_gives_back_its_text(src in file_text()) {

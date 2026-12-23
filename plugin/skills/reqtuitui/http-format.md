@@ -24,7 +24,7 @@ GET {{host}}/users
 
 ## Variables
 
-`{{name}}` is filled from, in order: a global a handler set (`client.global.set`), then the environment chosen with `--env`. A `{{name}}` nothing fills stops that request in `run`, `send`, `load` and `export`.
+`{{name}}` is filled from, in order: a request variable a pre-request script set (`request.variables.set`), an in-place variable (an `@name = value` line anywhere in the file outside a body; the later of two lines for a name wins, but set each name once as `ijhttp` was seen leaving a name set twice empty; its value may use other `{{names}}`), a global a handler set (`client.global.set`), then the environment chosen with `--env`. A `{{name}}` nothing fills stops that request in `run`, `send`, `load` and `export`.
 
 Each env file maps an environment's name to its variables. A variable in both files takes the private value:
 

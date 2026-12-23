@@ -1384,6 +1384,7 @@ fn save_selected(app: &mut App) -> Vec<Effect> {
 fn new_request(app: &mut App) -> Vec<Effect> {
     let id = Uuid::new_v4().to_string();
     app.add_new_request(ApiRequest {
+        in_place: Default::default(),
         id: id.clone(),
         name: "New Request".to_string(),
         url: "http://".to_string(),
@@ -1904,14 +1905,16 @@ fn pending(app: &App, req: ApiRequest, purpose: Purpose) -> Pending {
 fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
     let body = pending.request.body.content.as_deref();
     if pending.request.pre_request.is_empty() && !body.is_some_and(body_files::has_filled) {
-        let globals = app.globals.clone();
-        return proceed(app, pending, &globals);
+        let none = BTreeMap::new();
+        let names = crate::in_place::names(&app.globals, &pending.request.in_place, &none);
+        return proceed(app, pending, &names);
     }
     let requests = variables::file_requests(&app.root_collection, &pending.request.id);
     let response_of =
         |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
     let env = pending.env.as_ref();
-    let substitute = |text: &str| prerequest::substitute(text, &app.globals, &response_of, env);
+    let names = crate::in_place::names(&app.globals, &pending.request.in_place, &BTreeMap::new());
+    let substitute = |text: &str| prerequest::substitute(text, &names, &response_of, env);
     let seen = prerequest::seen(&pending.request, &substitute, env);
     Some(Effect::new(
         Io::RunPreRequest {
@@ -1937,7 +1940,7 @@ fn pre_request_ran(
             return vec![];
         }
     };
-    let names = outcome.names(&app.globals);
+    let names = outcome.names(&app.globals, &pending.request.in_place);
     handler::apply(&mut app.globals, &outcome.changes);
     if pending.purpose == Purpose::Send && !outcome.logs.is_empty() {
         app.pre_request_logs
@@ -1954,8 +1957,8 @@ fn refused(purpose: Purpose) -> &'static str {
     }
 }
 
-/// Sends or copies `pending`'s request with `names` (the globals, and the request
-/// variables its scripts set) and request variables filled in, its own cookies in one
+/// Sends or copies `pending`'s request with `names` (the request variables its scripts set,
+/// its file's in-place variables and the globals) and request variables filled in, its own cookies in one
 /// `Cookie` header; or says why it can't be.
 fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) -> Option<Effect> {
     let Pending {
@@ -2610,6 +2613,7 @@ mod tests {
 
     fn request(id: &str, name: &str, method: HttpMethod, body_type: BodyType) -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
             url: format!("http://h/{id}"),
@@ -4277,6 +4281,23 @@ mod tests {
         let mut app = app();
         app.rename_popup_open = true;
         assert!(step(&mut app, key(KeyCode::F(5))).is_empty());
+    }
+
+    #[test]
+    fn a_send_fills_in_place_variables_ahead_of_the_globals() {
+        let mut app = app();
+        if let CollectionItem::Request(r1) = &mut app.root_collection.items[0] {
+            r1.in_place = vec![
+                ("host".into(), "http://file".into()),
+                ("who".into(), "file".into()),
+            ];
+        }
+        app.globals.insert("who".into(), "global".into());
+        app.url_input = tui_input::Input::default().with_value("{{host}}/{{who}}/{{env}}".into());
+        let Io::SendRequest(req, _) = only(step(&mut app, key(KeyCode::F(5)))).io else {
+            panic!("expected SendRequest");
+        };
+        assert_eq!(req.url, "http://file/file/{{env}}");
     }
 
     #[test]

@@ -131,6 +131,22 @@ pub fn file_entry(file: &str, text: &str) -> FileEntry {
     }
 }
 
+/// The values of the in-place variables `request` uses, directly or through another one's
+/// value, in the order they are found.
+fn used_in_place_values(request: &ApiRequest) -> Vec<&str> {
+    let mut wanted: Vec<&str> = texts(request).flat_map(variables::placeholders).collect();
+    let mut values = vec![];
+    let mut seen = BTreeSet::new();
+    while let Some(name) = wanted.pop() {
+        let found = request.in_place.iter().find(|(n, _)| n == name);
+        if let Some((_, value)) = found.filter(|(n, _)| seen.insert(n.as_str())) {
+            values.push(value.as_str());
+            wanted.extend(variables::placeholders(value));
+        }
+    }
+    values
+}
+
 /// `request` as listed, given the `globals` its file's scripts set.
 fn entry(request: &ApiRequest, globals: &BTreeSet<String>) -> Entry {
     let mut reads = vec![];
@@ -138,8 +154,14 @@ fn entry(request: &ApiRequest, globals: &BTreeSet<String>) -> Entry {
     // What its own pre-request scripts set fills it like a global.
     let mut globals = globals.clone();
     globals.extend(set_by(&request.pre_request, "request.variables.set("));
+    // An in-place variable fills it too, but its value may need the environment itself.
+    globals.extend(request.in_place.iter().map(|(name, _)| name.clone()));
     let globals = &globals;
-    for inner in texts(request).flat_map(variables::placeholders) {
+    let in_place = used_in_place_values(request);
+    for inner in texts(request)
+        .chain(in_place)
+        .flat_map(variables::placeholders)
+    {
         match variables::request_variable(inner) {
             Some(Ok(variable)) if !reads.contains(&variable.request) => {
                 reads.push(variable.request)
@@ -593,6 +615,39 @@ X-Sig: {{sig}}
         for value in ["localhost", "s3cret", "\"t\""] {
             assert!(!all.contains(value), "{value} leaked: {all}");
         }
+    }
+
+    #[test]
+    fn a_name_an_in_place_variable_sets_is_not_needed_but_what_its_value_uses_is() {
+        let src = "\
+@base = {{host}}/{{ver}}
+@ver = v1
+@unused = {{nobody}}
+
+### a
+GET {{base}}/a?t={{token}}
+
+### b
+# The file's last line for a name sets it for every request.
+@ver = {{env_ver}}
+GET {{ver}}/b
+";
+        let entry = file_entry("api.http", src);
+        let needs: Vec<_> = entry
+            .requests
+            .iter()
+            .map(|r| match r {
+                Entry::Request { needs, .. } => needs.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            needs,
+            [
+                vec!["env_ver".to_string(), "host".into(), "token".into()],
+                vec!["env_ver".to_string()]
+            ]
+        );
     }
 
     #[test]

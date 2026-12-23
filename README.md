@@ -137,6 +137,27 @@ reqtuitui reads every `.http` file in the `http/` folder of the directory it sta
 
 Workspaces saved by earlier versions in the local database are moved to `.http` files in `http/` on first start, when it has none yet.
 
+### In-place variables
+
+An `@name = value` line in a `.http` file sets `{{name}}` for every request in the file, as in JetBrains HTTP Client:
+
+```http
+@host = https://staging.example.com
+@base = {{host}}/api/v2
+
+### users
+GET {{base}}/users
+
+### orders
+GET {{base}}/orders
+```
+
+- A line applies to the requests above it too. A line inside a request's body is body text.
+- Set each name once. Of two lines for the same name, reqtuitui uses the later one everywhere in the file; JetBrains' `ijhttp` was seen filling such a name as empty.
+- `{{name}}` is filled from, in order: the request variables a pre-request script sets, the file's in-place variables, the globals, then the environment.
+- A value can use other names: `{{host}}` in `@base` is filled from the in-place variables before it or the globals, else from the environment.
+- They apply in the app, `Y`, `run`, `send`, `mcp`, `load` and `export`. The app keeps the lines as written; change them in the file (`F6` opens your editor). `list` leaves a name an in-place variable sets out of `needs`, but lists what its value needs, such as `host` above.
+
 ### Environments on disk
 
 Environments are kept in the two files JetBrains HTTP Client reads, in `http/`:
@@ -367,7 +388,7 @@ POST {{host}}/login
 %}
 ```
 
-- `client.global.set(name, value)` keeps a value for this session, and `{{name}}` then fills it into any request, ahead of the environment's variable of that name. Also `get`, `isEmpty`, `clear`, `clearAll`.
+- `client.global.set(name, value)` keeps a value for this session, and `{{name}}` then fills it into any request, ahead of the environment's variable of that name, but behind an [in-place variable](#in-place-variables). Also `get`, `isEmpty`, `clear`, `clearAll`.
 - `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. Each test shows ✅ or ❌ in the response pane, under the time line, and the status line sums them up.
 - `client.log(...)` lines show in the response pane too.
 - `response.status`, `response.body` (parsed when the response is JSON, else text), `response.headers.valueOf(name)` / `valuesOf(name)`, and `response.contentType.mimeType` / `charset`.
@@ -390,7 +411,7 @@ X-Timestamp: {{ts}}
 X-Signature: {{sig}}
 ```
 
-- `request.variables.set(name, value)` fills `{{name}}` in this request only, ahead of a global of that name, which is ahead of the environment's. Also `get`.
+- `request.variables.set(name, value)` fills `{{name}}` in this request only, ahead of an in-place variable, a global or the environment's variable of that name. Also `get`.
 - `request.environment.get(name)` reads the active environment; `client.global`, `client.assert` and `client.log` work as in handlers (`client.test` is for handlers only).
 - The request reads as written and as filled in so far: `request.method`, `request.url.getRaw()` / `tryGetSubstituted()`, `request.headers.all()` / `findByName(name)` (each with `name`, `getRawValue()`, `tryGetSubstitutedValue()`), and `request.body.getRaw()` / `tryGetSubstituted()` (`null` without a body). "Filled in so far" means globals, request variables and the environment, but not the script's own variables or dynamic variables.
 - `crypto.md5()`, `sha1()`, `sha256()`, `sha384()`, `sha512()`, and the same under `crypto.hmac` with `.withTextSecret(s)`, `.withHexSecret(s)` or `.withBase64Secret(s)`; add data with `updateWithText`, `updateWithHex` or `updateWithBase64`, then `digest().toHex()` or `.toBase64()` (`.toBase64(true)` for URL-safe).

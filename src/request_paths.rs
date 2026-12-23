@@ -71,6 +71,7 @@ mod tests {
     #[test]
     fn every_file_a_request_names_is_found_from_its_folder() {
         let request = ApiRequest {
+            in_place: Default::default(),
             id: "api/orders.http#1".into(),
             name: "order".into(),
             url: "http://h/{{x}}".into(),

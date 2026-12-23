@@ -881,6 +881,7 @@ mod tests {
 
     fn sample_app() -> App<'static> {
         let req = ApiRequest {
+            in_place: Default::default(),
             id: "r1".to_string(),
             name: "List users".to_string(),
             url: "https://example.test/users".to_string(),

@@ -546,7 +546,8 @@ pub(crate) async fn prepared(
     let scripts = shell::run_pre_request(&request, globals, response_of, env)
         .await
         .checked()?;
-    let ready = run::prepare(inlined, &scripts.names(globals), response_of, env)?;
+    let names = scripts.names(globals, &inlined.in_place);
+    let ready = run::prepare(inlined, &names, response_of, env)?;
     Ok((ready, scripts))
 }
 
@@ -703,6 +704,67 @@ mod tests {
         assert!(
             runs.iter().all(RequestRun::passed),
             "a note doesn't fail it"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_place_variables_fill_after_request_variables_and_before_globals() {
+        let sent = Sent::default();
+        let files = [(
+            "a.http".to_string(),
+            "\
+@host = http://file
+@who = file
+@path = {{host}}/{{who}}
+
+### first
+GET {{path}}?env={{only_env}}
+
+> {% client.global.set('who', 'global') %}
+
+### then
+@host = http://later
+GET {{path}}
+
+### scripted
+< {% request.variables.set('who', 'script') %}
+GET {{host}}/{{who}}
+"
+            .to_string(),
+        )];
+        let env = Environment {
+            id: "e".into(),
+            name: "ci".into(),
+            variables: ["host", "only_env"]
+                .map(|key| crate::models::EnvVariable {
+                    key: key.into(),
+                    value: format!("env-{key}"),
+                    enabled: true,
+                    private: false,
+                })
+                .to_vec(),
+            accept_invalid_certs: false,
+            auth: Default::default(),
+        };
+        let runs = run_files(&files, Some(&env), &fake(sent.clone()), &mut vec![])
+            .await
+            .unwrap();
+        assert!(runs.iter().all(RequestRun::passed), "{runs:?}");
+        let urls: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "http://later/file?env={{only_env}}",
+                "http://later/file",
+                "http://later/script"
+            ],
+            "a line applies to the whole file, the later one winning; the fake gets the \
+             request before the engine fills the environment"
         );
     }
 

@@ -178,12 +178,17 @@ fn requests_of(
         return vec![];
     };
     let mut items = Vec::new();
+    let in_place = file.in_place();
     for (n, request) in file.requests().into_iter().enumerate() {
         match request {
             Ok(request) => {
                 let id = format!("{path}#{n}");
                 snapshot.requests.insert(id.clone(), (path.to_string(), n));
-                items.push(CollectionItem::Request(to_api(&request, id)));
+                let request = ApiRequest {
+                    in_place: in_place.clone(),
+                    ..to_api(&request, id)
+                };
+                items.push(CollectionItem::Request(request));
             }
             Err(error) => errors.push(LoadError {
                 path: path.to_string(),
@@ -446,6 +451,7 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         (Some(_), _) => BodyType::RawText,
     };
     ApiRequest {
+        in_place: Default::default(),
         id,
         name: match request.name.as_str() {
             "" => request.url.clone(),
@@ -597,6 +603,7 @@ mod tests {
 
     fn request(name: &str, url: &str) -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             name: name.to_string(),
             url: url.to_string(),
@@ -651,6 +658,29 @@ mod tests {
                 "    Unban",
             ]
         );
+    }
+
+    #[test]
+    fn every_request_read_from_a_file_has_the_files_in_place_variables() {
+        fn all(items: &[CollectionItem]) -> Vec<&ApiRequest> {
+            items
+                .iter()
+                .flat_map(|item| match item {
+                    CollectionItem::Request(r) => vec![r],
+                    CollectionItem::Folder(f) => all(&f.items),
+                })
+                .collect()
+        }
+        let (tree, _, _) = load("ws", files(&SAMPLE));
+        let host = vec![("host".to_string(), "x".to_string())];
+        for request in all(&tree.items) {
+            let want = if ["Ban", "Unban"].contains(&request.name.as_str()) {
+                host.clone()
+            } else {
+                vec![]
+            };
+            assert_eq!(request.in_place, want, "{}", request.name);
+        }
     }
 
     #[test]

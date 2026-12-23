@@ -309,6 +309,7 @@ fn sample_workspace() -> Collection {
             id: "f_1".into(),
             name: "User API".into(),
             items: vec![CollectionItem::Request(ApiRequest {
+                in_place: Default::default(),
                 id: "1".into(),
                 name: "Get JSON data".into(),
                 url: "{{base_url}}/posts/1".into(),
@@ -910,7 +911,9 @@ pub async fn run_pre_request(
     if request.pre_request.is_empty() {
         return prerequest::Outcome::none();
     }
-    let substitute = |text: &str| prerequest::substitute(text, globals, response_of, env);
+    // `tryGetSubstituted` sees what the send fills ahead of the environment.
+    let names = crate::in_place::names(globals, &request.in_place, &Default::default());
+    let substitute = |text: &str| prerequest::substitute(text, &names, response_of, env);
     let seen = prerequest::seen(request, &substitute, env);
     run_scripts(request.pre_request.clone(), seen, globals.clone()).await
 }
@@ -2472,6 +2475,19 @@ mod tests {
         )
         .await;
         assert_eq!(ran, prerequest::Outcome::none(), "no scripts, nothing run");
+    }
+
+    #[tokio::test]
+    async fn a_pre_request_script_sees_in_place_variables_substituted() {
+        let mut request = sample_request("a");
+        request.url = "{{host}}/{{who}}".into();
+        request.in_place = vec![("host".into(), "http://file".into())];
+        request.pre_request = vec![crate::models::Handler::Script(
+            "request.variables.set('seen', request.url.tryGetSubstituted())".into(),
+        )];
+        let globals = BTreeMap::from([("who".to_string(), "global".to_string())]);
+        let ran = run_pre_request(&request, &globals, &|_| Err(String::new()), None).await;
+        assert_eq!(ran.variables["seen"], "http://file/global");
     }
 
     #[tokio::test]
