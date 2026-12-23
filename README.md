@@ -137,6 +137,27 @@ reqtuitui reads every `.http` file in the `http/` folder of the directory it sta
 
 Workspaces saved by earlier versions in the local database are moved to `.http` files in `http/` on first start, when it has none yet.
 
+### In-place variables
+
+An `@name = value` line in a `.http` file sets `{{name}}` for the requests below it, as in JetBrains HTTP Client:
+
+```http
+@host = https://staging.example.com
+@base = {{host}}/api/v2
+
+### users
+GET {{base}}/users
+
+### orders
+@base = {{host}}/api/v3
+GET {{base}}/orders
+```
+
+- A later line with the same name replaces it from there on; `orders` above goes to `/api/v3`. A line inside a request's body is body text.
+- `{{name}}` is filled from, in order: the request variables a pre-request script sets, the globals, the file's in-place variables, then the environment.
+- A value can use other names: `{{host}}` in `@base` is filled from the globals or the in-place variables above it, else from the environment.
+- They apply in the app, `Y`, `run`, `send`, `mcp`, `load` and `export`. The app keeps the lines as written; change them in the file (`F6` opens your editor). `list` leaves a name an in-place variable sets out of `needs`, but lists what its value needs, such as `host` above.
+
 ### Environments on disk
 
 Environments are kept in the two files JetBrains HTTP Client reads, in `http/`:
@@ -367,7 +388,7 @@ POST {{host}}/login
 %}
 ```
 
-- `client.global.set(name, value)` keeps a value for this session, and `{{name}}` then fills it into any request, ahead of the environment's variable of that name. Also `get`, `isEmpty`, `clear`, `clearAll`.
+- `client.global.set(name, value)` keeps a value for this session, and `{{name}}` then fills it into any request, ahead of an [in-place variable](#in-place-variables) or the environment's variable of that name. Also `get`, `isEmpty`, `clear`, `clearAll`.
 - `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. Each test shows ✅ or ❌ in the response pane, under the time line, and the status line sums them up.
 - `client.log(...)` lines show in the response pane too.
 - `response.status`, `response.body` (parsed when the response is JSON, else text), `response.headers.valueOf(name)` / `valuesOf(name)`, and `response.contentType.mimeType` / `charset`.

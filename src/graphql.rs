@@ -220,6 +220,7 @@ mod tests {
     #[test]
     fn a_graphql_request_is_sent_as_a_json_post_and_others_as_they_are() {
         let request = |method, content: Option<&str>| ApiRequest {
+            in_place: Default::default(),
             id: "1".into(),
             name: "users".into(),
             url: "http://h/g".into(),

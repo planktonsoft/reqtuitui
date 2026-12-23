@@ -309,6 +309,7 @@ fn sample_workspace() -> Collection {
             id: "f_1".into(),
             name: "User API".into(),
             items: vec![CollectionItem::Request(ApiRequest {
+                in_place: Default::default(),
                 id: "1".into(),
                 name: "Get JSON data".into(),
                 url: "{{base_url}}/posts/1".into(),

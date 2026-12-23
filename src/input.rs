@@ -1384,6 +1384,7 @@ fn save_selected(app: &mut App) -> Vec<Effect> {
 fn new_request(app: &mut App) -> Vec<Effect> {
     let id = Uuid::new_v4().to_string();
     app.add_new_request(ApiRequest {
+        in_place: Default::default(),
         id: id.clone(),
         name: "New Request".to_string(),
         url: "http://".to_string(),
@@ -1955,7 +1956,7 @@ fn refused(purpose: Purpose) -> &'static str {
 }
 
 /// Sends or copies `pending`'s request with `names` (the globals, and the request
-/// variables its scripts set) and request variables filled in, its own cookies in one
+/// variables its scripts set), then its in-place variables, and request variables filled in, its own cookies in one
 /// `Cookie` header; or says why it can't be.
 fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) -> Option<Effect> {
     let Pending {
@@ -1963,7 +1964,8 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
         env,
         purpose,
     } = pending;
-    let mut req = with_variables(app, *request, names)
+    let names = crate::in_place::under(names, &request.in_place);
+    let mut req = with_variables(app, *request, &names)
         .map_err(|e| set_status(app, format!("{} {e}", refused(purpose))))
         .ok()?;
     req.headers = with_one_cookie_header(req.headers);
@@ -2610,6 +2612,7 @@ mod tests {
 
     fn request(id: &str, name: &str, method: HttpMethod, body_type: BodyType) -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
             url: format!("http://h/{id}"),
@@ -4277,6 +4280,23 @@ mod tests {
         let mut app = app();
         app.rename_popup_open = true;
         assert!(step(&mut app, key(KeyCode::F(5))).is_empty());
+    }
+
+    #[test]
+    fn a_send_fills_in_place_variables_after_the_globals() {
+        let mut app = app();
+        if let CollectionItem::Request(r1) = &mut app.root_collection.items[0] {
+            r1.in_place = vec![
+                ("host".into(), "http://file".into()),
+                ("who".into(), "file".into()),
+            ];
+        }
+        app.globals.insert("who".into(), "global".into());
+        app.url_input = tui_input::Input::default().with_value("{{host}}/{{who}}/{{env}}".into());
+        let Io::SendRequest(req, _) = only(step(&mut app, key(KeyCode::F(5)))).io else {
+            panic!("expected SendRequest");
+        };
+        assert_eq!(req.url, "http://file/global/{{env}}");
     }
 
     #[test]

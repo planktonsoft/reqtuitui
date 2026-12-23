@@ -508,6 +508,7 @@ mod tests {
 
     fn request(url: &str, headers: &[(&str, &str)], body: Option<&str>) -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: "r".into(),
             name: "R".into(),
             url: url.into(),

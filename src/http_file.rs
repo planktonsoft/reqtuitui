@@ -147,6 +147,27 @@ impl HttpFile {
         std::iter::once(preamble).chain(blocks).flatten().collect()
     }
 
+    /// The in-place variables in force for each request, in the order
+    /// [`HttpFile::requests`] gives them: those the `@name = value` lines above it set,
+    /// from the top of the file. Lines inside a request (its body) set nothing.
+    pub fn in_place(&self) -> Vec<crate::in_place::InPlace> {
+        let texts = std::iter::once(&self.preamble).chain(self.blocks.iter().map(|b| &b.text));
+        let mut in_force = vec![];
+        let mut each = vec![];
+        for text in texts {
+            let (above, holds_request) = match lead(text) {
+                Lead::Request { line, .. } => (&text[..line], true),
+                Lead::Unclosed { at } => (&text[..at], true),
+                Lead::Nothing => (text.as_str(), false),
+            };
+            in_force = crate::in_place::set(in_force, above.lines());
+            if holds_request {
+                each.push(in_force.clone());
+            }
+        }
+        each
+    }
+
     /// The file with request number `index` (as [`HttpFile::requests`] counts) replaced by
     /// `request`: its request lines are rewritten, and the comments and directives above
     /// them and the response handlers after them stay. Every other block keeps its text.
@@ -940,7 +961,63 @@ Content-Type: application/json
             })
     }
 
+    fn in_place_of(src: &str) -> Vec<Vec<(&'static str, &'static str)>> {
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        parse(src)
+            .in_place()
+            .into_iter()
+            .map(|vars| vars.into_iter().map(|(n, v)| (leak(n), leak(v))).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_variable_line_sets_its_name_for_the_requests_below_it() {
+        let src = "\
+@host = a
+GET {{host}}/0
+
+### one
+@n = 1
+GET /1
+
+@inside = body
+### variables only
+@host = b
+
+### two
+< {% request.variables.set('x', 1) %}
+GET /2
+";
+        assert_eq!(
+            in_place_of(src),
+            [
+                vec![("host", "a")],
+                vec![("host", "a"), ("n", "1")],
+                vec![("host", "b"), ("n", "1")],
+            ]
+        );
+        assert_eq!(in_place_of(src).len(), parse(src).requests().len());
+    }
+
+    #[test]
+    fn a_broken_request_still_has_its_variables() {
+        let src = "@a = 1\n### bad\nTRACE /x\n### open\n@b = 2\n< {% never closed\n";
+        let file = parse(src);
+        assert!(file.requests().iter().all(Result::is_err));
+        assert_eq!(
+            in_place_of(src),
+            [vec![("a", "1")], vec![("a", "1"), ("b", "2")]]
+        );
+    }
+
     proptest! {
+        /// Each request the file reads has its in-place variables, in the same order.
+        #[test]
+        fn every_request_has_its_in_place_variables(src in file_text()) {
+            let file = parse(&src);
+            prop_assert_eq!(file.in_place().len(), file.requests().len());
+        }
+
         /// Lossless: any text prints back as the same bytes.
         #[test]
         fn printing_a_parsed_file_gives_back_its_text(src in file_text()) {

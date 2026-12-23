@@ -105,3 +105,11 @@ query ($name: String!) {
 GRAPHQL http://{{host}}/graphql
 
 { health }
+
+### in-place variables
+# A global (`who`, set by "signed") wins over an in-place variable; an in-place one wins
+# over the environment (`user`); a value can use other names.
+@who = in-place
+@user = file-user
+@query = who={{who}}&user={{user}}
+GET http://{{host}}/me?{{query}}

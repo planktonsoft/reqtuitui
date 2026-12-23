@@ -247,6 +247,7 @@ mod tests {
 
     fn request(method: HttpMethod, body_type: BodyType, body: Option<&str>) -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: "r".into(),
             name: "R".into(),
             url: "https://example.com/a?b=1".into(),
@@ -643,6 +644,7 @@ mod tests {
                     unique.insert(name.to_ascii_lowercase(), (name, value));
                 }
                 ApiRequest {
+                    in_place: Default::default(),
                     id: "r".into(),
                     name: "R".into(),
                     url,

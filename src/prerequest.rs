@@ -300,6 +300,7 @@ mod tests {
 
     fn request() -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: "r".into(),
             name: "sign".into(),
             url: "{{base}}/orders?n={{n}}".into(),

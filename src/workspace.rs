@@ -178,12 +178,17 @@ fn requests_of(
         return vec![];
     };
     let mut items = Vec::new();
-    for (n, request) in file.requests().into_iter().enumerate() {
+    let requests = file.requests().into_iter().zip(file.in_place());
+    for (n, (request, in_place)) in requests.enumerate() {
         match request {
             Ok(request) => {
                 let id = format!("{path}#{n}");
                 snapshot.requests.insert(id.clone(), (path.to_string(), n));
-                items.push(CollectionItem::Request(to_api(&request, id)));
+                let request = ApiRequest {
+                    in_place,
+                    ..to_api(&request, id)
+                };
+                items.push(CollectionItem::Request(request));
             }
             Err(error) => errors.push(LoadError {
                 path: path.to_string(),
@@ -446,6 +451,7 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         (Some(_), _) => BodyType::RawText,
     };
     ApiRequest {
+        in_place: Default::default(),
         id,
         name: match request.name.as_str() {
             "" => request.url.clone(),
@@ -597,6 +603,7 @@ mod tests {
 
     fn request(name: &str, url: &str) -> ApiRequest {
         ApiRequest {
+            in_place: Default::default(),
             id: uuid::Uuid::new_v4().to_string(),
             name: name.to_string(),
             url: url.to_string(),

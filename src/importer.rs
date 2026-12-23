@@ -618,6 +618,7 @@ impl Command {
             data => data,
         };
         Ok(ApiRequest {
+            in_place: Default::default(),
             id: Uuid::new_v4().to_string(),
             name: "Imported from cURL".to_string(),
             url,

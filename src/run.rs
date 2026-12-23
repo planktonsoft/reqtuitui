@@ -191,13 +191,19 @@ fn default_file(format: Format) -> &'static str {
 /// The requests of `file`, whose text is `text`, in order: each as the app reads it, or why
 /// it can't be read. A request's id is its file and place, so names may repeat.
 pub fn requests(file: &str, text: &str) -> Vec<(String, Result<ApiRequest, String>)> {
-    http_file::parse(text)
+    let file_text = http_file::parse(text);
+    let in_place = file_text.in_place();
+    file_text
         .requests()
         .into_iter()
+        .zip(in_place)
         .enumerate()
-        .map(|(i, request)| match request {
+        .map(|(i, (request, in_place))| match request {
             Ok(request) => {
-                let request = workspace::to_api(&request, format!("{file}#{i}"));
+                let request = ApiRequest {
+                    in_place,
+                    ..workspace::to_api(&request, format!("{file}#{i}"))
+                };
                 (request.name.clone(), Ok(request))
             }
             Err(e) => (format!("request {}", i + 1), Err(e.to_string())),
