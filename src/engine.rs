@@ -63,13 +63,19 @@ impl Files {
 
 fn map_method(method: HttpMethod) -> Method {
     match method {
-        HttpMethod::GET => Method::GET,
-        HttpMethod::POST => Method::POST,
-        HttpMethod::PUT => Method::PUT,
-        HttpMethod::DELETE => Method::DELETE,
-        HttpMethod::PATCH => Method::PATCH,
-        HttpMethod::OPTIONS => Method::OPTIONS,
-        HttpMethod::HEAD => Method::HEAD,
+        HttpMethod::GRAPHQL => Method::POST,
+        // The other variants are named by their method's token (see `HttpMethod`).
+        other => Method::from_bytes(format!("{other:?}").as_bytes())
+            .expect("a method's name is an HTTP token"),
+    }
+}
+
+/// The body type `method` sends a body of `body_type` as: a GraphQL request's body goes
+/// out as JSON, whatever its text looks like.
+fn sent_body_type(method: &HttpMethod, body_type: &BodyType) -> BodyType {
+    match method {
+        HttpMethod::GRAPHQL => BodyType::RawJson,
+        _ => body_type.clone(),
     }
 }
 
@@ -548,6 +554,37 @@ impl HttpManager {
     /// type is None: switching type keeps the old content, which None must not send. A
     /// body that names files, or is `multipart`, goes out as [`body_files::assembled`]
     /// makes it; or the file that can't be read.
+    /// `builder` with the body `method` sends: a GraphQL request's query and variables as
+    /// JSON, any other request's body as [`Self::with_body`] sends it.
+    fn body_for(
+        &self,
+        builder: reqwest::RequestBuilder,
+        method: &HttpMethod,
+        body: RequestBody,
+        multipart: bool,
+        active_env: Option<&Environment>,
+    ) -> Result<reqwest::RequestBuilder, BoxError> {
+        match method {
+            HttpMethod::GRAPHQL => Ok(self.with_graphql_body(builder, body, active_env)?),
+            _ => Ok(self.with_body(builder, body, multipart, active_env)?),
+        }
+    }
+
+    /// `builder` with `body`, a GraphQL request's text, filled and then sent as
+    /// `{"query", "variables"}`: filled first, so a value with quotes in it stays inside
+    /// its JSON string.
+    fn with_graphql_body(
+        &self,
+        builder: reqwest::RequestBuilder,
+        body: RequestBody,
+        active_env: Option<&Environment>,
+    ) -> Result<reqwest::RequestBuilder, crate::graphql::GraphqlError> {
+        let text = self
+            .parser
+            .parse_string(body.content.as_deref().unwrap_or_default(), active_env);
+        Ok(builder.body(crate::graphql::body(&text)?))
+    }
+
     fn with_body(
         &self,
         builder: reqwest::RequestBuilder,
@@ -580,7 +617,7 @@ impl HttpManager {
         let req_data = self.with_tokens(req_data, active_env).await?;
         let parsed_url = self.parser.parse_string(&req_data.url, active_env);
         let directives = req_data.directives.clone();
-        let method = map_method(req_data.method);
+        let method = map_method(req_data.method.clone());
         let error = |stage, source: BoxError| RequestError {
             stage,
             method: method.clone(),
@@ -589,7 +626,7 @@ impl HttpManager {
         };
         let mut headers = build_headers(
             req_data.headers,
-            &req_data.body.body_type,
+            &sent_body_type(&req_data.method, &req_data.body.body_type),
             &self.parser,
             active_env,
         )
@@ -607,8 +644,14 @@ impl HttpManager {
         let request_builder = client.request(method.clone(), &parsed_url).headers(headers);
         let request_builder = with_timeout(request_builder, directives.timeout);
         let request_builder = self
-            .with_body(request_builder, req_data.body, multipart, active_env)
-            .map_err(|e| error(RequestStage::Body, e.into()))?;
+            .body_for(
+                request_builder,
+                &req_data.method,
+                req_data.body,
+                multipart,
+                active_env,
+            )
+            .map_err(|e| error(RequestStage::Body, e))?;
 
         let response = request_builder
             .send()
@@ -660,6 +703,7 @@ mod tests {
         assert_eq!(map_method(HttpMethod::PATCH), Method::PATCH);
         assert_eq!(map_method(HttpMethod::OPTIONS), Method::OPTIONS);
         assert_eq!(map_method(HttpMethod::HEAD), Method::HEAD);
+        assert_eq!(map_method(HttpMethod::GRAPHQL), Method::POST);
     }
 
     #[test]
@@ -1448,6 +1492,64 @@ mod tests {
             directives: Box::new(crate::directives::read(lines.iter().copied())),
             ..get_request(url)
         }
+    }
+
+    #[tokio::test]
+    async fn a_graphql_request_is_a_json_post_of_its_filled_query_and_variables() {
+        let addr = head_echo_server().await;
+        let req = ApiRequest {
+            method: HttpMethod::GRAPHQL,
+            body: RequestBody {
+                body_type: BodyType::RawText,
+                content: Some(
+                    "query { user(name: \"{{who}}\") { id } }\n\n{\"who\": \"{{who}}\"}".into(),
+                ),
+            },
+            ..get_request(format!("http://{addr}/graphql"))
+        };
+        let env = Environment {
+            variables: vec![crate::models::EnvVariable {
+                key: "who".into(),
+                value: "o'neil".into(),
+                enabled: true,
+                private: false,
+            }],
+            ..environment(false)
+        };
+        let response = HttpManager::new()
+            .unwrap()
+            .execute(req, Some(&env), &CookieJar::default())
+            .await
+            .unwrap();
+        let (head, body) = response.body.split_once("\r\n\r\n").unwrap();
+        let head = head.to_ascii_lowercase();
+        assert!(head.starts_with("post /graphql "), "{head}");
+        assert!(head.contains("content-type: application/json"), "{head}");
+        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "query": "query { user(name: \"o'neil\") { id } }",
+                "variables": {"who": "o'neil"}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_graphql_request_without_a_query_is_not_sent() {
+        let req = ApiRequest {
+            method: HttpMethod::GRAPHQL,
+            ..get_request("http://127.0.0.1:1/graphql".into())
+        };
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(req, None, &CookieJar::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "body of POST http://127.0.0.1:1/graphql: GraphQL request has no query"
+        );
     }
 
     #[tokio::test]

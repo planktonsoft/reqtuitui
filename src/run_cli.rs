@@ -16,7 +16,7 @@ use crate::engine::HttpManager;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors::{self, file_error};
 use crate::handler;
-use crate::models::{ApiRequest, ApiResponse, Environment};
+use crate::models::{ApiRequest, ApiResponse, Environment, HttpMethod};
 use crate::prerequest;
 use crate::request_paths;
 use crate::run::{self, Answer, Command, Options, Outcome, RequestRun};
@@ -452,6 +452,7 @@ impl State {
         let (id, handlers) = (request.id.clone(), request.response_handlers.clone());
         let use_jar = !request.directives.no_cookie_jar;
         let directive_notes = directives::notes(&request.directives);
+        let graphql = request.method == HttpMethod::GRAPHQL;
         // A save path that can't be filled stops the request, as the engine stops one
         // whose URL can't be.
         let save_to = request
@@ -473,6 +474,10 @@ impl State {
             body: response.body.clone(),
             cookie_notes,
             directive_notes,
+            graphql_errors: match graphql {
+                true => crate::graphql::errors(&response.body),
+                false => vec![],
+            },
             handlers: handler::after_logs(logs, handlers),
             saved: save_to.map(|save| shell::save_response(&save, response.bytes())),
         };
@@ -664,6 +669,41 @@ mod tests {
         assert!(first.cookie_notes.is_empty(), "{:?}", first.cookie_notes);
         assert_eq!(first.directive_notes, ["directive not used: # @what"]);
         assert!(runs[0].passed(), "a note doesn't fail it");
+    }
+
+    #[tokio::test]
+    async fn only_a_graphql_request_has_its_errors_noted_and_they_do_not_fail_it() {
+        let answer_errors = |_req: ApiRequest, _env, _jar| -> Execution {
+            Box::pin(async {
+                Ok(ApiResponse {
+                    status_code: 200,
+                    headers: vec![],
+                    body: r#"{"data": null, "errors": [{"message": "no user"}]}"#.into(),
+                    duration_ms: 1,
+                    url: "http://h/".into(),
+                    raw: None,
+                })
+            })
+        };
+        let files = [(
+            "g.http".to_string(),
+            "### q\nGRAPHQL http://h/g\n\n{ me }\n\n### p\nPOST http://h/p\n\n{}\n".to_string(),
+        )];
+        let runs = run_files(&files, None, &answer_errors, &mut vec![])
+            .await
+            .unwrap();
+        let errors: Vec<_> = runs
+            .iter()
+            .map(|run| match &run.outcome {
+                Outcome::Answered(answer) => answer.graphql_errors.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(errors, [vec!["no user".to_string()], vec![]]);
+        assert!(
+            runs.iter().all(RequestRun::passed),
+            "a note doesn't fail it"
+        );
     }
 
     const API: &str = "### login

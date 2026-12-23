@@ -74,6 +74,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if content_type.lower().startswith("multipart/"):
             body = parts(raw, content_type)
             headers["content-type"] = content_type.split(";")[0]
+        elif self.path == "/graphql":
+            # Each client writes the query's JSON its own way (spaces, key order); what
+            # it means is what must match.
+            body = json.loads(raw)
         else:
             body = raw.decode()
         entry = {"method": self.command, "path": self.path, "headers": headers, "body": body}
@@ -91,6 +95,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/hop":
             # Followed, the runner asks for /me?hopped=1 too; with @no-redirect it doesn't.
             self.send(302, {"to": "/me?hopped=1"}, [("Location", "/me?hopped=1")])
+        elif self.path == "/graphql":
+            # A GraphQL server answers 200 with an `errors` array for a query it can't
+            # answer; the request still passes unless a test says otherwise.
+            self.send(200, {"data": {"user": {"name": "Ada"}}, "errors": [{"message": "slow"}]})
         elif self.path.startswith("/me"):
             self.send(200, {"auth": self.headers.get("Authorization"), "path": self.path})
         else:

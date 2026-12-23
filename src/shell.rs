@@ -480,7 +480,10 @@ impl Shell<'_> {
                 // curl can't draw values, so the copy carries one of each. They are drawn
                 // first, as a send does, so env values and Basic auth carry them too.
                 let (request, env) = dynamic::for_send(*request, env, &mut dynamic::Live::now())?;
-                let sent = curl_export::filled(request, env.as_ref(), &app.cookie_jar, unix_now());
+                let filled =
+                    curl_export::filled(request, env.as_ref(), &app.cookie_jar, unix_now());
+                let name = filled.name.clone();
+                let sent = crate::graphql::sent(filled).map_err(|why| format!("{name}: {why}"))?;
                 curl_export::command(&sent, insecure)
             }
             other => unreachable!("not a copy effect: {other:?}"),

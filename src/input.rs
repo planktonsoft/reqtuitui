@@ -1426,7 +1426,7 @@ fn new_folder(app: &mut App) -> Vec<Effect> {
 }
 
 /// The order `Ctrl+Y` steps through: every method, most used first.
-const METHOD_CYCLE: [HttpMethod; 7] = [
+const METHOD_CYCLE: [HttpMethod; 8] = [
     HttpMethod::GET,
     HttpMethod::POST,
     HttpMethod::PUT,
@@ -1434,6 +1434,7 @@ const METHOD_CYCLE: [HttpMethod; 7] = [
     HttpMethod::PATCH,
     HttpMethod::OPTIONS,
     HttpMethod::HEAD,
+    HttpMethod::GRAPHQL,
 ];
 
 /// The method after `method` in [`METHOD_CYCLE`], wrapping from the last to the first.
@@ -1451,6 +1452,9 @@ fn body_type_for(method: &HttpMethod, current: BodyType) -> BodyType {
             BodyType::RawJson
         }
         (HttpMethod::POST | HttpMethod::PUT | HttpMethod::PATCH, kept) => kept,
+        // The body is the query: text, which the engine sends as JSON.
+        (HttpMethod::GRAPHQL, BodyType::None) => BodyType::RawText,
+        (HttpMethod::GRAPHQL, kept) => kept,
         _ => BodyType::None,
     }
 }
@@ -1740,7 +1744,14 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
                 .env
                 .as_ref()
                 .is_some_and(|env| env.accept_invalid_certs);
-            let io = Io::CopyToClipboard(curl_export::command(&pending.request, insecure));
+            let sent = match crate::graphql::sent(*pending.request) {
+                Ok(sent) => sent,
+                Err(why) => {
+                    set_status(app, format!("❌ Not copied: {why}"));
+                    return vec![];
+                }
+            };
+            let io = Io::CopyToClipboard(curl_export::command(&sent, insecure));
             let copied = "📋 Copied as curl, {{variables}} kept (Y fills them in).";
             vec![Effect::report(io, copied, "Copy failed")]
         }
@@ -3929,7 +3940,7 @@ mod tests {
     fn ctrl_y_cycles_methods_and_fixes_body_type() {
         let mut app = app();
         let mut seen = vec![];
-        for _ in 0..7 {
+        for _ in 0..8 {
             let effect = only(step(&mut app, ctrl('y')));
             after(&mut app, effect.then, Ok(Output::Nothing));
             let r = tree_request(&app, "r1");
@@ -3944,6 +3955,7 @@ mod tests {
                 "PATCH/RawJson",
                 "OPTIONS/None",
                 "HEAD/None",
+                "GRAPHQL/RawText",
                 "GET/None"
             ]
         );
@@ -3954,11 +3966,11 @@ mod tests {
     /// `the_method_cycle_holds_every_method_once` until it joins the cycle too.
     fn every_method() -> Vec<HttpMethod> {
         use HttpMethod::*;
-        let all = vec![GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD];
+        let all = vec![GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, GRAPHQL];
         for m in &all {
             // Not run for its value: the match stops compiling when a variant is added.
             match m {
-                GET | POST | PUT | DELETE | PATCH | OPTIONS | HEAD => {}
+                GET | POST | PUT | DELETE | PATCH | OPTIONS | HEAD | GRAPHQL => {}
             }
         }
         all
@@ -3974,7 +3986,7 @@ mod tests {
     }
 
     #[test]
-    fn seven_steps_visit_every_method_and_return_to_the_start() {
+    fn a_full_cycle_visits_every_method_and_returns_to_the_start() {
         for start in every_method() {
             let mut visited = vec![start.clone()];
             for _ in 0..METHOD_CYCLE.len() {
@@ -3991,7 +4003,10 @@ mod tests {
     fn method_and_body_type_rules() {
         assert!(next_method(&HttpMethod::PATCH) == HttpMethod::OPTIONS);
         assert!(next_method(&HttpMethod::OPTIONS) == HttpMethod::HEAD);
-        assert!(next_method(&HttpMethod::HEAD) == HttpMethod::GET);
+        assert!(next_method(&HttpMethod::HEAD) == HttpMethod::GRAPHQL);
+        assert!(next_method(&HttpMethod::GRAPHQL) == HttpMethod::GET);
+        assert!(body_type_for(&HttpMethod::GRAPHQL, BodyType::None) == BodyType::RawText);
+        assert!(body_type_for(&HttpMethod::GRAPHQL, BodyType::RawJson) == BodyType::RawJson);
         assert!(body_type_for(&HttpMethod::POST, BodyType::FormData) == BodyType::FormData);
         assert!(body_type_for(&HttpMethod::HEAD, BodyType::RawText) == BodyType::None);
     }
@@ -5482,6 +5497,40 @@ mod tests {
             panic!("expected CopyToClipboard");
         };
         assert!(text.contains("-k"), "{text}");
+    }
+
+    #[test]
+    fn y_copies_a_graphql_request_as_the_json_post_it_sends_or_says_why_not() {
+        let mut app = app();
+        // Ctrl+Y from GET to GRAPHQL, the last of the cycle.
+        for _ in 0..7 {
+            let effect = only(step(&mut app, ctrl('y')));
+            after(&mut app, effect.then, Ok(Output::Nothing));
+        }
+        assert_eq!(tree_request(&app, "r1").method, HttpMethod::GRAPHQL);
+        app.url_input = tui_input::Input::default().with_value("http://h/g".into());
+        app.body_input = tui_textarea::TextArea::from(["{ me }", "", "{\"n\": \"{{n}}\"}"]);
+        let Io::CopyToClipboard(text) = only(step(&mut app, ch('y'))).io else {
+            panic!("expected CopyToClipboard");
+        };
+        assert!(
+            text.ends_with(
+                "-H 'Content-Type: application/json' \\\n  --data-raw '{\"query\":\"{ me }\",\"variables\":{\"n\":\"{{n}}\"}}'"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("-X"),
+            "a POST with a body needs none: {text}"
+        );
+
+        app.body_input = tui_textarea::TextArea::from(["{ me }", "", "{\"n\": {{n}}}"]);
+        assert!(step(&mut app, ch('y')).is_empty());
+        assert!(
+            status(&app).starts_with("❌ Not copied: GraphQL variables are not a JSON object"),
+            "{}",
+            status(&app)
+        );
     }
 
     #[test]

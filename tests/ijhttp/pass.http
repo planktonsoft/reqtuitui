@@ -79,3 +79,29 @@ GET http://{{host}}/hop
 ### no cookie jar
 # @no-cookie-jar
 GET http://{{host}}/me?jar=0
+
+### graphql
+GRAPHQL http://{{host}}/graphql
+Authorization: Bearer {{token}}
+
+query ($name: String!) {
+  user(name: $name) {
+    name
+  }
+}
+
+{
+  "name": "{{user}}",
+  "first": 1
+}
+
+> {%
+    client.test("graphql answered", function () {
+        client.assert(response.body.data.user.name === "Ada", "data " + JSON.stringify(response.body));
+    });
+%}
+
+### graphql shorthand
+GRAPHQL http://{{host}}/graphql
+
+{ health }

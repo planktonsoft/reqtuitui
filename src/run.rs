@@ -305,6 +305,9 @@ pub struct Answer {
     pub cookie_notes: Vec<String>,
     /// A note for each `# @` line of the request reqtuitui doesn't act on.
     pub directive_notes: Vec<String>,
+    /// The messages of a GraphQL response's `errors` array: noted, not failed, as a
+    /// GraphQL server answers 200 with them.
+    pub graphql_errors: Vec<String>,
     /// What the response handlers did, if the request has any.
     pub handlers: Option<HandlerOutcome>,
     /// Where a `>>` line saved the body, or why it couldn't; `None` without one.
@@ -402,6 +405,7 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .directive_notes
         .iter()
         .map(|n| format!("    note {n}"));
+    let graphql = crate::graphql::note(&answer.graphql_errors).map(|n| format!("    note {n}"));
     let logs = answer
         .handlers
         .iter()
@@ -413,6 +417,7 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .chain(saved)
         .chain(cookies)
         .chain(directives)
+        .chain(graphql)
         .chain(logs)
         .collect()
 }
@@ -794,6 +799,7 @@ mod tests {
                 body: r#"{"ok":true}"#.into(),
                 cookie_notes: vec![],
                 directive_notes: vec![],
+                graphql_errors: vec![],
                 handlers: Some(HandlerOutcome {
                     changes: vec![],
                     tests,

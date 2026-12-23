@@ -15,6 +15,7 @@ mod export;
 mod export_cli;
 mod external_editor;
 mod formatter;
+mod graphql;
 mod handler;
 mod headers;
 mod history;

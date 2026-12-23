@@ -99,10 +99,10 @@ pub(crate) async fn start(
     let ready = filled(ready).await;
     // oha sends one request over and over, so the command carries one value of each, and
     // the pre-request scripts run once.
-    let (ready, env) = ready
+    let (filled, env) = ready
         .and_then(|ready| dynamic::for_send(ready, plan.env, &mut dynamic::Live::now()))
+        .and_then(|(ready, env)| on_the_wire(ready, env.as_ref(), &jar).map(|sent| (sent, env)))
         .map_err(|why| format!("{}#{}: {why}", plan.name, asked_name(options)))?;
-    let filled = curl_export::filled(ready, env.as_ref(), &jar, unix_now());
     match tokens(filled, env.clone()).await {
         Ok(filled) => {
             let insecure = env.is_some_and(|e| e.accept_invalid_certs);
@@ -114,6 +114,18 @@ pub(crate) async fn start(
             Ok(1)
         }
     }
+}
+
+/// `ready` as the command sends it: filled from `env` and the cookies `jar` holds for it
+/// now, and a GraphQL request as its JSON `POST`.
+fn on_the_wire(
+    ready: ApiRequest,
+    env: Option<&Environment>,
+    jar: &CookieJar,
+) -> Result<ApiRequest, String> {
+    let filled = curl_export::filled(ready, env, jar, unix_now());
+    let url = filled.url.clone();
+    crate::graphql::sent(filled).map_err(|why| format!("body of POST {url}: {why}"))
 }
 
 /// The request `refill` fills in, or why there is none.
@@ -361,6 +373,26 @@ GET http://h/x/{{broken.response.body.$.token}}
         // The MD5 of `http://h/s`.
         let header = "-H 'X-Sig: c959032b2fbaa53f19b552f1f96cbd13'";
         assert!(done.out.contains(header), "{}", done.out);
+    }
+
+    #[tokio::test]
+    async fn a_graphql_request_is_the_json_post_it_sends_or_an_error_naming_it() {
+        let dir = TempDir::new();
+        let file = dir.put(
+            "g.http",
+            "### q\nGRAPHQL http://h/g\n\n{ a(n: {{n}}) }\n\n{\"n\": {{n}}}\n\n### bad\nGRAPHQL http://h/g\n\n{ a }\n\n{\"n\": }\n",
+        );
+        dir.put("http-client.env.json", r#"{"ci": {"n": "3"}}"#);
+        let done = export(&options(file.clone(), "q", Some("ci")), false).await;
+        assert_eq!(done.code, Ok(0), "{}", done.err);
+        assert_eq!(
+            done.out,
+            "oha -m POST -H 'Content-Type: application/json' -d '{\"query\":\"{ a(n: 3) }\",\"variables\":{\"n\":3}}' -r 10 http://h/g\n"
+        );
+        let done = export(&options(file, "bad", None), false).await;
+        let why = done.code.unwrap_err();
+        assert!(why.ends_with("g.http#bad: body of POST http://h/g: GraphQL variables are not a JSON object: expected value at line 1 column 7"), "{why}");
+        assert_eq!(done.out, "");
     }
 
     #[tokio::test]
