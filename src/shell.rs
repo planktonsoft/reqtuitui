@@ -112,35 +112,44 @@ pub fn open(
     let (tree, moved) = with_old_workspace(&storage, &workspace, tree)?;
     let (envs, envs_moved) = environments(&storage, &workspace, &env_files, root)?;
     let mut app = App::new(tree, envs);
-    restore_cookies(
-        &storage,
-        &mut app,
-        &unread,
-        moved_message(moved, envs_moved),
-    )?;
+    let legacy = restore_cookies(&storage, &mut app)?;
+    let unread_globals = restore_globals(&storage, &mut app);
+    let news = startup_status(&legacy, &unread, moved_message(moved, envs_moved));
+    app.status_message = joined([news, unread_globals]).or(app.status_message.take());
     Ok((storage, app, workspace))
 }
 
-/// What moved from the database at startup, in one status line.
-fn moved_message(requests: Option<String>, environments: Option<String>) -> Option<String> {
-    [requests, environments]
+/// `lines` that are there, in one status line; none when none is there.
+fn joined(lines: [Option<String>; 2]) -> Option<String> {
+    lines
         .into_iter()
         .flatten()
         .reduce(|a, b| format!("{a} {b}"))
 }
 
-/// Loads the cookie jar, drops expired and legacy cookies, and sets the startup status line.
-fn restore_cookies(
-    storage: &StorageManager,
-    app: &mut App,
-    unread: &[LoadError],
-    moved: Option<String>,
-) -> Result<(), StorageError> {
+/// What moved from the database at startup, in one status line.
+fn moved_message(requests: Option<String>, environments: Option<String>) -> Option<String> {
+    joined([requests, environments])
+}
+
+/// Puts the saved cookie jar, less its expired cookies, in `app`, giving the names of the
+/// cookies older versions saved without a host, which it removes.
+fn restore_cookies(storage: &StorageManager, app: &mut App) -> Result<Vec<String>, StorageError> {
     app.clock = unix_now();
     app.cookie_jar = storage.load_cookie_jar()?.without_expired(app.clock);
-    let legacy = storage.take_legacy_cookie_names()?;
-    app.status_message = startup_status(&legacy, unread, moved).or(app.status_message.take());
-    Ok(())
+    storage.take_legacy_cookie_names()
+}
+
+/// Puts the project's saved globals in `app`. Globals that can't be read don't stop the
+/// app, which starts with none: the status line it gives says so, with the cause.
+fn restore_globals(storage: &StorageManager, app: &mut App) -> Option<String> {
+    match storage.load_globals() {
+        Ok(globals) => {
+            app.globals = globals;
+            None
+        }
+        Err(e) => Some(format!("❌ Globals not read, starting with none: {e}")),
+    }
 }
 
 /// `tree`, or the workspace older versions saved in the database, moved to files, with
@@ -442,7 +451,7 @@ impl Shell<'_> {
     ) -> Result<Result<Output, String>, Box<dyn Error>> {
         let done = |result: Result<(), String>| Ok(result.map(Output::from));
         match io {
-            Io::SaveCollection | Io::SaveEnvironment(_) | Io::SaveCookies => {
+            Io::SaveCollection | Io::SaveEnvironment(_) | Io::SaveCookies | Io::SaveGlobals => {
                 done(self.save_io(app, io))
             }
             Io::CopyToClipboard(_) | Io::CopyFilledCurl { .. } => done(self.copy_io(app, io)),
@@ -465,7 +474,8 @@ impl Shell<'_> {
         }
     }
 
-    /// Saves what an effect names: the collection, an environment or the cookie jar.
+    /// Saves what an effect names: the collection, an environment, the cookie jar or the
+    /// globals.
     fn save_io(&self, app: &App<'_>, io: Io) -> Result<(), String> {
         match io {
             Io::SaveCollection => chained(self.workspace.save(&app.root_collection)),
@@ -474,6 +484,7 @@ impl Shell<'_> {
                 chained(self.workspace.save_environments(&envs))
             }
             Io::SaveCookies => chained(self.storage.save_cookie_jar(&app.cookie_jar)),
+            Io::SaveGlobals => chained(self.storage.save_globals(&app.globals)),
             other => unreachable!("not a save effect: {other:?}"),
         }
     }
@@ -1146,6 +1157,61 @@ mod tests {
     }
 
     #[test]
+    fn reopen_restores_the_projects_globals_and_not_another_projects() {
+        let dir = TempDir::new();
+        let saved = BTreeMap::from([("token".into(), "t-1".into())]);
+        {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            assert!(app.globals.is_empty(), "none before any were saved");
+            storage.save_globals(&saved).unwrap();
+        }
+        let (_storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        assert_eq!(app.globals, saved);
+        let other = TempDir::new();
+        let (_storage, app, _workspace) = open(&other.path(), &other.ws()).unwrap();
+        assert!(app.globals.is_empty(), "another project has its own");
+    }
+
+    #[test]
+    fn globals_that_cant_be_read_leave_the_app_running_with_none_and_say_why() {
+        let dir = TempDir::new();
+        {
+            let db = sled::open(dir.path()).unwrap();
+            let collections = db.open_tree("collections").unwrap();
+            collections.insert("globals", b"not json".to_vec()).unwrap();
+            db.flush().unwrap();
+        }
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        assert!(app.globals.is_empty());
+        let status = app.status_message.unwrap_or_default();
+        assert!(
+            status.starts_with("❌ Globals not read, starting with none: load globals"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn a_globals_read_failure_still_shows_beside_other_startup_news() {
+        let dir = TempDir::new();
+        {
+            let db = sled::open(dir.path()).unwrap();
+            let collections = db.open_tree("collections").unwrap();
+            collections.insert("globals", b"not json".to_vec()).unwrap();
+            collections
+                .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
+                .unwrap();
+            db.flush().unwrap();
+        }
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let status = app.status_message.unwrap_or_default();
+        assert!(status.contains("sid"), "the cookie news: {status}");
+        assert!(
+            status.contains(" ❌ Globals not read, starting with none: "),
+            "{status}"
+        );
+    }
+
+    #[test]
     fn open_removes_cookies_saved_without_a_host_and_names_them() {
         let dir = TempDir::new();
         {
@@ -1620,6 +1686,13 @@ mod tests {
             Ok(Output::Nothing)
         );
         assert_eq!(storage.load_cookie_jar().unwrap(), app.cookie_jar);
+
+        app.globals = BTreeMap::from([("token".into(), "t-1".into())]);
+        assert_eq!(
+            shell.perform(&app, Io::SaveGlobals).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        assert_eq!(storage.load_globals().unwrap(), app.globals);
 
         let copied = shell
             .perform(&app, Io::CopyToClipboard("x".into()))

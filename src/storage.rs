@@ -2,7 +2,11 @@ use crate::cookies::{CookieJar, StoredCookie};
 use crate::models::{ApiRequest, Collection, Environment};
 use serde::{Deserialize, Serialize};
 use sled::{Db, IVec, Tree};
-use std::{collections::HashMap, error::Error, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+    fmt,
+};
 
 /// A storage failure, naming the operation and the key it was working on.
 /// Keeps the sled or serde error as its source so the cause chain survives.
@@ -48,6 +52,25 @@ const COOKIE_JAR_VERSION: u32 = 1;
 struct CookieJarRecord {
     version: u32,
     cookies: Vec<StoredCookie>,
+}
+
+const GLOBALS_KEY: &str = "globals";
+const GLOBALS_VERSION: u32 = 1;
+
+/// The saved form of the app's globals. `version` lets a later format migrate it.
+#[derive(Serialize, Deserialize)]
+struct GlobalsRecord {
+    version: u32,
+    globals: BTreeMap<String, String>,
+}
+
+/// The error for a record at `key` in a format `version` this build can't read.
+fn unsupported(operation: &'static str, key: &str, version: u32, expected: u32) -> StorageError {
+    StorageError {
+        operation,
+        key: key.to_string(),
+        source: format!("format version {version} is not supported (expected {expected})").into(),
+    }
 }
 
 /// Puts a `.gitignore` of `*` in the database folder, so git skips the folder in any
@@ -281,15 +304,8 @@ impl StorageManager {
         let record: CookieJarRecord =
             serde_json::from_slice(&data).map_err(context(OP, COOKIE_JAR_KEY))?;
         if record.version != COOKIE_JAR_VERSION {
-            return Err(StorageError {
-                operation: OP,
-                key: COOKIE_JAR_KEY.to_string(),
-                source: format!(
-                    "format version {} is not supported (expected {COOKIE_JAR_VERSION})",
-                    record.version
-                )
-                .into(),
-            });
+            let version = record.version;
+            return Err(unsupported(OP, COOKIE_JAR_KEY, version, COOKIE_JAR_VERSION));
         }
         Ok(CookieJar::from_cookies(record.cookies))
     }
@@ -308,6 +324,35 @@ impl StorageManager {
         self.collections_tree
             .flush()
             .map_err(context(OP, COOKIE_JAR_KEY))?;
+        Ok(())
+    }
+
+    /// The globals the app saved for this project, or none if it saved none.
+    pub fn load_globals(&self) -> Result<BTreeMap<String, String>, StorageError> {
+        const OP: &str = "load globals";
+        let found = (self.collections_tree.get(GLOBALS_KEY)).map_err(context(OP, GLOBALS_KEY))?;
+        let Some(data) = found else {
+            return Ok(BTreeMap::new());
+        };
+        let record: GlobalsRecord =
+            serde_json::from_slice(&data).map_err(context(OP, GLOBALS_KEY))?;
+        match record.version {
+            GLOBALS_VERSION => Ok(record.globals),
+            version => Err(unsupported(OP, GLOBALS_KEY, version, GLOBALS_VERSION)),
+        }
+    }
+
+    /// Saves `globals` as this project's, in place of those saved before.
+    pub fn save_globals(&self, globals: &BTreeMap<String, String>) -> Result<(), StorageError> {
+        const OP: &str = "save globals";
+        let record = GlobalsRecord {
+            version: GLOBALS_VERSION,
+            globals: globals.clone(),
+        };
+        let data = serde_json::to_vec(&record).map_err(context(OP, GLOBALS_KEY))?;
+        (self.collections_tree.insert(GLOBALS_KEY, data)).map_err(context(OP, GLOBALS_KEY))?;
+        // Flushed as the cookie jar is: a crash right after a login keeps its token.
+        (self.collections_tree.flush()).map_err(context(OP, GLOBALS_KEY))?;
         Ok(())
     }
 
@@ -457,6 +502,36 @@ mod tests {
         let jar = CookieJar::default().store(cookie, 0);
         t.storage.save_cookie_jar(&jar).unwrap();
         assert_eq!(t.storage.load_cookie_jar().unwrap(), jar);
+    }
+
+    #[test]
+    fn globals_are_none_until_saved_then_read_back_as_saved() {
+        let t = temp_storage();
+        assert_eq!(t.storage.load_globals().unwrap(), BTreeMap::new());
+        let globals = BTreeMap::from([("token".into(), "t-1".into()), ("n".into(), "".into())]);
+        t.storage.save_globals(&globals).unwrap();
+        assert_eq!(t.storage.load_globals().unwrap(), globals);
+        t.storage.save_globals(&BTreeMap::new()).unwrap();
+        assert_eq!(t.storage.load_globals().unwrap(), BTreeMap::new());
+    }
+
+    #[test]
+    fn globals_in_an_unknown_version_or_unreadable_are_an_error() {
+        let t = temp_storage();
+        let insert = |data: &[u8]| {
+            (t.storage
+                .collections_tree
+                .insert(GLOBALS_KEY, data.to_vec()))
+            .unwrap();
+        };
+        insert(br#"{"version":2,"globals":{}}"#);
+        assert_eq!(
+            t.storage.load_globals().unwrap_err().to_string(),
+            "load globals \"globals\": format version 2 is not supported (expected 1)"
+        );
+        insert(b"not json");
+        let err = t.storage.load_globals().unwrap_err().to_string();
+        assert!(err.starts_with("load globals \"globals\": "), "{err}");
     }
 
     #[test]

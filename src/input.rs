@@ -21,6 +21,7 @@ use crate::body_files;
 use crate::cookies::{CookieError, CookieJar};
 use crate::curl_export;
 use crate::errors;
+use crate::globals;
 use crate::handler::{self, HandlerOutcome};
 use crate::headers;
 use crate::history::{self, HistoryEntry, HistoryKey};
@@ -61,6 +62,8 @@ pub enum Io {
     SaveEnvironment(Environment),
     /// Persist `app.cookie_jar`.
     SaveCookies,
+    /// Persist `app.globals`, as this project's.
+    SaveGlobals,
     CopyToClipboard(String),
     /// Copy `request` as a curl command with `env`'s values filled in and the jar's cookies
     /// that apply to it now (the clock is the shell's); `insecure` adds `-k`.
@@ -392,6 +395,7 @@ const POPUPS: &[Popup] = &[
         Some(PasteInto::Line(TextLine::Filter)),
     ),
     (|app| app.history_list.is_some(), Context::History, None),
+    (|app| app.globals_view.is_some(), Context::Globals, None),
     (
         |app| app.auth_form.is_some(),
         Context::Auth,
@@ -788,6 +792,15 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
         app.history_list = None;
         vec![]
     }),
+    (Action::OpenGlobals, open_globals),
+    (Action::GlobalsDown, |app| move_in_globals(app, 1)),
+    (Action::GlobalsUp, |app| move_in_globals(app, -1)),
+    (Action::DeleteGlobal, delete_global),
+    (Action::ClearGlobals, clear_globals),
+    (Action::CloseGlobals, |app| {
+        app.globals_view = None;
+        vec![]
+    }),
     (Action::AuthUp, |app| auth_arrow(app, KeyCode::Up)),
     (Action::AuthDown, |app| auth_arrow(app, KeyCode::Down)),
     (Action::AuthLeft, |app| auth_arrow(app, KeyCode::Left)),
@@ -838,6 +851,68 @@ fn move_in_history(app: &mut App, rows: isize) -> Vec<Effect> {
         list.selected = list.selected.saturating_add_signed(rows).min(last);
     }
     vec![]
+}
+
+/// Opens the globals popup, or says there are none to show.
+fn open_globals(app: &mut App) -> Vec<Effect> {
+    match app.globals.is_empty() {
+        true => set_status(app, "No globals are set.".to_string()),
+        false => app.globals_view = Some(globals::GlobalsView::default()),
+    }
+    vec![]
+}
+
+/// Moves the globals popup's cursor by `rows`.
+fn move_in_globals(app: &mut App, rows: isize) -> Vec<Effect> {
+    if let Some(view) = app.globals_view {
+        app.globals_view = Some(globals::moved(view, rows, app.globals.len()));
+    }
+    vec![]
+}
+
+/// Deletes the global on the popup's row, closing the popup once none is left.
+fn delete_global(app: &mut App) -> Vec<Effect> {
+    let Some(view) = app.globals_view else {
+        return vec![];
+    };
+    let (gone, view) = globals::delete(&mut app.globals, view);
+    app.globals_view = (!app.globals.is_empty()).then_some(view);
+    let cleared: Vec<String> = gone.into_iter().collect();
+    globals_saved(app, &cleared)
+}
+
+/// Deletes every global, closing the popup.
+fn clear_globals(app: &mut App) -> Vec<Effect> {
+    let cleared: Vec<String> = std::mem::take(&mut app.globals).into_keys().collect();
+    app.globals_view = None;
+    globals_saved(app, &cleared)
+}
+
+/// Saves the globals once `cleared` are deleted, saying so when the save is done.
+fn globals_saved(app: &mut App, cleared: &[String]) -> Vec<Effect> {
+    let message = globals::cleared(cleared);
+    match cleared.is_empty() {
+        true => {
+            set_status(app, message);
+            vec![]
+        }
+        false => vec![Effect::report(Io::SaveGlobals, message, GLOBALS_NOT_SAVED)],
+    }
+}
+
+/// The start of the status line when the globals could not be saved.
+const GLOBALS_NOT_SAVED: &str = "❌ Globals not saved";
+
+/// The save of the globals after a script or handler changed them, if it did.
+fn save_changed_globals(changes: &[handler::GlobalChange]) -> Option<Effect> {
+    (!changes.is_empty()).then(|| {
+        Effect::new(
+            Io::SaveGlobals,
+            Then::ReportFailure {
+                failed: GLOBALS_NOT_SAVED,
+            },
+        )
+    })
 }
 
 /// Passes an arrow key to the auth form.
@@ -1960,11 +2035,14 @@ fn pre_request_ran(
     };
     let names = outcome.names(&app.globals, &pending.request.in_place);
     handler::apply(&mut app.globals, &outcome.changes);
+    let save = save_changed_globals(&outcome.changes);
     if pending.purpose == Purpose::Send && !outcome.logs.is_empty() {
         app.pre_request_logs
             .insert(pending.request.id.clone(), outcome.logs);
     }
-    proceed(app, pending, &names).into_iter().collect()
+    save.into_iter()
+        .chain(proceed(app, pending, &names))
+        .collect()
 }
 
 /// The start of the status line when a request is not sent or copied.
@@ -2189,10 +2267,7 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
             vec![]
         }
         UiMessage::RequestCompleted(id, result) => request_completed(app, id, result),
-        UiMessage::HandlersRan(id, outcome) => {
-            handlers_ran(app, id, outcome);
-            vec![]
-        }
+        UiMessage::HandlersRan(id, outcome) => handlers_ran(app, id, outcome),
         UiMessage::PreRequestRan(pending, outcome) => pre_request_ran(app, pending, outcome),
         UiMessage::Agent(event) => agent_event(app, event),
     }
@@ -2303,8 +2378,9 @@ fn unsaved_edits(app: &App) -> bool {
 /// Applies `outcome`, what request `id`'s response handlers did, to the app: their changes
 /// go to the globals, the outcome is kept for the response pane, and its summary goes to
 /// the status line, naming the request unless it is selected.
-fn handlers_ran(app: &mut App, id: String, outcome: HandlerOutcome) {
+fn handlers_ran(app: &mut App, id: String, outcome: HandlerOutcome) -> Vec<Effect> {
     handler::apply(&mut app.globals, &outcome.changes);
+    let save = save_changed_globals(&outcome.changes);
     // What the pre-request scripts logged, kept when the response came, goes first.
     let before = app.handler_results.remove(&id).map(|o| o.logs);
     let outcome = handler::after_logs(before.unwrap_or_default(), Some(outcome))
@@ -2319,6 +2395,7 @@ fn handlers_ran(app: &mut App, id: String, outcome: HandlerOutcome) {
         }
     }
     app.handler_results.insert(id, outcome);
+    save.into_iter().collect()
 }
 
 fn request_started(app: &mut App, id: String) {
@@ -5643,6 +5720,81 @@ mod tests {
 
     /// Runs the scripts `effect` hands the worker, as the worker would, and hands back
     /// what they did.
+    #[test]
+    fn f8_shows_the_globals_or_says_there_are_none() {
+        let mut app = app();
+        assert!(step(&mut app, key(KeyCode::F(8))).is_empty());
+        assert_eq!(
+            (app.globals_view, status(&app)),
+            (None, "No globals are set.")
+        );
+        app.globals = BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
+        assert!(step(&mut app, key(KeyCode::F(8))).is_empty());
+        assert_eq!(app.globals_view, Some(globals::GlobalsView { selected: 0 }));
+        step(&mut app, key(KeyCode::Char('j')));
+        step(&mut app, key(KeyCode::Down));
+        assert_eq!(app.globals_view, Some(globals::GlobalsView { selected: 1 }));
+        step(&mut app, key(KeyCode::Char('k')));
+        assert_eq!(app.globals_view, Some(globals::GlobalsView { selected: 0 }));
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.globals_view, None);
+        assert_eq!(app.globals.len(), 2, "closing deletes nothing");
+    }
+
+    #[test]
+    fn d_deletes_the_selected_global_and_saves_saying_so_once_saved() {
+        let mut app = app();
+        app.globals = BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
+        step(&mut app, key(KeyCode::F(8)));
+        step(&mut app, key(KeyCode::Down));
+        let save = only(step(&mut app, key(KeyCode::Char('d'))));
+        assert!(matches!(save.io, Io::SaveGlobals), "{save:?}");
+        assert_report(&save, "🧹 Global 'b' cleared.", GLOBALS_NOT_SAVED);
+        assert_eq!(app.globals, BTreeMap::from([("a".into(), "1".into())]));
+        assert_eq!(app.globals_view, Some(globals::GlobalsView { selected: 0 }));
+        only(step(&mut app, key(KeyCode::Char('d'))));
+        assert_eq!(
+            (app.globals.len(), app.globals_view),
+            (0, None),
+            "the last closes it"
+        );
+    }
+
+    #[test]
+    fn shift_d_deletes_every_global_and_closes_the_popup() {
+        let mut app = app();
+        app.globals = BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
+        step(&mut app, key(KeyCode::F(8)));
+        let save = only(step(&mut app, key(KeyCode::Char('D'))));
+        assert!(matches!(save.io, Io::SaveGlobals), "{save:?}");
+        assert_report(&save, "🧹 2 globals cleared.", GLOBALS_NOT_SAVED);
+        assert_eq!((app.globals.len(), app.globals_view), (0, None));
+        after(&mut app, save.then, Err("disk full".into()));
+        assert_eq!(status(&app), "❌ Globals not saved: disk full");
+    }
+
+    #[test]
+    fn with_no_globals_left_the_popup_keys_save_nothing() {
+        let mut app = app();
+        app.globals_view = Some(globals::GlobalsView::default());
+        assert!(step(&mut app, key(KeyCode::Char('d'))).is_empty());
+        assert!(clear_globals(&mut app).is_empty());
+        assert_eq!(status(&app), "No globals to clear.");
+        app.globals_view = None;
+        assert!(delete_global(&mut app).is_empty(), "no popup, no delete");
+        assert!(move_in_globals(&mut app, 1).is_empty());
+        assert_eq!(app.globals_view, None);
+    }
+
+    /// Asserts `effect` saves the globals, saying only if that fails.
+    fn assert_saves_globals(effect: &Effect) {
+        assert!(matches!(effect.io, Io::SaveGlobals), "{effect:?}");
+        assert!(
+            matches!(effect.then, Then::ReportFailure { failed } if failed == GLOBALS_NOT_SAVED),
+            "{effect:?}"
+        );
+    }
+
     fn run_scripts(app: &mut App, effect: Effect) -> Vec<Effect> {
         let Io::RunPreRequest {
             pending,
@@ -5668,7 +5820,8 @@ mod tests {
              client.global.set('a', 'changed'); client.log('ran')",
         );
         let effect = only(step(&mut app, key(KeyCode::F(5))));
-        let sent = only(run_scripts(&mut app, effect));
+        let [save, sent]: [Effect; 2] = run_scripts(&mut app, effect).try_into().unwrap();
+        assert_saves_globals(&save);
         let Io::SendRequest(req, _) = sent.io else {
             panic!("expected SendRequest");
         };
@@ -6017,16 +6170,19 @@ mod tests {
             ],
             &[true],
         );
-        assert!(
-            on_ui_message(&mut app, UiMessage::HandlersRan("r1".into(), ran.clone())).is_empty()
-        );
+        let save = only(on_ui_message(
+            &mut app,
+            UiMessage::HandlersRan("r1".into(), ran.clone()),
+        ));
+        assert_saves_globals(&save);
         assert_eq!(app.globals, BTreeMap::from([("b".into(), "2".into())]));
         assert_eq!(app.handler_results["r1"], ran);
         assert_eq!(status(&app), "✅ 1 test passed");
 
-        on_ui_message(
-            &mut app,
-            UiMessage::HandlersRan("r2".into(), outcome(vec![], &[false])),
+        let unchanged = UiMessage::HandlersRan("r2".into(), outcome(vec![], &[false]));
+        assert!(
+            on_ui_message(&mut app, unchanged).is_empty(),
+            "nothing to save"
         );
         assert_eq!(status(&app), "'Two': ❌ 1 of 1 tests failed: t");
         app.status_message = None;

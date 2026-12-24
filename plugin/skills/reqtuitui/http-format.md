@@ -80,7 +80,7 @@ GET {{host}}/me
 Authorization: Bearer {{token}}
 ```
 
-- `client.global.set(name, value)` fills `{{name}}` in later requests of the same run, ahead of the environment. Also `get`, `isEmpty`, `clear`, `clearAll`.
+- `client.global.set(name, value)` fills `{{name}}` in later requests of the same run, ahead of the environment. Also `get`, `isEmpty`, `clear`, `clearAll`. Each `run`, `send` and `mcp` call starts with no globals; the ones the app keeps for the project (F8 shows them) are never read or written by them.
 - `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. A failed test fails the request (exit 1).
 - `client.log(...)` lines come back in the output's `logs`.
 - `response.status`, `response.body` (parsed when JSON, else text), `response.headers.valueOf(name)` and `valuesOf(name)`, `response.contentType.mimeType` and `charset`.

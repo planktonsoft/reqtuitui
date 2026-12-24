@@ -70,6 +70,10 @@ const POPUPS: &[Popup] = &[
         |f, app| render_history_popup(f, app),
     ),
     (
+        |app| app.globals_view.is_some(),
+        |f, app| render_globals_popup(f, app),
+    ),
+    (
         |app| app.pending_delete.is_some(),
         |f, app| render_delete_popup(f, app),
     ),
@@ -285,6 +289,27 @@ fn render_history_popup(f: &mut Frame, app: &App) {
         .block(Block::default().title(title).borders(Borders::ALL))
         .highlight_style(app.theme.focused().add_modifier(Modifier::REVERSED));
     let mut state = ListState::default().with_selected(Some(list.selected));
+    f.render_stateful_widget(widget, area, &mut state);
+}
+
+/// The globals the scripts set, as `name = value`, with the selected one highlighted.
+fn render_globals_popup(f: &mut Frame, app: &App) {
+    let Some(view) = app.globals_view else {
+        return;
+    };
+    let area = centered_rect(70, 50, f.area());
+    f.render_widget(Clear, area);
+    let rows: Vec<ListItem> = (crate::globals::rows(&app.globals).into_iter())
+        .map(ListItem::new)
+        .collect();
+    let title = format!(
+        " Globals ({} set; d delete, D delete all, Esc close) ",
+        app.globals.len()
+    );
+    let widget = List::new(rows)
+        .block(Block::default().title(title).borders(Borders::ALL))
+        .highlight_style(app.theme.focused().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(Some(view.selected));
     f.render_stateful_widget(widget, area, &mut state);
 }
 
@@ -1269,8 +1294,27 @@ mod tests {
     }
 
     #[test]
+    fn the_globals_popup_lists_each_global_with_its_value() {
+        let mut app = sample_app();
+        app.globals = std::collections::BTreeMap::from([
+            ("token".into(), "t-1".into()),
+            ("user".into(), "ada".into()),
+        ]);
+        app.globals_view = Some(crate::globals::GlobalsView { selected: 1 });
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains("Globals (2 set; d delete, D delete all, Esc close)"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("token = t-1") && screen.contains("user = ada"),
+            "{screen}"
+        );
+    }
+
+    #[test]
     fn render_draws_each_open_popup() {
-        let setters: [fn(&mut App); 9] = [
+        let setters: [fn(&mut App); 10] = [
             |a| {
                 a.history_list = Some(crate::app::HistoryList {
                     title: "List users".into(),
@@ -1296,6 +1340,10 @@ mod tests {
             |a| a.env_var_popup_open = true,
             |a| a.import_popup_open = true,
             |a| a.cookie_popup_open = true,
+            |a| {
+                a.globals = std::collections::BTreeMap::from([("token".into(), "t-1".into())]);
+                a.globals_view = Some(crate::globals::GlobalsView::default());
+            },
             |a| {
                 a.zoom_editor_open = true;
                 a.focus = Focus::BodyEditor;

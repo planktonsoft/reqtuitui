@@ -257,9 +257,11 @@ pub struct App<'a> {
     pub cookie_popup_open: bool,
     pub cookie_input: tui_textarea::TextArea<'a>,
     pub cookie_jar: CookieJar,
-    /// Variables response handlers set with `client.global.set`, kept until the app quits,
-    /// as JetBrains keeps them until the IDE restarts.
+    /// Variables scripts and response handlers set with `client.global.set`, saved for the
+    /// project after each change and read back at startup, as JetBrains keeps them.
     pub globals: BTreeMap<String, String>,
+    /// The globals popup, when open.
+    pub globals_view: Option<crate::globals::GlobalsView>,
     /// What each request's response handlers did on its latest response, by request id.
     pub handler_results: HashMap<String, HandlerOutcome>,
     /// What each request's pre-request scripts logged for the send in flight, by request
@@ -357,6 +359,7 @@ impl<'a> App<'a> {
             loading_requests: HashSet::new(),
             responses: HashMap::new(),
             globals: BTreeMap::new(),
+            globals_view: None,
             handler_results: HashMap::new(),
             pre_request_logs: HashMap::new(),
             pending_saves: HashMap::new(),

@@ -1036,6 +1036,46 @@ GET http://h/{{g}}
         );
     }
 
+    /// `send` and `mcp` start from the same [`State`], so this holds for them too.
+    #[tokio::test]
+    async fn a_run_neither_reads_nor_writes_the_globals_the_app_saved() {
+        let dir = TempDir::new();
+        let db = dir.0.join(crate::DB_PATH);
+        let saved = BTreeMap::from([("t".into(), "saved".into())]);
+        {
+            let storage = crate::storage::StorageManager::new(db.to_str().unwrap()).unwrap();
+            storage.save_globals(&saved).unwrap();
+        }
+        let file = dir.put(
+            "a.http",
+            "### first\nGET http://h/{{t}}\n\n\
+             ### set\nGET http://h/set\n\n> {% client.global.set('t', 'new'); %}\n\n\
+             ### after\nGET http://h/{{t}}\n",
+        );
+        let sent = Sent::default();
+        let mut out = vec![];
+        run_with(&options(vec![file], None), &fake(sent.clone()), &mut out)
+            .await
+            .unwrap();
+        let urls: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            ["http://h/set", "http://h/new"],
+            "first has no t to fill"
+        );
+        let storage = crate::storage::StorageManager::new(db.to_str().unwrap()).unwrap();
+        assert_eq!(
+            storage.load_globals().unwrap(),
+            saved,
+            "the run's t is not saved"
+        );
+    }
+
     #[test]
     fn a_folder_gives_its_http_files_by_path_and_an_empty_one_is_an_error() {
         let dir = TempDir::new();
