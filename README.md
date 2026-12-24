@@ -349,10 +349,10 @@ WEBSOCKET ws://{{host}}/chat
 %}
 ```
 
-- `send`, `run` and `mcp` connect (`ws://` or `wss://`), send the messages with `{{variables}}` filled in, and print the conversation in order: `> ` before each message sent, `< ` before each one received. `send --json` gives it as `messages`, `[{"direction": "sent"|"received", "text": ...}]`; the status is the handshake's `101` and the headers its answer's.
+- `send`, `run` and `mcp` connect (`ws://` or `wss://`) and send the messages with `{{variables}}` filled in; `send` and `mcp` print the conversation in order, `> ` before each message sent, `< ` before each one received, and `run` reports its tests as for any request. `send --json` gives it as `messages`, `[{"direction": "sent"|"received", "text": ...}]`; the status is the handshake's `101` and the headers its answer's.
 - After the last message, reqtuitui keeps reading until the server says nothing for a second, or closes. `# @timeout N` bounds the whole conversation, 30 seconds without it: a server still silent when a message is awaited fails the request, as does one that closes then.
-- The handshake carries the request's headers and the jar's cookies; `wss://` checks the certificate as an HTTPS request does, `verifyHostCertificate` and the [client certificate](#client-certificates) included. A failed connection or handshake fails the request with the cause.
-- A response handler runs once the socket has closed. `response.body.onEachMessage((message, unsubscribe, output) => ...)` is called with each message the server sent, as text, until it calls `unsubscribe()`; `response.body.onTerminate(() => ...)` is called after. `output(...)` can't send any more and fails the handler.
+- The handshake carries the request's headers but not the jar's cookies, as JetBrains HTTP Client leaves them off; `wss://` checks the certificate as an HTTPS request does, `verifyHostCertificate` and the [client certificate](#client-certificates) included. A failed connection or handshake fails the request with the cause.
+- A response handler runs once the socket has closed. `response.body.onEachMessage((message, unsubscribe, output) => ...)` is called with each message the server sent, as text, until it calls `unsubscribe()`; `response.body.onTerminate(() => ...)` is called after them, once the handler has finished, wherever it was registered. `output(...)` can't send any more and fails the handler.
 - The app can't send one yet: it says so and sends nothing, and `Ctrl + Y` reaches `WEBSOCKET` after `GRAPHQL`. The curl copies, `export oha` and `load` refuse one too, as it is a conversation, not one HTTP request.
 
 ### When a request fails

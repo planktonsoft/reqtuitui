@@ -136,17 +136,8 @@ impl ServerCertVerifier for AnyCertificate {
 /// Opens the socket `opening` asks for and holds its conversation to the end.
 pub async fn converse(opening: Opening) -> Result<Conversation, Failure> {
     let deadline = Instant::now() + opening.deadline;
-    let connect = tokio_tungstenite::connect_async_tls_with_config(
-        opening.request,
-        None,
-        true,
-        Some(Connector::Rustls(Arc::new(opening.tls))),
-    );
     let connect_by = deadline.min(Instant::now() + opening.connect_timeout);
-    let (mut socket, answer) = tokio::time::timeout_at(connect_by, connect)
-        .await
-        .map_err(|_| Failure::Connect("timed out connecting".into()))?
-        .map_err(|e| Failure::Connect(e.into()))?;
+    let (mut socket, answer) = connect(opening.request, opening.tls, connect_by).await?;
     let mut messages = Vec::new();
     let (mut state, actions) = websocket::start(&opening.steps);
     perform(&mut socket, actions, &mut messages).await?;
@@ -166,6 +157,24 @@ pub async fn converse(opening: Opening) -> Result<Conversation, Failure> {
         headers: headers.collect(),
         messages,
     })
+}
+
+/// Opens the socket `request` asks for over `tls`, giving up at `by`.
+async fn connect(
+    request: tungstenite::handshake::client::Request,
+    tls: ClientConfig,
+    by: Instant,
+) -> Result<(Socket, tungstenite::handshake::client::Response), Failure> {
+    let connect = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        None,
+        true,
+        Some(Connector::Rustls(Arc::new(tls))),
+    );
+    tokio::time::timeout_at(by, connect)
+        .await
+        .map_err(|_| Failure::Connect("timed out connecting".into()))?
+        .map_err(|e| Failure::Connect(e.into()))
 }
 
 /// Carries out `actions` on `socket`, recording each message sent.

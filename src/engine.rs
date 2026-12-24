@@ -705,7 +705,7 @@ impl HttpManager {
         cookie_jar: &CookieJar,
     ) -> Result<ApiResponse, RequestError> {
         match req_data.method {
-            HttpMethod::WEBSOCKET => self.converse(req_data, active_env, cookie_jar).await,
+            HttpMethod::WEBSOCKET => self.converse(req_data, active_env).await,
             _ => self.exchange(req_data, active_env, cookie_jar).await,
         }
     }
@@ -715,7 +715,6 @@ impl HttpManager {
         &self,
         req: ApiRequest,
         env: Option<&Environment>,
-        jar: &CookieJar,
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let req = self.with_tokens(req, env).await?;
@@ -726,7 +725,7 @@ impl HttpManager {
             url: url.clone(),
             source,
         };
-        let opening = (self.opening(req, env, jar, &url)).map_err(|(stage, e)| error(stage, e))?;
+        let opening = (self.opening(req, env, &url)).map_err(|(stage, e)| error(stage, e))?;
         let talk = websocket_client::converse(opening)
             .await
             .map_err(|failure| match failure {
@@ -744,21 +743,20 @@ impl HttpManager {
         })
     }
 
-    /// What opening `req`'s socket at `url` takes: its headers and the jar's cookies, the
-    /// environment's TLS settings, and its messages with `{{variables}}` filled; on
-    /// failure, with the stage that failed.
+    /// What opening `req`'s socket at `url` takes: its headers, the environment's TLS
+    /// settings, and its messages with `{{variables}}` filled; on failure, with the stage
+    /// that failed. The jar's cookies stay off the handshake, as JetBrains HTTP Client
+    /// leaves them off.
     fn opening(
         &self,
         req: ApiRequest,
         env: Option<&Environment>,
-        jar: &CookieJar,
         url: &str,
     ) -> Result<websocket_client::Opening, (RequestStage, BoxError)> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         // No body type: a type implied by the messages is not the upgrade's to carry.
-        let mut headers = build_headers(req.headers, &BodyType::None, &self.parser, env)
+        let headers = build_headers(req.headers, &BodyType::None, &self.parser, env)
             .map_err(|e| (RequestStage::Header { name: e.name }, e.source))?;
-        add_cookies_for(&mut headers, jar, url);
         let mut request =
             (url.into_client_request()).map_err(|e| (RequestStage::Connect, e.into()))?;
         request.headers_mut().extend(headers);
@@ -1738,7 +1736,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_handshake_carries_the_requests_headers_and_the_jars_cookies() {
+    async fn the_handshake_carries_the_requests_headers_but_not_the_jars_cookies() {
         let addr = websocket_server(Peer::Greet).await;
         let url = format!("ws://{addr}/");
         let (jar, _) = CookieJar::default()
@@ -1755,7 +1753,7 @@ mod tests {
             .execute(request, None, &jar)
             .await
             .unwrap();
-        assert_eq!(said(&response), ["< x-token=t-1; cookie=s=1"]);
+        assert_eq!(said(&response), ["< x-token=t-1; cookie="]);
     }
 
     #[tokio::test]

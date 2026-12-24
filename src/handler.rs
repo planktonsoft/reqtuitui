@@ -170,7 +170,8 @@ const response = (() => {
           fn(message, unsubscribe, output);
         }
       },
-      onTerminate(fn) { fn(); },
+      // The end comes after every message, so it waits for the script to finish.
+      onTerminate(fn) { __terminated.push(fn); },
     };
   } else if (/[/+]json$/i.test(mimeType)) {
     try { body = JSON.parse(body); } catch (_) { /* a broken JSON body stays text */ }
@@ -202,11 +203,14 @@ pub fn run(
     // JSON is valid JavaScript, so the data goes in as literals.
     let setup = format!(
         "const __globals = {};\nconst __response = {};\n\
-         const __out = {{ changes: [], tests: [], logs: [] }};\n{CLIENT}{RESPONSE}",
+         const __out = {{ changes: [], tests: [], logs: [] }};\nconst __terminated = [];\n\
+         {CLIENT}{RESPONSE}",
         json(globals),
         json(&data),
     );
-    match evaluate::<HandlerOutcome>(&setup, script, |_| Ok(())) {
+    // A new line first, so a closing `//` comment in the script can't swallow the call.
+    let script = format!("{script}\nfor (const fn of __terminated) fn();");
+    match evaluate::<HandlerOutcome>(&setup, &script, |_| Ok(())) {
         Ok((outcome, error)) => HandlerOutcome { error, ..outcome },
         Err(e) => stopped(format!("handler {e}")),
     }
@@ -418,6 +422,22 @@ mod tests {
             messages: Some(std::iter::once(sent).chain(back).collect()),
             ..response(101, "application/json", "> hi")
         }
+    }
+
+    #[test]
+    fn the_end_comes_after_every_message_whichever_is_registered_first() {
+        let script = r#"
+            const seen = [];
+            response.body.onTerminate(() => seen.push("end"));
+            response.body.onEachMessage((message) => seen.push(message));
+            response.body.onTerminate(() => client.global.set("seen", seen.join("|")));
+            // a closing comment"#;
+        let out = run(script, &conversation(&["a", "b"]), &none());
+        assert_eq!(out.error, None);
+        assert_eq!(
+            after(&none(), &out),
+            BTreeMap::from([("seen".into(), "a|b|end".into())])
+        );
     }
 
     #[test]
