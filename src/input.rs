@@ -870,7 +870,7 @@ fn move_in_globals(app: &mut App, rows: isize) -> Vec<Effect> {
     vec![]
 }
 
-/// Deletes the global on the popup's row and saves the rest; the popup closes on the last.
+/// Deletes the global on the popup's row, closing the popup once none is left.
 fn delete_global(app: &mut App) -> Vec<Effect> {
     let Some(view) = app.globals_view else {
         return vec![];
@@ -881,7 +881,7 @@ fn delete_global(app: &mut App) -> Vec<Effect> {
     globals_saved(app, &cleared)
 }
 
-/// Deletes every global, saves that, and closes the popup.
+/// Deletes every global, closing the popup.
 fn clear_globals(app: &mut App) -> Vec<Effect> {
     let cleared: Vec<String> = std::mem::take(&mut app.globals).into_keys().collect();
     app.globals_view = None;

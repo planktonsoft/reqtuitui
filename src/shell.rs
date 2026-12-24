@@ -112,37 +112,32 @@ pub fn open(
     let (tree, moved) = with_old_workspace(&storage, &workspace, tree)?;
     let (envs, envs_moved) = environments(&storage, &workspace, &env_files, root)?;
     let mut app = App::new(tree, envs);
-    restore_cookies(
-        &storage,
-        &mut app,
-        &unread,
-        moved_message(moved, envs_moved),
-    )?;
+    let legacy = restore_cookies(&storage, &mut app)?;
+    let unread_globals = restore_globals(&storage, &mut app);
+    let news = startup_status(&legacy, &unread, moved_message(moved, envs_moved));
+    app.status_message = joined([news, unread_globals]).or(app.status_message.take());
     Ok((storage, app, workspace))
 }
 
-/// What moved from the database at startup, in one status line.
-fn moved_message(requests: Option<String>, environments: Option<String>) -> Option<String> {
-    [requests, environments]
+/// `lines` that are there, in one status line; none when none is there.
+fn joined(lines: [Option<String>; 2]) -> Option<String> {
+    lines
         .into_iter()
         .flatten()
         .reduce(|a, b| format!("{a} {b}"))
 }
 
-/// Loads the cookie jar, drops expired and legacy cookies, and sets the startup status line.
-fn restore_cookies(
-    storage: &StorageManager,
-    app: &mut App,
-    unread: &[LoadError],
-    moved: Option<String>,
-) -> Result<(), StorageError> {
+/// What moved from the database at startup, in one status line.
+fn moved_message(requests: Option<String>, environments: Option<String>) -> Option<String> {
+    joined([requests, environments])
+}
+
+/// Puts the saved cookie jar, less its expired cookies, in `app`, giving the names of the
+/// cookies older versions saved without a host, which it removes.
+fn restore_cookies(storage: &StorageManager, app: &mut App) -> Result<Vec<String>, StorageError> {
     app.clock = unix_now();
     app.cookie_jar = storage.load_cookie_jar()?.without_expired(app.clock);
-    let legacy = storage.take_legacy_cookie_names()?;
-    let unread_globals = restore_globals(storage, app);
-    app.status_message =
-        (startup_status(&legacy, unread, moved).or(unread_globals)).or(app.status_message.take());
-    Ok(())
+    storage.take_legacy_cookie_names()
 }
 
 /// Puts the project's saved globals in `app`. Globals that can't be read don't stop the
@@ -479,7 +474,8 @@ impl Shell<'_> {
         }
     }
 
-    /// Saves what an effect names: the collection, an environment or the cookie jar.
+    /// Saves what an effect names: the collection, an environment, the cookie jar or the
+    /// globals.
     fn save_io(&self, app: &App<'_>, io: Io) -> Result<(), String> {
         match io {
             Io::SaveCollection => chained(self.workspace.save(&app.root_collection)),
@@ -1190,6 +1186,27 @@ mod tests {
         let status = app.status_message.unwrap_or_default();
         assert!(
             status.starts_with("❌ Globals not read, starting with none: load globals"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn a_globals_read_failure_still_shows_beside_other_startup_news() {
+        let dir = TempDir::new();
+        {
+            let db = sled::open(dir.path()).unwrap();
+            let collections = db.open_tree("collections").unwrap();
+            collections.insert("globals", b"not json".to_vec()).unwrap();
+            collections
+                .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
+                .unwrap();
+            db.flush().unwrap();
+        }
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let status = app.status_message.unwrap_or_default();
+        assert!(status.contains("sid"), "the cookie news: {status}");
+        assert!(
+            status.contains(" ❌ Globals not read, starting with none: "),
             "{status}"
         );
     }
