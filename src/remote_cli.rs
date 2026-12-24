@@ -263,6 +263,7 @@ mod tests {
                     execute: |req: crate::models::ApiRequest, _env, _jar| -> Execution {
                         Box::pin(async move {
                             Ok(ApiResponse {
+                                messages: None,
                                 status_code: 204,
                                 headers: vec![],
                                 body: String::new(),

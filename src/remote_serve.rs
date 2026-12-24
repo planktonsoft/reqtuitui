@@ -253,6 +253,7 @@ GET http://h/fail
                     return Err("refused".to_string());
                 }
                 Ok(ApiResponse {
+                    messages: None,
                     status_code: 200,
                     headers: vec![],
                     body: r#"{"token":"t-1"}"#.into(),

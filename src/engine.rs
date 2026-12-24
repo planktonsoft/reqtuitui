@@ -18,6 +18,8 @@ use crate::errors;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, RequestBody};
 use crate::oauth::{self, ClientCredentials, Token};
 use crate::parser::TemplateParser;
+use crate::websocket;
+use crate::websocket_client;
 
 pub struct HttpManager {
     /// Checks TLS certificates; used unless the request's environment turned checks off.
@@ -293,6 +295,10 @@ pub enum RequestStage {
     Client,
     /// Reading the client certificate its environment names.
     Certificate,
+    /// Opening its WebSocket: connecting, TLS or the handshake.
+    Connect,
+    /// Exchanging its WebSocket's messages.
+    Converse,
 }
 
 /// Adds the jar's cookies for `url`, `@no-cookie-jar` or not: as in JetBrains HTTP Client,
@@ -353,9 +359,6 @@ impl RequestStage {
     fn words(&self) -> (String, String) {
         match self {
             RequestStage::Header { name } => (format!("header {name:?} of"), String::new()),
-            RequestStage::Body => ("body of".into(), String::new()),
-            RequestStage::Client => ("client for".into(), String::new()),
-            RequestStage::Certificate => ("client certificate for".into(), String::new()),
             RequestStage::Token { id } => (format!("auth token {id:?} for"), String::new()),
             RequestStage::Send { hint } => (
                 "send".into(),
@@ -364,6 +367,20 @@ impl RequestStage {
             RequestStage::ReadBody { status } => {
                 ("read body of".into(), format!(" (status {status})"))
             }
+            plain => (plain.plain().unwrap_or_default().into(), String::new()),
+        }
+    }
+
+    /// The words before the request for a stage that names nothing more; none for one
+    /// that does.
+    fn plain(&self) -> Option<&'static str> {
+        match self {
+            RequestStage::Body => Some("body of"),
+            RequestStage::Client => Some("client for"),
+            RequestStage::Certificate => Some("client certificate for"),
+            RequestStage::Connect => Some("connect"),
+            RequestStage::Converse => Some("talk to"),
+            _ => None,
         }
     }
 }
@@ -679,8 +696,89 @@ impl HttpManager {
     }
 
     /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
-    /// `cookie_jar` that belong to the resolved URL.
+    /// `cookie_jar` that belong to the resolved URL: a WebSocket request as a conversation,
+    /// any other as one HTTP exchange.
     pub async fn execute(
+        &self,
+        req_data: ApiRequest,
+        active_env: Option<&Environment>,
+        cookie_jar: &CookieJar,
+    ) -> Result<ApiResponse, RequestError> {
+        match req_data.method {
+            HttpMethod::WEBSOCKET => self.converse(req_data, active_env, cookie_jar).await,
+            _ => self.exchange(req_data, active_env, cookie_jar).await,
+        }
+    }
+
+    /// Holds the WebSocket conversation `req` asks for, as [`HttpManager::execute`] says.
+    async fn converse(
+        &self,
+        req: ApiRequest,
+        env: Option<&Environment>,
+        jar: &CookieJar,
+    ) -> Result<ApiResponse, RequestError> {
+        let start_time = Instant::now();
+        let req = self.with_tokens(req, env).await?;
+        let url = self.parser.parse_string(&req.url, env);
+        let error = |stage, source: BoxError| RequestError {
+            stage,
+            method: map_method(HttpMethod::WEBSOCKET),
+            url: url.clone(),
+            source,
+        };
+        let opening = (self.opening(req, env, jar, &url)).map_err(|(stage, e)| error(stage, e))?;
+        let talk = websocket_client::converse(opening)
+            .await
+            .map_err(|failure| match failure {
+                websocket_client::Failure::Connect(e) => error(RequestStage::Connect, e),
+                websocket_client::Failure::Converse(e) => error(RequestStage::Converse, e),
+            })?;
+        Ok(ApiResponse {
+            status_code: talk.status,
+            headers: talk.headers,
+            body: websocket::transcript(&talk.messages),
+            duration_ms: start_time.elapsed().as_millis(),
+            url,
+            raw: None,
+            messages: Some(talk.messages),
+        })
+    }
+
+    /// What opening `req`'s socket at `url` takes: its headers and the jar's cookies, the
+    /// environment's TLS settings, and its messages with `{{variables}}` filled; on
+    /// failure, with the stage that failed.
+    fn opening(
+        &self,
+        req: ApiRequest,
+        env: Option<&Environment>,
+        jar: &CookieJar,
+        url: &str,
+    ) -> Result<websocket_client::Opening, (RequestStage, BoxError)> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // No body type: a type implied by the messages is not the upgrade's to carry.
+        let mut headers = build_headers(req.headers, &BodyType::None, &self.parser, env)
+            .map_err(|e| (RequestStage::Header { name: e.name }, e.source))?;
+        add_cookies_for(&mut headers, jar, url);
+        let mut request =
+            (url.into_client_request()).map_err(|e| (RequestStage::Connect, e.into()))?;
+        request.headers_mut().extend(headers);
+        let identity = (self.identity(env)).map_err(|e| (RequestStage::Certificate, e))?;
+        let settings = ClientSettings::for_request(env, &req.directives);
+        let pem = identity.as_ref().map(|identity| identity.pem.as_slice());
+        let tls = websocket_client::tls(settings.accept_invalid_certs, pem)
+            .map_err(|e| (RequestStage::Client, e.into()))?;
+        let messages = req.body.content.unwrap_or_default();
+        Ok(websocket_client::Opening {
+            request,
+            tls,
+            connect_timeout: settings.connect_timeout,
+            steps: websocket::steps(&self.parser.parse_string(&messages, env)),
+            deadline: req.directives.timeout.unwrap_or(websocket::TIMEOUT),
+        })
+    }
+
+    /// Sends `req_data` as one HTTP exchange, as [`HttpManager::execute`] says.
+    async fn exchange(
         &self,
         req_data: ApiRequest,
         active_env: Option<&Environment>,
@@ -749,6 +847,7 @@ impl HttpManager {
         let (body, raw) = crate::body_text::decode(bytes.to_vec(), content_type);
 
         Ok(ApiResponse {
+            messages: None,
             status_code,
             headers,
             body,
@@ -777,6 +876,7 @@ mod tests {
         assert_eq!(map_method(HttpMethod::OPTIONS), Method::OPTIONS);
         assert_eq!(map_method(HttpMethod::HEAD), Method::HEAD);
         assert_eq!(map_method(HttpMethod::GRAPHQL), Method::POST);
+        assert_eq!(map_method(HttpMethod::WEBSOCKET).as_str(), "WEBSOCKET");
     }
 
     #[test]
@@ -913,6 +1013,13 @@ mod tests {
     /// certificate signed by its own CA, and refuses one without; with the PEM of such a
     /// client certificate and of its key.
     async fn client_certificate_server() -> (std::net::SocketAddr, String, String) {
+        let (config, cert, key) = client_certificate_config();
+        (serve_tls(config).await, cert, key)
+    }
+
+    /// The TLS settings of a server that asks for a client certificate from its own fresh
+    /// CA, and such a certificate and its key as PEM.
+    fn client_certificate_config() -> (tokio_rustls::rustls::ServerConfig, String, String) {
         use rcgen::{
             BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         };
@@ -945,8 +1052,7 @@ mod tests {
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![server.cert.der().clone()], key)
             .unwrap();
-        let addr = serve_tls(config).await;
-        (addr, client.pem(), client_key.serialize_pem())
+        (config, client.pem(), client_key.serialize_pem())
     }
 
     /// Serves `config` on 127.0.0.1, answering every request with 200 "ok".
@@ -1469,6 +1575,340 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    /// What a test WebSocket server does once a client is connected.
+    #[derive(Clone, Copy)]
+    enum Peer {
+        /// Sends each text message back.
+        Echo,
+        /// Sends the handshake's `X-Token` and `Cookie` headers as one message, then closes.
+        Greet,
+        /// Closes at once.
+        Close,
+        /// Says nothing and waits for the client to go.
+        Silent,
+    }
+
+    /// Plays `peer` on `stream` once its WebSocket handshake is done.
+    #[allow(
+        clippy::result_large_err,
+        reason = "tungstenite fixes the handshake callback's error type"
+    )]
+    async fn play<S>(stream: S, peer: Peer)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let mut greeting = String::new();
+        let read = |request: &Request, response: Response| {
+            let header = |name| {
+                let value = request.headers().get(name);
+                value
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .unwrap_or_default()
+            };
+            greeting = format!("x-token={}; cookie={}", header("x-token"), header("cookie"));
+            Ok(response)
+        };
+        // A client that gives up mid-handshake is not an error in the test.
+        let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, read).await else {
+            return;
+        };
+        match peer {
+            Peer::Echo => {
+                while let Some(Ok(frame)) = socket.next().await {
+                    if let Frame::Text(text) = frame {
+                        socket.send(Frame::Text(text)).await.unwrap();
+                    }
+                }
+            }
+            Peer::Greet => {
+                socket.send(Frame::text(greeting)).await.unwrap();
+                socket.close(None).await.unwrap();
+            }
+            Peer::Close => socket.close(None).await.unwrap(),
+            Peer::Silent => while let Some(Ok(_)) = socket.next().await {},
+        }
+    }
+
+    /// A plain WebSocket server on 127.0.0.1 playing `peer` with each client.
+    async fn websocket_server(peer: Peer) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(play(socket, peer));
+            }
+        });
+        addr
+    }
+
+    /// A WebSocket server over TLS with `config` that echoes.
+    async fn secure_websocket_server(
+        config: tokio_rustls::rustls::ServerConfig,
+    ) -> std::net::SocketAddr {
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                // A verifying client aborts the handshake: expected, not a test failure.
+                if let Ok(tls) = acceptor.clone().accept(socket).await {
+                    tokio::spawn(play(tls, Peer::Echo));
+                }
+            }
+        });
+        addr
+    }
+
+    /// The TLS settings of a server with a fresh self-signed certificate for 127.0.0.1.
+    fn self_signed() -> tokio_rustls::rustls::ServerConfig {
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
+        tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![issued.cert.der().clone()], key)
+            .unwrap()
+    }
+
+    /// A WebSocket request to `url` sending `messages`, giving up after a few seconds so a
+    /// broken conversation fails the test soon.
+    fn websocket(url: String, messages: &str) -> ApiRequest {
+        let directives = crate::directives::Directives {
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        ApiRequest {
+            method: HttpMethod::WEBSOCKET,
+            directives: Box::new(directives),
+            body: RequestBody {
+                body_type: BodyType::RawText,
+                content: Some(messages.into()),
+            },
+            ..get_request(url)
+        }
+    }
+
+    /// `response`'s conversation as `> sent` and `< received` lines.
+    fn said(response: &ApiResponse) -> Vec<String> {
+        let messages = response.messages.as_deref().unwrap();
+        crate::websocket::transcript(messages)
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_websocket_request_sends_its_filled_messages_and_reads_the_replies() {
+        let addr = websocket_server(Peer::Echo).await;
+        let env = Environment {
+            variables: vec![crate::models::EnvVariable {
+                key: "n".into(),
+                value: "2".into(),
+                enabled: true,
+                private: false,
+            }],
+            ..environment(false)
+        };
+        let request = websocket(
+            format!("ws://{addr}/chat"),
+            "===\none\n=== wait-for-server\ntwo {{n}}",
+        );
+        let response = HttpManager::new()
+            .unwrap()
+            .execute(request, Some(&env), &CookieJar::default())
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, 101);
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, _)| name == "sec-websocket-accept"),
+            "{:?}",
+            response.headers
+        );
+        assert_eq!(said(&response), ["> one", "< one", "> two 2", "< two 2"]);
+        assert_eq!(response.body, "> one\n< one\n> two 2\n< two 2");
+        assert_eq!(response.url, format!("ws://{addr}/chat"));
+    }
+
+    #[tokio::test]
+    async fn the_handshake_carries_the_requests_headers_and_the_jars_cookies() {
+        let addr = websocket_server(Peer::Greet).await;
+        let url = format!("ws://{addr}/");
+        let (jar, _) = CookieJar::default()
+            .store_from_headers(
+                &[("Set-Cookie".into(), "s=1".into())],
+                &format!("http://{addr}/"),
+                unix_now(),
+            )
+            .unwrap();
+        let mut request = websocket(url, "");
+        request.headers.insert("X-Token".into(), "t-1".into());
+        let response = HttpManager::new()
+            .unwrap()
+            .execute(request, None, &jar)
+            .await
+            .unwrap();
+        assert_eq!(said(&response), ["< x-token=t-1; cookie=s=1"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_closes_or_stays_silent_while_awaited_fails_the_request() {
+        let manager = HttpManager::new().unwrap();
+        let awaiting = "=== wait-for-server\nnever sent";
+        let addr = websocket_server(Peer::Close).await;
+        let url = format!("ws://{addr}/");
+        let err = manager
+            .execute(
+                websocket(url.clone(), awaiting),
+                None,
+                &CookieJar::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "talk to WEBSOCKET {url}: the server closed the connection before its awaited message"
+            )
+        );
+
+        let addr = websocket_server(Peer::Silent).await;
+        let url = format!("ws://{addr}/");
+        let mut request = websocket(url.clone(), awaiting);
+        request.directives.timeout = Some(Duration::from_millis(200));
+        let started = Instant::now();
+        let err = manager
+            .execute(request, None, &CookieJar::default())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            err.to_string(),
+            format!("talk to WEBSOCKET {url}: no message from the server before the timeout")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_after_the_last_message_ends_the_conversation() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        // A server that says nothing and tells whether the client closed with a Close
+        // frame, as against dropping the connection.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let closed = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(frame)) = socket.next().await {
+                if let Frame::Close(_) = frame {
+                    return true;
+                }
+            }
+            false
+        });
+        let response = HttpManager::new()
+            .unwrap()
+            .execute(
+                websocket(format!("ws://{addr}/"), "hello"),
+                None,
+                &CookieJar::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(said(&response), ["> hello"]);
+        assert!(
+            closed.await.unwrap(),
+            "the client closes with a Close frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_websocket_that_cannot_connect_fails_naming_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(websocket(url.clone(), "hi"), None, &CookieJar::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with(&format!("connect WEBSOCKET {url}: ")),
+            "{err}"
+        );
+        let not_a_socket = websocket("http://h/".into(), "hi");
+        let err = HttpManager::new()
+            .unwrap()
+            .execute(not_a_socket, None, &CookieJar::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("connect WEBSOCKET http://h/: "),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wss_checks_the_certificate_unless_the_environment_turns_checks_off() {
+        let addr = secure_websocket_server(self_signed()).await;
+        let url = format!("wss://{addr}/");
+        let manager = HttpManager::new().unwrap();
+        let send = |env: Environment| {
+            let (manager, url) = (&manager, url.clone());
+            async move {
+                manager
+                    .execute(websocket(url, "hi"), Some(&env), &CookieJar::default())
+                    .await
+            }
+        };
+        let refused = send(environment(false)).await.unwrap_err().to_string();
+        assert!(
+            refused.starts_with(&format!("connect WEBSOCKET {url}: ")),
+            "{refused}"
+        );
+        let response = send(environment(true)).await.unwrap();
+        assert_eq!(said(&response), ["> hi", "< hi"]);
+    }
+
+    #[tokio::test]
+    async fn wss_presents_the_environments_client_certificate() {
+        let (config, cert, key) = client_certificate_config();
+        let addr = secure_websocket_server(config).await;
+        let dir = written(&[("me.crt", &cert), ("me.key", &key)]);
+        let url = format!("wss://{addr}/");
+        let manager = HttpManager::new().unwrap();
+        let send = |env: Environment| {
+            let (manager, url) = (&manager, url.clone());
+            async move {
+                manager
+                    .execute(websocket(url, "hi"), Some(&env), &CookieJar::default())
+                    .await
+            }
+        };
+        let presented = presenting(&dir.join("me.crt"), Some(&dir.join("me.key")));
+        assert_eq!(said(&send(presented).await.unwrap()), ["> hi", "< hi"]);
+        let refused = send(environment(true)).await.unwrap_err().to_string();
+        assert!(
+            refused.starts_with(&format!("connect WEBSOCKET {url}: ")),
+            "{refused}"
+        );
+        let missing = send(presenting(&dir.join("gone.crt"), None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.starts_with(&format!("client certificate for WEBSOCKET {url}: ")),
+            "{missing}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn get_request(url: String) -> ApiRequest {

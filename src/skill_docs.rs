@@ -183,6 +183,7 @@ fn fake()
     |req: ApiRequest, _env, _jar| -> Execution {
         Box::pin(async move {
             Ok(ApiResponse {
+                messages: None,
                 status_code: 200,
                 headers: vec![("content-type".into(), "application/json".into())],
                 body: r#"{"token":"t-1","id":7}"#.into(),

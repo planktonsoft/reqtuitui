@@ -480,6 +480,18 @@ X-Sig: {{sig}}
     }
 
     #[test]
+    fn a_websocket_request_is_listed_with_its_method() {
+        let listed = file_entry(
+            "w.http",
+            "### chat\nWEBSOCKET ws://{{host}}/chat\n\n===\nhi\n",
+        );
+        assert_eq!(
+            text(&[listed], &[]),
+            ["w.http", "  chat: WEBSOCKET ws://{{host}}/chat  needs host"]
+        );
+    }
+
+    #[test]
     fn a_directive_it_does_not_act_on_is_noted_under_its_request() {
         let listed = file_entry("d.http", "### a\n# @no-log\n# @what\nGET /a\n");
         assert_eq!(

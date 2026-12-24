@@ -6,8 +6,11 @@ runner picks its own boundary.
 Usage: python3 server.py PORT LOG
 """
 
+import base64
+import hashlib
 import http.server
 import json
+import struct
 import sys
 
 # Headers both runners are asked to send by the fixture. Others (User-Agent,
@@ -29,6 +32,35 @@ def read_body(rfile, headers):
             return body
         body += rfile.read(size)
         rfile.readline()  # the CRLF after each chunk
+
+
+# The GUID RFC 6455 joins to a client's key to make the handshake's answer.
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+TEXT, CLOSE, PING, PONG = 0x1, 0x8, 0x9, 0xA
+
+
+def read_frame(rfile):
+    """The next WebSocket frame from a client, as (opcode, payload), or None at the end.
+    The fixture's messages are small, so fragmented messages are not put together."""
+    head = rfile.read(2)
+    if len(head) < 2:
+        return None
+    length = head[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", rfile.read(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", rfile.read(8))[0]
+    mask = rfile.read(4) if head[1] & 0x80 else b"\0\0\0\0"
+    data = rfile.read(length)
+    return head[0] & 0x0F, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def write_frame(wfile, opcode, payload):
+    """Sends one unfragmented, unmasked frame, as a server does."""
+    n = len(payload)
+    size = bytes([n]) if n < 126 else bytes([126]) + struct.pack("!H", n)
+    wfile.write(bytes([0x80 | opcode]) + size + payload)
+    wfile.flush()
 
 
 def parameter(header, name):
@@ -68,6 +100,8 @@ def parts(body, content_type):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one(self):
+        if (self.headers.get("Upgrade") or "").lower() == "websocket":
+            return self.websocket()
         raw = read_body(self.rfile, self.headers)
         headers = {k.lower(): v for k, v in self.headers.items() if k.lower() in LOGGED_HEADERS}
         content_type = headers.get("content-type", "")
@@ -80,10 +114,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(raw)
         else:
             body = raw.decode()
+        self.log_entry(headers, body)
+        self.reply()
+
+    def log_entry(self, headers, body):
         entry = {"method": self.command, "path": self.path, "headers": headers, "body": body}
         with open(self.server.log, "a", encoding="utf-8") as log:
             log.write(json.dumps(entry, sort_keys=True) + "\n")
-        self.reply()
+
+    def websocket(self):
+        """Echoes each text message back, and closes after one that says "bye", so both
+        runners end the conversation the same way. The messages received are logged, as
+        the body, once the client is gone."""
+        key = (self.headers["Sec-WebSocket-Key"] + WEBSOCKET_GUID).encode()
+        # The handshake is HTTP/1.1 only; the handler answers 1.0 unless told.
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key).digest()).decode())
+        self.end_headers()
+        self.wfile.flush()
+        received, closing = [], False
+        while (frame := read_frame(self.rfile)) is not None:
+            opcode, payload = frame
+            if opcode == CLOSE:
+                if not closing:
+                    write_frame(self.wfile, CLOSE, payload[:2])
+                break
+            if opcode == PING:
+                write_frame(self.wfile, PONG, payload)
+            elif opcode == TEXT and not closing:
+                received.append(payload.decode())
+                write_frame(self.wfile, TEXT, payload)
+                if "bye" in received[-1]:
+                    write_frame(self.wfile, CLOSE, struct.pack("!H", 1000))
+                    closing = True
+        headers = {k.lower(): v for k, v in self.headers.items() if k.lower() in LOGGED_HEADERS}
+        self.log_entry(headers, received)
+        self.close_connection = True
 
     do_GET = do_POST = do_PUT = do_DELETE = handle_one
 

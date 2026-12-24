@@ -3,6 +3,7 @@
 //! The rule: `export oha <file>#<name>` takes `send`'s options, less `--json`, and needs a
 //! request name, as oha sends one request.
 
+use crate::models::{ApiRequest, HttpMethod};
 use crate::send;
 
 pub const USAGE: &str = "\
@@ -54,9 +55,65 @@ fn oha(args: &[String]) -> Result<Command, String> {
     }
 }
 
+/// `request`, filled, as the one HTTP exchange a tool other than reqtuitui (curl, oha) or
+/// `load` sends: a GraphQL request as its JSON `POST`. A WebSocket request is a
+/// conversation, not one exchange, so it has none and is refused.
+pub fn over_http(request: ApiRequest) -> Result<ApiRequest, String> {
+    let url = request.url.clone();
+    match request.method {
+        HttpMethod::WEBSOCKET => Err(format!(
+            "WEBSOCKET {url} is a conversation, not one HTTP request: \
+             curl, oha and load can't send it"
+        )),
+        _ => crate::graphql::sent(request).map_err(|why| format!("body of POST {url}: {why}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(method: HttpMethod, body: &str) -> ApiRequest {
+        ApiRequest {
+            in_place: Default::default(),
+            id: "1".into(),
+            name: "chat".into(),
+            url: "ws://h/chat".into(),
+            method,
+            headers: Default::default(),
+            body: crate::models::RequestBody {
+                body_type: crate::models::BodyType::RawText,
+                content: Some(body.into()),
+            },
+            response_handlers: vec![],
+            pre_request: vec![],
+            save_to: None,
+            directives: Default::default(),
+        }
+    }
+
+    /// The parts of `request` a conversion may change.
+    fn parts(request: &ApiRequest) -> (HttpMethod, String, Option<String>) {
+        let content = request.body.content.clone();
+        (request.method.clone(), request.url.clone(), content)
+    }
+
+    #[test]
+    fn a_request_goes_over_http_as_sent_and_a_websocket_one_is_refused() {
+        let get = request(HttpMethod::GET, "x");
+        assert_eq!(parts(&over_http(get.clone()).unwrap()), parts(&get));
+        let graphql = over_http(request(HttpMethod::GRAPHQL, "{ a }")).unwrap();
+        assert_eq!(graphql.method, HttpMethod::POST);
+        assert_eq!(
+            over_http(request(HttpMethod::GRAPHQL, "")).unwrap_err(),
+            "body of POST ws://h/chat: GraphQL request has no query"
+        );
+        assert_eq!(
+            over_http(request(HttpMethod::WEBSOCKET, "===\nhi")).unwrap_err(),
+            "WEBSOCKET ws://h/chat is a conversation, not one HTTP request: \
+             curl, oha and load can't send it"
+        );
+    }
 
     fn parse(words: &[&str]) -> Result<Command, String> {
         parse_args(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>())

@@ -515,7 +515,8 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
 /// a GraphQL request, which the engine always sends as JSON, so the file needs none.
 fn written_content_type(request: &ApiRequest) -> Option<&'static str> {
     match request.method {
-        HttpMethod::GRAPHQL => None,
+        // A WebSocket request's messages carry no type the file must name.
+        HttpMethod::GRAPHQL | HttpMethod::WEBSOCKET => None,
         _ => crate::engine::default_content_type(&request.body.body_type),
     }
 }

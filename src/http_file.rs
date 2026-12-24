@@ -84,7 +84,7 @@ impl fmt::Display for RequestError {
 impl std::error::Error for RequestError {}
 
 /// The methods a request line may start with, as the model names them.
-const METHODS: [(&str, HttpMethod); 8] = [
+const METHODS: [(&str, HttpMethod); 9] = [
     ("GET", HttpMethod::GET),
     ("POST", HttpMethod::POST),
     ("PUT", HttpMethod::PUT),
@@ -93,6 +93,7 @@ const METHODS: [(&str, HttpMethod); 8] = [
     ("OPTIONS", HttpMethod::OPTIONS),
     ("HEAD", HttpMethod::HEAD),
     ("GRAPHQL", HttpMethod::GRAPHQL),
+    ("WEBSOCKET", HttpMethod::WEBSOCKET),
 ];
 
 /// Methods the spec allows that the app cannot send yet: a line starting with one is a
@@ -650,6 +651,21 @@ Content-Type: application/json
     fn blocks_with_no_request_line_are_skipped() {
         let src = "@a = 1\n# notes\n###\n// nothing here\n\n### B\nGET /b\n";
         assert_eq!(requests(src).len(), 1);
+    }
+
+    #[test]
+    fn a_websocket_request_keeps_its_messages_as_written() {
+        let src = "### chat\nWEBSOCKET wss://h/chat\nContent-Type: application/json\n\n===\n{\"hello\": 1}\n=== wait-for-server\n{\"bye\": true}\n";
+        let got = requests(src);
+        assert_eq!(got[0].method, HttpMethod::WEBSOCKET);
+        assert_eq!(got[0].url, "wss://h/chat");
+        assert_eq!(
+            got[0].body.as_deref(),
+            Some("===\n{\"hello\": 1}\n=== wait-for-server\n{\"bye\": true}")
+        );
+        assert_eq!(print(&parse(src)), src);
+        let edited = parse(src).with_request(0, &got[0]).unwrap();
+        assert_eq!(requests(&print(&edited)), got);
     }
 
     #[test]

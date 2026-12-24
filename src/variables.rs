@@ -212,6 +212,7 @@ mod tests {
 
     fn login() -> ApiResponse {
         ApiResponse {
+            messages: None,
             status_code: 200,
             headers: vec![("X-Token".into(), "h-1".into())],
             body: r#"{"token":"t-1","user":{"id":7,"roles":["a","b"]}}"#.into(),

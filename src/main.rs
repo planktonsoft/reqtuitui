@@ -74,6 +74,8 @@ mod user_keys;
 mod variables;
 mod vim;
 mod vim_edit;
+mod websocket;
+mod websocket_client;
 #[cfg(windows)]
 mod windows;
 mod workspace;

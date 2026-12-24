@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{ApiResponse, Handler};
+use crate::websocket::Direction;
 
 /// The most times one loop may run: stops `while (true) {}` at once, as an error.
 const LOOP_LIMIT: u64 = 1_000_000;
@@ -90,6 +91,17 @@ struct ResponseData<'a> {
     status: u16,
     headers: &'a [(String, String)],
     body: &'a str,
+    /// The messages the server sent, for a WebSocket response; null otherwise.
+    received: Option<Vec<&'a str>>,
+}
+
+/// The texts of the messages the server sent in `response`'s conversation, if it had one.
+fn received(response: &ApiResponse) -> Option<Vec<&str>> {
+    let messages = response.messages.as_ref()?;
+    let from_server = messages
+        .iter()
+        .filter(|message| message.direction == Direction::Received);
+    Some(from_server.map(|message| message.text.as_str()).collect())
 }
 
 /// Defines `client` over `__globals`, recording into `__out`, which the runner defines
@@ -143,7 +155,24 @@ const response = (() => {
   const [mimeType, ...params] = type.split(";").map((part) => part.trim());
   const charset = params.find((p) => p.toLowerCase().startsWith("charset="));
   let body = __response.body;
-  if (/[/+]json$/i.test(mimeType)) {
+  if (__response.received !== null) {
+    // The socket is closed when a handler runs, so the conversation is replayed to it:
+    // each server message in order until it unsubscribes, then the end.
+    body = {
+      onEachMessage(fn) {
+        let subscribed = true;
+        const unsubscribe = () => { subscribed = false; };
+        const output = () => {
+          throw new Error("output() can't send: handlers run after the WebSocket closed");
+        };
+        for (const message of __response.received) {
+          if (!subscribed) break;
+          fn(message, unsubscribe, output);
+        }
+      },
+      onTerminate(fn) { fn(); },
+    };
+  } else if (/[/+]json$/i.test(mimeType)) {
     try { body = JSON.parse(body); } catch (_) { /* a broken JSON body stays text */ }
   }
   return {
@@ -168,6 +197,7 @@ pub fn run(
         status: response.status_code,
         headers: &response.headers,
         body: &response.body,
+        received: received(response),
     };
     // JSON is valid JavaScript, so the data goes in as literals.
     let setup = format!(
@@ -343,6 +373,7 @@ mod tests {
 
     fn response(status: u16, content_type: &str, body: &str) -> ApiResponse {
         ApiResponse {
+            messages: None,
             status_code: status,
             headers: vec![
                 ("content-type".into(), content_type.into()),
@@ -370,6 +401,72 @@ mod tests {
         let mut globals = before.clone();
         apply(&mut globals, &out.changes);
         globals
+    }
+
+    /// A WebSocket response that sent `hi`, then received each of `received`.
+    fn conversation(received: &[&str]) -> ApiResponse {
+        use crate::websocket::Message;
+        let sent = Message {
+            direction: Direction::Sent,
+            text: "hi".into(),
+        };
+        let back = received.iter().map(|text| Message {
+            direction: Direction::Received,
+            text: text.to_string(),
+        });
+        ApiResponse {
+            messages: Some(std::iter::once(sent).chain(back).collect()),
+            ..response(101, "application/json", "> hi")
+        }
+    }
+
+    #[test]
+    fn on_each_message_sees_the_server_messages_until_it_unsubscribes() {
+        let script = r#"
+            const seen = [];
+            response.body.onEachMessage((message, unsubscribe) => {
+                seen.push(message);
+                if (JSON.parse(message).last) unsubscribe();
+            });
+            response.body.onTerminate(() => client.global.set("seen", seen.join("|")));
+            client.test("upgraded", () => client.assert(response.status === 101));
+        "#;
+        let out = run(
+            script,
+            &conversation(&["{\"n\":1}", "{\"last\":true}", "after"]),
+            &none(),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.failed(), 0);
+        assert_eq!(
+            after(&none(), &out),
+            BTreeMap::from([("seen".into(), "{\"n\":1}|{\"last\":true}".into())])
+        );
+    }
+
+    #[test]
+    fn on_each_message_cannot_send_into_a_closed_socket() {
+        let script = "response.body.onEachMessage((m, u, output) => output('more'));";
+        let out = run(script, &conversation(&["one"]), &none());
+        assert!(
+            out.error
+                .as_deref()
+                .is_some_and(|e| e.contains("output() can't send")),
+            "{:?}",
+            out.error
+        );
+        let silent = run(script, &conversation(&[]), &none());
+        assert_eq!(silent.error, None);
+    }
+
+    #[test]
+    fn an_http_response_body_has_no_message_hooks() {
+        let out = run(
+            "client.assert(response.body.onEachMessage === undefined);",
+            &json("{}"),
+            &none(),
+        );
+        assert_eq!(out.error, None);
     }
 
     #[test]

@@ -746,6 +746,7 @@ mod tests {
     #[test]
     fn the_handlers_report_follows_the_time_line() {
         let resp = ApiResponse {
+            messages: None,
             status_code: 200,
             headers: vec![("A".into(), "1".into())],
             body: String::new(),
@@ -878,6 +879,7 @@ mod tests {
         let mut viewer = ResponseViewer::new();
 
         let response = ApiResponse {
+            messages: None,
             status_code: 200,
             headers: Vec::new(),
             body: r#"{"foo": "bar"}"#.to_string(),
@@ -919,6 +921,7 @@ mod tests {
 
     fn response(body: &str) -> ApiResponse {
         ApiResponse {
+            messages: None,
             status_code: 200,
             headers: Vec::new(),
             body: body.to_string(),

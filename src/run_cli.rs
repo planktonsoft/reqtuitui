@@ -496,6 +496,7 @@ impl State {
             },
             handlers: handler::after_logs(logs, handlers),
             saved: save_to.map(|save| shell::save_response(&save, response.bytes())),
+            messages: response.messages.clone(),
         };
         responses.insert(id, response);
         Ok(answer)
@@ -649,6 +650,7 @@ mod tests {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    messages: None,
                     status_code: 200,
                     headers: vec![
                         ("content-type".into(), "application/json".into()),
@@ -693,6 +695,7 @@ mod tests {
         let answer_errors = |_req: ApiRequest, _env, _jar| -> Execution {
             Box::pin(async {
                 Ok(ApiResponse {
+                    messages: None,
                     status_code: 200,
                     headers: vec![],
                     body: r#"{"data": null, "errors": [{"message": "no user"}]}"#.into(),
