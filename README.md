@@ -87,6 +87,7 @@ reqtuitui
 - **`F4`**: Toggle Vim mode for the Params, Headers and Body editors (starts in Normal mode; `Esc` returns to Normal). See [Vim mode](#vim-mode).
 - **`F6`**: Edit the focused Params, Headers or Body editor in `$VISUAL` or `$EDITOR`
 - **`F7`**: Save the response body to a file (see [Saving a response](#saving-a-response))
+- **`F8`**: Show the globals scripts and handlers set, to delete one or all (see [Keeping globals](#keeping-globals))
 - **`F9`**: Turn the mouse off, so your terminal selects text as usual, or back on (see [Mouse](#mouse))
 - **`PageUp` / `PageDown`**: Scroll response view up/down (also `Ctrl+U`/`Ctrl+D` and `Shift+Up`/`Shift+Down`)
 - **`Ctrl + K`**: Copy response body to clipboard
@@ -429,7 +430,7 @@ POST {{host}}/login
 %}
 ```
 
-- `client.global.set(name, value)` keeps a value for this session, and `{{name}}` then fills it into any request, ahead of the environment's variable of that name, but behind an [in-place variable](#in-place-variables). Also `get`, `isEmpty`, `clear`, `clearAll`.
+- `client.global.set(name, value)` keeps a value (in the app, [after a restart too](#keeping-globals)), and `{{name}}` then fills it into any request, ahead of the environment's variable of that name, but behind an [in-place variable](#in-place-variables). Also `get`, `isEmpty`, `clear`, `clearAll`.
 - `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. Each test shows ✅ or ❌ in the response pane, under the time line, and the status line sums them up.
 - `client.log(...)` lines show in the response pane too.
 - `response.status`, `response.body` (parsed when the response is JSON, else text), `response.headers.valueOf(name)` / `valuesOf(name)`, and `response.contentType.mimeType` / `charset`.
@@ -475,7 +476,13 @@ POST {{host}}/orders
 - Responses are saved from the app (the response pane and the status line say where), `run` and `send` (a `note response saved to` line, and `saved_to` in `--json`), and `mcp`. `load` doesn't save, and `export` and the curl copies leave `>>` out. A response that can't be saved fails its request in `run` and `send`, and the app says why in the same places; the response still shows.
 - Relative paths start from the folder of the request's `.http` file, as for [body files](#bodies-from-files-and-uploads).
 
-Globals are not kept after reqtuitui closes.
+#### Keeping globals
+
+The app keeps the globals scripts and handlers set, one set per project, as JetBrains HTTP Client does: a token a login request saved is still there after reqtuitui restarts in the same folder, and isn't there in another. They are saved in the project's `.reqtuitui_db` beside the cookie jar after each change, so a crash loses none.
+
+- **`F8`** lists them as `name = value`, values in full. **`Up`** / **`Down`** (or **`k`** / **`j`**) move, **`d`** deletes the selected one, **`D`** deletes them all, and **`Esc`** closes; the status line says what was deleted.
+- Globals that can't be read at startup don't stop the app: it starts with none and the status line says why. A save that fails says so there too.
+- `run`, `send` and `mcp` never read or write them: each run starts with no globals, as `ijhttp` does, so a CI run doesn't depend on what the app left.
 
 ### Dynamic variables
 
@@ -767,13 +774,13 @@ Any key in the tables above can be changed in `config.toml` (the same file as th
 ```toml
 [keys.panes]
 send = ["ctrl+enter", "f5", "ctrl+r"]   # Ctrl+R is rename by default, so move it too:
-rename = ["f8"]
+rename = ["f10"]
 
 [keys.sidebar]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 

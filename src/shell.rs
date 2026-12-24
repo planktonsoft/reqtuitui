@@ -139,8 +139,22 @@ fn restore_cookies(
     app.clock = unix_now();
     app.cookie_jar = storage.load_cookie_jar()?.without_expired(app.clock);
     let legacy = storage.take_legacy_cookie_names()?;
-    app.status_message = startup_status(&legacy, unread, moved).or(app.status_message.take());
+    let unread_globals = restore_globals(storage, app);
+    app.status_message =
+        (startup_status(&legacy, unread, moved).or(unread_globals)).or(app.status_message.take());
     Ok(())
+}
+
+/// Puts the project's saved globals in `app`. Globals that can't be read don't stop the
+/// app, which starts with none: the status line it gives says so, with the cause.
+fn restore_globals(storage: &StorageManager, app: &mut App) -> Option<String> {
+    match storage.load_globals() {
+        Ok(globals) => {
+            app.globals = globals;
+            None
+        }
+        Err(e) => Some(format!("❌ Globals not read, starting with none: {e}")),
+    }
 }
 
 /// `tree`, or the workspace older versions saved in the database, moved to files, with
@@ -442,7 +456,7 @@ impl Shell<'_> {
     ) -> Result<Result<Output, String>, Box<dyn Error>> {
         let done = |result: Result<(), String>| Ok(result.map(Output::from));
         match io {
-            Io::SaveCollection | Io::SaveEnvironment(_) | Io::SaveCookies => {
+            Io::SaveCollection | Io::SaveEnvironment(_) | Io::SaveCookies | Io::SaveGlobals => {
                 done(self.save_io(app, io))
             }
             Io::CopyToClipboard(_) | Io::CopyFilledCurl { .. } => done(self.copy_io(app, io)),
@@ -474,6 +488,7 @@ impl Shell<'_> {
                 chained(self.workspace.save_environments(&envs))
             }
             Io::SaveCookies => chained(self.storage.save_cookie_jar(&app.cookie_jar)),
+            Io::SaveGlobals => chained(self.storage.save_globals(&app.globals)),
             other => unreachable!("not a save effect: {other:?}"),
         }
     }
@@ -1146,6 +1161,40 @@ mod tests {
     }
 
     #[test]
+    fn reopen_restores_the_projects_globals_and_not_another_projects() {
+        let dir = TempDir::new();
+        let saved = BTreeMap::from([("token".into(), "t-1".into())]);
+        {
+            let (storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+            assert!(app.globals.is_empty(), "none before any were saved");
+            storage.save_globals(&saved).unwrap();
+        }
+        let (_storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        assert_eq!(app.globals, saved);
+        let other = TempDir::new();
+        let (_storage, app, _workspace) = open(&other.path(), &other.ws()).unwrap();
+        assert!(app.globals.is_empty(), "another project has its own");
+    }
+
+    #[test]
+    fn globals_that_cant_be_read_leave_the_app_running_with_none_and_say_why() {
+        let dir = TempDir::new();
+        {
+            let db = sled::open(dir.path()).unwrap();
+            let collections = db.open_tree("collections").unwrap();
+            collections.insert("globals", b"not json".to_vec()).unwrap();
+            db.flush().unwrap();
+        }
+        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        assert!(app.globals.is_empty());
+        let status = app.status_message.unwrap_or_default();
+        assert!(
+            status.starts_with("❌ Globals not read, starting with none: load globals"),
+            "{status}"
+        );
+    }
+
+    #[test]
     fn open_removes_cookies_saved_without_a_host_and_names_them() {
         let dir = TempDir::new();
         {
@@ -1620,6 +1669,13 @@ mod tests {
             Ok(Output::Nothing)
         );
         assert_eq!(storage.load_cookie_jar().unwrap(), app.cookie_jar);
+
+        app.globals = BTreeMap::from([("token".into(), "t-1".into())]);
+        assert_eq!(
+            shell.perform(&app, Io::SaveGlobals).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        assert_eq!(storage.load_globals().unwrap(), app.globals);
 
         let copied = shell
             .perform(&app, Io::CopyToClipboard("x".into()))
