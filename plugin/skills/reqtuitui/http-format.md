@@ -36,6 +36,8 @@ Each env file maps an environment's name to its variables. A variable in both fi
 {"dev": {"token": "dev-token"}, "prod": {"token": "prod-token"}}
 ```
 
+An environment's `"SSLConfiguration"` may set `"verifyHostCertificate": false` (certificate checks off), and `"clientCertificate"` with `"clientCertificateKey"` to present a client certificate (mutual TLS). Both are PEM files, the key left out when it is in the certificate's file; a relative path is taken from the env file's folder. PKCS#12 (`.p12`) files and keys with a passphrase aren't read. A missing or bad file stops each request that environment sends.
+
 Env files are found next to the file sent (or in the folder run). Dynamic variables are drawn fresh on every send, also inside env values: `{{$uuid}}` (`$random.uuid`, `$guid`), `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$datetime iso8601}}` (or `rfc1123`, an offset like `-1 d`), `{{$randomInt 1 100}}` (`$random.integer(1, 100)`, 1 to 99), `{{$random.float(0, 1)}}`, `{{$random.alphabetic(8)}}`, `{{$random.alphanumeric(8)}}`, `{{$random.hexadecimal(8)}}`, `{{$random.email}}` and `{{$processEnv NAME}}`. Times are UTC. An unknown `{{$name}}` stops the request. `{{$auth.token("id")}}` is filled by Auth (see Auth).
 
 ## Chaining: request variables

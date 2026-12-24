@@ -13,14 +13,20 @@
 //! one is sent as written instead.
 
 use crate::body_files::{self, Field};
-use crate::curl_export::{body, file_field, form, header_pairs, quote};
+use crate::client_cert::ClientCertificate;
+use crate::curl_export::{body, certificate_words, file_field, form, header_pairs, quote};
 use crate::models::ApiRequest;
 
 /// The redirects reqwest's default policy, which the engine uses, follows.
 const REDIRECTS: &str = "10";
 
-/// `request` as an oha command on one line; `insecure` adds `--insecure`.
-pub fn command(request: &ApiRequest, insecure: bool) -> String {
+/// `request` as an oha command on one line; `insecure` adds `--insecure`, and a client
+/// `certificate` its `--cert` and `--key`.
+pub fn command(
+    request: &ApiRequest,
+    insecure: bool,
+    certificate: Option<&ClientCertificate>,
+) -> String {
     let mut words = vec![
         "oha".to_string(),
         "-m".into(),
@@ -44,6 +50,7 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
     if insecure {
         words.push("--insecure".into());
     }
+    words.extend(certificate_words(certificate));
     words.push(quote(request.url.trim()));
     words.join(" ")
 }
@@ -113,10 +120,21 @@ mod tests {
     #[test]
     fn a_get_is_its_method_redirects_and_url() {
         let get = request(HttpMethod::GET, "https://h/me?x=1", &[], None);
-        assert_eq!(command(&get, false), "oha -m GET -r 10 'https://h/me?x=1'");
         assert_eq!(
-            command(&get, true),
+            command(&get, false, None),
+            "oha -m GET -r 10 'https://h/me?x=1'"
+        );
+        assert_eq!(
+            command(&get, true, None),
             "oha -m GET -r 10 --insecure 'https://h/me?x=1'"
+        );
+        let certificate = ClientCertificate {
+            certificate: "/w/me.crt".into(),
+            key: Some("/w/me.key".into()),
+        };
+        assert_eq!(
+            command(&get, false, Some(&certificate)),
+            "oha -m GET -r 10 --cert /w/me.crt --key /w/me.key 'https://h/me?x=1'"
         );
         let directed = ApiRequest {
             directives: Box::new(crate::directives::read([
@@ -127,7 +145,7 @@ mod tests {
             ..get
         };
         assert_eq!(
-            command(&directed, false),
+            command(&directed, false, None),
             "oha -m GET -r 0 -t 1500ms 'https://h/me?x=1'",
             "oha has no connect timeout"
         );
@@ -146,7 +164,7 @@ mod tests {
             Some((BodyType::RawJson, r#"{"u":"it's"}"#)),
         );
         assert_eq!(
-            command(&post, false),
+            command(&post, false, None),
             r#"oha -m POST -H 'Authorization: Bearer abc' -H 'Content-Type: application/json' -H 'X-Trace: t' -d '{"u":"it'\''s"}' -r 10 http://h/login"#
         );
     }
@@ -159,9 +177,9 @@ mod tests {
             &[],
             Some((BodyType::RawText, "x")),
         );
-        assert_eq!(command(&head, false), "oha -m HEAD -r 10 http://h/");
+        assert_eq!(command(&head, false, None), "oha -m HEAD -r 10 http://h/");
         let none = request(HttpMethod::POST, "http://h/", &[], None);
-        assert!(!command(&none, false).contains(" -d "));
+        assert!(!command(&none, false, None).contains(" -d "));
     }
 
     const UPLOAD: &str = "--X\nContent-Disposition: form-data; name=\"note\"\n\nhi there\n--X\nContent-Disposition: form-data; name=\"photo\"; filename=\"b.jpg\"\n\n< http/b.jpg\n--X--";
@@ -175,7 +193,7 @@ mod tests {
             Some((BodyType::RawText, "< http/a b.bin")),
         );
         assert_eq!(
-            command(&file, false),
+            command(&file, false, None),
             "oha -m PUT -H 'Content-Type: text/plain' -D 'http/a b.bin' -r 10 http://h/"
         );
         let multipart = [("Content-Type", "multipart/form-data; boundary=X")];
@@ -186,7 +204,7 @@ mod tests {
             Some((BodyType::RawText, UPLOAD)),
         );
         assert_eq!(
-            command(&form, false),
+            command(&form, false, None),
             "oha -m POST -F 'note=hi there' -F 'photo=@http/b.jpg;filename=b.jpg' -r 10 http://h/"
         );
     }
@@ -202,7 +220,7 @@ mod tests {
                 &multipart,
                 Some((BodyType::RawText, &body)),
             );
-            let text = command(&form, false);
+            let text = command(&form, false, None);
             assert!(
                 text.contains("-H 'Content-Type: multipart/form-data; boundary=X'"),
                 "{text}"
@@ -264,7 +282,7 @@ mod tests {
                 &headers,
                 body.as_deref().map(|b| (BodyType::RawText, b)),
             );
-            let (m, h, b, u) = read_back(&command(&req, insecure));
+            let (m, h, b, u) = read_back(&command(&req, insecure, None));
             prop_assert_eq!(m, format!("{method:?}"));
             prop_assert_eq!(u, url.trim());
             let expected: Vec<String> = header_pairs(&req, false)

@@ -11,6 +11,7 @@ use reqwest::{
 
 use crate::auth;
 use crate::body_files;
+use crate::client_cert;
 use crate::cookies::{CookieJar, cookie_header, unix_now};
 use crate::directives::Directives;
 use crate::errors;
@@ -290,6 +291,8 @@ pub enum RequestStage {
     Body,
     /// Building the client its directives ask for.
     Client,
+    /// Reading the client certificate its environment names.
+    Certificate,
 }
 
 /// Adds the jar's cookies for `url`, `@no-cookie-jar` or not: as in JetBrains HTTP Client,
@@ -352,6 +355,7 @@ impl RequestStage {
             RequestStage::Header { name } => (format!("header {name:?} of"), String::new()),
             RequestStage::Body => ("body of".into(), String::new()),
             RequestStage::Client => ("client for".into(), String::new()),
+            RequestStage::Certificate => ("client certificate for".into(), String::new()),
             RequestStage::Token { id } => (format!("auth token {id:?} for"), String::new()),
             RequestStage::Send { hint } => (
                 "send".into(),
@@ -375,13 +379,31 @@ impl std::error::Error for RequestError {
 /// for, as a long download or report is not a failure.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a client is built with. reqwest sets redirects and the connect timeout per
-/// client, not per request, so each combination a request asks for gets its own client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What a client is built with. reqwest sets redirects, the connect timeout and the
+/// client certificate per client, not per request, so each combination a request asks for
+/// gets its own client.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ClientSettings {
     accept_invalid_certs: bool,
     follow_redirects: bool,
     connect_timeout: Duration,
+    identity: Option<Identity>,
+}
+
+/// A client certificate as presented: its certificate file's path with the PEM it sends.
+///
+/// The PEM bytes key the client cache, so a renewed file gets a new client.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Identity {
+    certificate: String,
+    pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for Identity {
+    /// Names the file only: the PEM holds a private key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Identity({:?})", self.certificate)
+    }
 }
 
 impl ClientSettings {
@@ -391,6 +413,7 @@ impl ClientSettings {
             accept_invalid_certs: env.is_some_and(|env| env.accept_invalid_certs),
             follow_redirects: !directives.no_redirect,
             connect_timeout: directives.connection_timeout.unwrap_or(CONNECT_TIMEOUT),
+            identity: None,
         }
     }
 
@@ -415,9 +438,12 @@ impl ClientSettings {
         let redirects = (!self.follow_redirects).then(|| "redirects not followed".to_string());
         let connect = (self.connect_timeout != CONNECT_TIMEOUT)
             .then(|| format!("connect timeout {:?}", self.connect_timeout));
+        let identity = (self.identity.as_ref())
+            .map(|identity| format!("client certificate {:?}", identity.certificate));
         std::iter::once(checks.to_string())
             .chain(redirects)
             .chain(connect)
+            .chain(identity)
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -429,12 +455,16 @@ fn build_client(settings: ClientSettings) -> Result<Client, ClientBuildError> {
         true => reqwest::redirect::Policy::default(),
         false => reqwest::redirect::Policy::none(),
     };
-    Client::builder()
+    let builder = Client::builder()
         .danger_accept_invalid_certs(settings.accept_invalid_certs)
         .connect_timeout(settings.connect_timeout)
-        .redirect(redirects)
-        .build()
-        .map_err(|source| ClientBuildError { settings, source })
+        .redirect(redirects);
+    let built = match &settings.identity {
+        Some(identity) => reqwest::Identity::from_pem(&identity.pem)
+            .and_then(|identity| builder.identity(identity).build()),
+        None => builder.build(),
+    };
+    built.map_err(|source| ClientBuildError { settings, source })
 }
 
 impl HttpManager {
@@ -474,8 +504,12 @@ impl HttpManager {
         &self,
         env: Option<&Environment>,
         directives: &Directives,
+        identity: Option<Identity>,
     ) -> Result<Client, ClientBuildError> {
-        let settings = ClientSettings::for_request(env, directives);
+        let settings = ClientSettings {
+            identity,
+            ..ClientSettings::for_request(env, directives)
+        };
         if settings == ClientSettings::shared(settings.accept_invalid_certs) {
             return Ok(self.client(env).clone());
         }
@@ -484,9 +518,48 @@ impl HttpManager {
         if let Some(client) = custom.get(&settings) {
             return Ok(client.clone());
         }
-        let client = build_client(settings)?;
+        let client = build_client(settings.clone())?;
         custom.insert(settings, client.clone());
         Ok(client)
+    }
+
+    /// The client `directives` ask for, presenting `env`'s client certificate; on failure,
+    /// with the stage that failed.
+    fn client_presenting(
+        &self,
+        env: Option<&Environment>,
+        directives: &Directives,
+    ) -> Result<Client, (RequestStage, BoxError)> {
+        let identity = (self.identity(env)).map_err(|e| (RequestStage::Certificate, e))?;
+        (self.client_for(env, directives, identity)).map_err(|e| (RequestStage::Client, e.into()))
+    }
+
+    /// The client certificate `env` presents, read from its files now; none without one.
+    fn identity(&self, env: Option<&Environment>) -> Result<Option<Identity>, BoxError> {
+        let Some(cert) = env.and_then(|env| env.client_certificate.as_ref()) else {
+            return Ok(None);
+        };
+        let read = |path: &str| {
+            self.files
+                .read(path)
+                .map_err(|why| format!("{path:?}: {why}"))
+        };
+        let certificate = read(&cert.certificate)?;
+        let key = cert.key.as_deref().map(read).transpose()?;
+        let pem = client_cert::identity(
+            client_cert::Pem {
+                path: &cert.certificate,
+                bytes: &certificate,
+            },
+            cert.key
+                .as_deref()
+                .zip(key.as_deref())
+                .map(|(path, bytes)| client_cert::Pem { path, bytes }),
+        )?;
+        Ok(Some(Identity {
+            certificate: cert.certificate.clone(),
+            pem,
+        }))
     }
 
     /// `req` with each `{{$auth.token("id")}}` filled with an access token for the config
@@ -639,8 +712,8 @@ impl HttpManager {
             .is_some_and(body_files::is_multipart);
 
         let client = self
-            .client_for(active_env, &directives)
-            .map_err(|e| error(RequestStage::Client, e.into()))?;
+            .client_presenting(active_env, &directives)
+            .map_err(|(stage, e)| error(stage, e))?;
         let request_builder = client.request(method.clone(), &parsed_url).headers(headers);
         let request_builder = with_timeout(request_builder, directives.timeout);
         let request_builder = self
@@ -727,6 +800,7 @@ mod tests {
             ("X-Note".to_string(), "Basic a b".to_string()),
         ]);
         let env = Environment {
+            client_certificate: None,
             id: "e".into(),
             name: "e".into(),
             variables: vec![crate::models::EnvVariable {
@@ -832,6 +906,51 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![issued.cert.der().clone()], key)
             .unwrap();
+        serve_tls(config).await
+    }
+
+    /// An HTTPS server like [`self_signed_https_server`] that also asks each client for a
+    /// certificate signed by its own CA, and refuses one without; with the PEM of such a
+    /// client certificate and of its key.
+    async fn client_certificate_server() -> (std::net::SocketAddr, String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
+        use tokio_rustls::rustls::{
+            RootCertStore, ServerConfig,
+            pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+            server::WebPkiClientVerifier,
+        };
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let mut client_params = CertificateParams::new(vec!["client".to_string()]).unwrap();
+        client_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ClientAuth);
+        let client_key = KeyPair::generate().unwrap();
+        let client = client_params.signed_by(&client_key, &issuer).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let verifier = WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+            .build()
+            .unwrap();
+        let server = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(server.signing_key.serialize_der()));
+        let config = ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server.cert.der().clone()], key)
+            .unwrap();
+        let addr = serve_tls(config).await;
+        (addr, client.pem(), client_key.serialize_pem())
+    }
+
+    /// Serves `config` on 127.0.0.1, answering every request with 200 "ok".
+    async fn serve_tls(config: tokio_rustls::rustls::ServerConfig) -> std::net::SocketAddr {
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -857,12 +976,113 @@ mod tests {
 
     fn environment(accept_invalid_certs: bool) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             id: "e".into(),
             name: "Dev".into(),
             variables: vec![],
             accept_invalid_certs,
         }
+    }
+
+    /// `files` written to a fresh folder, by name; the folder's path.
+    fn written(files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("reqtuitui-certs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        dir
+    }
+
+    fn presenting(certificate: &std::path::Path, key: Option<&std::path::Path>) -> Environment {
+        Environment {
+            client_certificate: Some(crate::client_cert::ClientCertificate {
+                certificate: certificate.to_string_lossy().into_owned(),
+                key: key.map(|key| key.to_string_lossy().into_owned()),
+            }),
+            ..environment(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_asks_for_a_client_certificate_gets_the_environments() {
+        let (addr, cert, key) = client_certificate_server().await;
+        let dir = written(&[
+            ("me.crt", &cert),
+            ("me.key", &key),
+            ("both.pem", &format!("{cert}{key}")),
+        ]);
+        let manager = HttpManager::new().unwrap();
+        let url = format!("https://{addr}/");
+        let send = |env: Environment| {
+            let manager = &manager;
+            let url = url.clone();
+            async move {
+                manager
+                    .execute(get_request(url), Some(&env), &CookieJar::default())
+                    .await
+            }
+        };
+
+        let separate = presenting(&dir.join("me.crt"), Some(&dir.join("me.key")));
+        assert_eq!(send(separate).await.unwrap().status_code, 200);
+        let together = presenting(&dir.join("both.pem"), None);
+        assert_eq!(send(together).await.unwrap().status_code, 200);
+        let refused = send(environment(true)).await.unwrap_err();
+        assert!(
+            refused.to_string().starts_with(&format!("send GET {url}")),
+            "{refused}"
+        );
+
+        let missing = dir.join("gone.crt");
+        let err = send(presenting(&missing, None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(&format!(
+                "client certificate for GET {url}: {:?}: read: ",
+                missing.to_string_lossy()
+            )),
+            "{err}"
+        );
+        let key_only = send(presenting(&dir.join("me.key"), None))
+            .await
+            .unwrap_err();
+        assert!(
+            key_only
+                .to_string()
+                .ends_with("no \"BEGIN CERTIFICATE\" block"),
+            "{key_only}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_client_certificate_is_named_by_its_file_never_its_key() {
+        let identity = Identity {
+            certificate: "me.crt".into(),
+            pem: b"-----BEGIN PRIVATE KEY-----\nsecret".to_vec(),
+        };
+        let settings = ClientSettings {
+            identity: Some(identity.clone()),
+            ..ClientSettings::shared(false)
+        };
+        assert_eq!(format!("{identity:?}"), "Identity(\"me.crt\")");
+        assert!(!format!("{settings:?}").contains("secret"));
+        assert_eq!(
+            settings.describe(),
+            "certificate checks on, client certificate \"me.crt\""
+        );
+        let err = build_client(settings).unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "build HTTP client (certificate checks on, client certificate \"me.crt\"): "
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[tokio::test]
@@ -1647,9 +1867,9 @@ mod tests {
             "a timeout is set per request"
         );
         let manager = HttpManager::new().unwrap();
-        manager.client_for(None, &asked).unwrap();
-        manager.client_for(None, &asked).unwrap();
-        manager.client_for(None, &timeout_only).unwrap();
+        manager.client_for(None, &asked, None).unwrap();
+        manager.client_for(None, &asked, None).unwrap();
+        manager.client_for(None, &timeout_only, None).unwrap();
         assert_eq!(manager.custom.lock().unwrap().len(), 1, "built once, kept");
     }
 
@@ -1786,6 +2006,7 @@ mod tests {
             private: false,
         };
         Environment {
+            client_certificate: None,
             id: "dev".into(),
             name: "dev".into(),
             variables: vec![

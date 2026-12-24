@@ -689,40 +689,62 @@ fn status_rows(bar: &Paragraph, width: u16) -> u16 {
         .clamp(1, MAX_STATUS_ROWS)
 }
 
-/// One row of the environment list: its name, marked when certificate checks are off.
+/// One row of the environment list: its name, marked when certificate checks are off and
+/// when it presents a client certificate.
 fn env_list_label(env: &Environment) -> String {
-    match env.accept_invalid_certs {
-        true => format!("{} 🔓 certificate checks off", env.name),
-        false => env.name.clone(),
-    }
+    let checks_off = env
+        .accept_invalid_certs
+        .then_some("🔓 certificate checks off");
+    let certificate = env
+        .client_certificate
+        .is_some()
+        .then_some("🪪 client certificate");
+    std::iter::once(env.name.as_str())
+        .chain(checks_off)
+        .chain(certificate)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// The status bar's warning for an environment with certificate checks off, followed by
-/// the status message when there is one.
-fn cert_warning(env_name: &str, message: &str) -> String {
-    let warning = format!("🔓 certificate checks off ({env_name})");
-    match message {
-        "" => warning,
-        _ => format!("{warning} │ {message}"),
-    }
+/// The file name of `env`'s client certificate, for the status bar: the whole path may be
+/// long.
+fn certificate_name(env: &Environment) -> Option<String> {
+    let path = &env.client_certificate.as_ref()?.certificate;
+    let name = std::path::Path::new(path).file_name()?;
+    Some(name.to_string_lossy().into_owned())
 }
 
-/// The environment requests are sent in, if it has certificate checks turned off.
-fn unverified_active_env<'a>(app: &'a App) -> Option<&'a Environment> {
-    app.active_env_idx
-        .and_then(|idx| app.environments.get(idx))
+/// The status bar's text: what the active environment `env` does to TLS (certificate
+/// checks off, a client certificate), then the status message, each part only when there.
+fn status_text(env: Option<&Environment>, message: &str) -> String {
+    let checks_off = env
         .filter(|env| env.accept_invalid_certs)
+        .map(|env| format!("🔓 certificate checks off ({})", env.name));
+    let certificate = env
+        .and_then(certificate_name)
+        .map(|name| format!("🪪 client certificate {name}"));
+    let message = (!message.is_empty()).then(|| message.to_string());
+    [checks_off, certificate, message]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" │ ")
+}
+
+/// The environment requests are sent in.
+fn active_env<'a>(app: &'a App) -> Option<&'a Environment> {
+    app.active_env_idx.and_then(|idx| app.environments.get(idx))
 }
 
 /// The bar along the bottom: the latest status message. While the active environment has
 /// certificate checks off it also says so, in red, and stays that way whatever the message,
-/// so unchecked requests are never sent unnoticed.
+/// so unchecked requests are never sent unnoticed; a client certificate it presents is
+/// named there too.
 fn status_bar(app: &App) -> Paragraph<'static> {
     let message = app.status_message.as_deref().unwrap_or("");
-    let (text, warning) = match unverified_active_env(app) {
-        Some(env) => (cert_warning(&env.name, message), true),
-        None => (message.to_string(), false),
-    };
+    let env = active_env(app);
+    let text = status_text(env, message);
+    let warning = env.is_some_and(|env| env.accept_invalid_certs);
     let text = with_badge(crate::remote::badge(&app.agents), text);
     Paragraph::new(text)
         .style(app.theme.status(warning))
@@ -1397,6 +1419,7 @@ mod tests {
 
     fn environment(name: &str, accept_invalid_certs: bool) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             id: format!("e-{name}"),
             name: name.to_string(),
@@ -1406,12 +1429,38 @@ mod tests {
     }
 
     #[test]
-    fn the_certificate_warning_has_no_separator_without_a_message() {
-        assert_eq!(cert_warning("Dev", ""), "🔓 certificate checks off (Dev)");
-        assert_eq!(
-            cert_warning("Dev", "ready"),
-            "🔓 certificate checks off (Dev) │ ready"
-        );
+    fn the_status_bar_says_what_the_environment_does_to_tls_then_the_message() {
+        let dev = environment("Dev", true);
+        let presenting = Environment {
+            client_certificate: Some(crate::client_cert::ClientCertificate {
+                certificate: "/w/http/certs/me.crt".into(),
+                key: None,
+            }),
+            ..environment("Prod", false)
+        };
+        let both = Environment {
+            accept_invalid_certs: true,
+            ..presenting.clone()
+        };
+        let cases = [
+            (None, "", ""),
+            (None, "ready", "ready"),
+            (Some(&dev), "", "🔓 certificate checks off (Dev)"),
+            (
+                Some(&dev),
+                "ready",
+                "🔓 certificate checks off (Dev) │ ready",
+            ),
+            (Some(&presenting), "", "🪪 client certificate me.crt"),
+            (
+                Some(&both),
+                "ready",
+                "🔓 certificate checks off (Prod) │ 🪪 client certificate me.crt │ ready",
+            ),
+        ];
+        for (env, message, want) in cases {
+            assert_eq!(status_text(env, message), want, "{message:?}");
+        }
     }
 
     #[test]
@@ -1420,6 +1469,17 @@ mod tests {
         assert_eq!(
             env_list_label(&environment("Dev", true)),
             "Dev 🔓 certificate checks off"
+        );
+        let presenting = Environment {
+            client_certificate: Some(crate::client_cert::ClientCertificate {
+                certificate: "me.pem".into(),
+                key: None,
+            }),
+            ..environment("Prod", true)
+        };
+        assert_eq!(
+            env_list_label(&presenting),
+            "Prod 🔓 certificate checks off 🪪 client certificate"
         );
     }
 

@@ -2,6 +2,7 @@ mod app;
 mod auth;
 mod body_files;
 mod body_text;
+mod client_cert;
 mod config;
 mod cookies;
 mod curl_export;

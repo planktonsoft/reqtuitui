@@ -110,7 +110,7 @@ pub fn open(
     let env_files = read_env_files(root)?;
     let workspace = Workspace::new(root.to_path_buf(), snapshot, env_files.clone());
     let (tree, moved) = with_old_workspace(&storage, &workspace, tree)?;
-    let (envs, envs_moved) = environments(&storage, &workspace, &env_files)?;
+    let (envs, envs_moved) = environments(&storage, &workspace, &env_files, root)?;
     let mut app = App::new(tree, envs);
     restore_cookies(
         &storage,
@@ -227,6 +227,13 @@ fn legacy_cookies_message(names: &[String]) -> String {
     )
 }
 
+/// `path` from the current folder, so a client certificate path copied into a curl
+/// command works from any folder.
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    std::path::absolute(path)
+        .map_err(|e| format!("find the absolute path of {}: {e}", path.display()).into())
+}
+
 /// The env files under `root`, read.
 fn read_env_files(root: &Path) -> Result<EnvFiles, Box<dyn Error>> {
     let (shared, private) = workspace_dir::read_env_files(root)?;
@@ -240,9 +247,11 @@ fn environments(
     storage: &StorageManager,
     workspace: &Workspace,
     files: &EnvFiles,
+    root: &Path,
 ) -> Result<(Vec<Environment>, Option<String>), Box<dyn Error>> {
     if *files != EnvFiles::default() {
-        return Ok((files.environments(), None));
+        let dir = absolute(root)?;
+        return Ok((files.environments_in(&dir, &dir), None));
     }
     let old = storage.get_all_environments()?;
     if old.is_empty() {
@@ -274,6 +283,7 @@ fn all_private(envs: Vec<Environment>) -> Vec<Environment> {
 
 fn local_dev() -> Environment {
     Environment {
+        client_certificate: None,
         auth: Default::default(),
         accept_invalid_certs: false,
         id: "Local Dev".into(),
@@ -485,7 +495,8 @@ impl Shell<'_> {
                     curl_export::filled(request, env.as_ref(), &app.cookie_jar, unix_now());
                 let name = filled.name.clone();
                 let sent = crate::graphql::sent(filled).map_err(|why| format!("{name}: {why}"))?;
-                curl_export::command(&sent, insecure)
+                let certificate = env.as_ref().and_then(|env| env.client_certificate.as_ref());
+                curl_export::command(&sent, insecure, certificate)
             }
             other => unreachable!("not a copy effect: {other:?}"),
         };
@@ -962,6 +973,14 @@ pub async fn run_handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_folder_is_made_absolute_from_the_current_one() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(absolute(Path::new("http")).unwrap(), here.join("http"));
+        assert_eq!(absolute(&here.join("w")).unwrap(), here.join("w"));
+    }
+
     use crate::test_support::unlocked;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -1288,6 +1307,7 @@ mod tests {
 
     fn old_environment(name: &str, accept_invalid_certs: bool) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             id: format!("uuid-{name}"),
             name: name.into(),
@@ -1660,6 +1680,7 @@ mod tests {
         request.url = "{{base}}/a".into();
         request.headers = [("X-Id".into(), "{{id}}".into())].into();
         let env = crate::models::Environment {
+            client_certificate: None,
             accept_invalid_certs: true,
             auth: Default::default(),
             id: "e".into(),

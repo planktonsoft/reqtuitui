@@ -662,6 +662,7 @@ mod tests {
 
     fn env(vars: &[(&str, &str)]) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             id: "dev".into(),
             name: "dev".into(),

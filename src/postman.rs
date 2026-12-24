@@ -905,6 +905,7 @@ pub fn environment(json: &str) -> Result<(Environment, Vec<Note>), String> {
 /// An environment called `name` holding `variables`, with certificate checks on.
 fn named_environment(name: &str, variables: Vec<EnvVariable>) -> Environment {
     Environment {
+        client_certificate: None,
         id: name.to_string(),
         name: name.to_string(),
         variables,

@@ -15,13 +15,19 @@
 use reqwest::Url;
 
 use crate::body_files::{self, Field};
+use crate::client_cert::ClientCertificate;
 use crate::cookies::{CookieJar, cookie_header};
 use crate::engine::default_content_type;
 use crate::models::{ApiRequest, BodyType, Environment, HttpMethod};
 use crate::parser::TemplateParser;
 
-/// `request` as a curl command, one option per line; `insecure` adds `-k`.
-pub fn command(request: &ApiRequest, insecure: bool) -> String {
+/// `request` as a curl command, one option per line; `insecure` adds `-k`, and a client
+/// `certificate` its `--cert` and `--key`.
+pub fn command(
+    request: &ApiRequest,
+    insecure: bool,
+    certificate: Option<&ClientCertificate>,
+) -> String {
     let mut words: Vec<String> = vec!["curl".into()];
     words.extend(method(request));
     words.push(quote(request.url.trim()));
@@ -33,6 +39,7 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
             .map(|(f, _)| f.to_string()),
     );
     words.extend(timeouts(&request.directives));
+    words.extend(certificate_words(certificate));
     words.extend(
         headers(request)
             .into_iter()
@@ -40,6 +47,17 @@ pub fn command(request: &ApiRequest, insecure: bool) -> String {
     );
     words.extend(body_words(request));
     words.join(" \\\n  ")
+}
+
+/// The options that present `certificate`, each path quoted, as curl or oha read them.
+pub fn certificate_words(certificate: Option<&ClientCertificate>) -> Vec<String> {
+    let Some(certificate) = certificate else {
+        return vec![];
+    };
+    let key = certificate.key.as_deref();
+    std::iter::once(format!("--cert {}", quote(&certificate.certificate)))
+        .chain(key.map(|key| format!("--key {}", quote(key))))
+        .collect()
 }
 
 /// curl's options for the timeouts `directives` set, in seconds as curl reads them.
@@ -298,14 +316,31 @@ mod tests {
     #[test]
     fn a_plain_get_has_no_method_option() {
         assert_eq!(
-            command(&get(), false),
+            command(&get(), false, None),
             "curl \\\n  'https://example.com/a?b=1' \\\n  -L"
         );
     }
 
     #[test]
     fn insecure_adds_k_after_l() {
-        assert!(command(&get(), true).ends_with("-L \\\n  -k"));
+        assert!(command(&get(), true, None).ends_with("-L \\\n  -k"));
+    }
+
+    #[test]
+    fn a_client_certificate_adds_cert_and_its_key_file() {
+        let separate = ClientCertificate {
+            certificate: "/w/http/me.crt".into(),
+            key: Some("/w/my keys/me.key".into()),
+        };
+        assert!(
+            command(&get(), true, Some(&separate))
+                .ends_with("-k \\\n  --cert /w/http/me.crt \\\n  --key '/w/my keys/me.key'")
+        );
+        let together = ClientCertificate {
+            certificate: "/w/both.pem".into(),
+            key: None,
+        };
+        assert!(command(&get(), false, Some(&together)).ends_with("-L \\\n  --cert /w/both.pem"));
     }
 
     #[test]
@@ -319,7 +354,7 @@ mod tests {
             ..get()
         };
         assert_eq!(
-            command(&request, true),
+            command(&request, true, None),
             "curl \\\n  'https://example.com/a?b=1' \\\n  -k \\\n  --max-time 120 \\\n  --connect-timeout 0.5"
         );
     }
@@ -358,7 +393,7 @@ mod tests {
         ];
         for (method, body_type, body, want) in cases {
             let label = format!("{method:?} {body_type:?}");
-            let words = command(&request(method, body_type, body), false);
+            let words = command(&request(method, body_type, body), false, None);
             let second = words.split(" \\\n  ").nth(1).unwrap();
             match want {
                 Some(option) => assert_eq!(second, option, "{label}"),
@@ -373,7 +408,7 @@ mod tests {
             (HttpMethod::HEAD, BodyType::RawJson),
             (HttpMethod::POST, BodyType::None),
         ] {
-            let text = command(&request(method, body_type, Some("{}")), false);
+            let text = command(&request(method, body_type, Some("{}")), false, None);
             assert!(!text.contains("--data-raw"), "{text}");
             assert!(!text.contains("Content-Type"), "{text}");
         }
@@ -381,7 +416,11 @@ mod tests {
 
     #[test]
     fn a_body_type_without_content_sends_nothing() {
-        let text = command(&request(HttpMethod::PUT, BodyType::RawJson, None), false);
+        let text = command(
+            &request(HttpMethod::PUT, BodyType::RawJson, None),
+            false,
+            None,
+        );
         assert!(!text.contains("--data-raw") && !text.contains("Content-Type"));
     }
 
@@ -397,7 +436,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            command(&req, false),
+            command(&req, false, None),
             "curl \\\n  'https://example.com/a?b=1' \\\n  -L \\\n  \
              -H 'Accept: */*' \\\n  -H 'X-a: 1' \\\n  -H 'x-b: 2'"
         );
@@ -406,7 +445,7 @@ mod tests {
     #[test]
     fn an_empty_header_ends_with_a_semicolon_and_values_are_trimmed() {
         let req = with_headers(get(), &[("A", "  "), ("B", " x y ")]);
-        assert!(command(&req, false).ends_with("-H 'A;' \\\n  -H 'B: x y'"));
+        assert!(command(&req, false, None).ends_with("-H 'A;' \\\n  -H 'B: x y'"));
     }
 
     #[test]
@@ -416,7 +455,11 @@ mod tests {
             (BodyType::RawText, "text/plain"),
             (BodyType::FormData, "application/x-www-form-urlencoded"),
         ] {
-            let text = command(&request(HttpMethod::POST, body_type, Some("a=1")), false);
+            let text = command(
+                &request(HttpMethod::POST, body_type, Some("a=1")),
+                false,
+                None,
+            );
             assert!(
                 text.contains(&format!("-H 'Content-Type: {want}'")),
                 "{text}"
@@ -427,13 +470,14 @@ mod tests {
             request(HttpMethod::POST, BodyType::RawJson, Some("{}")),
             &[("content-type", "application/vnd.api+json")],
         );
-        let text = command(&own, false);
+        let text = command(&own, false, None);
         assert!(text.contains("-H 'content-type: application/vnd.api+json'"));
         assert_eq!(text.matches("ontent-").count(), 1, "{text}");
     }
 
     fn env(vars: &[(&str, &str)]) -> Environment {
         Environment {
+            client_certificate: None,
             accept_invalid_certs: false,
             auth: Default::default(),
             id: "e".into(),
@@ -520,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_body_that_is_one_file_is_sent_from_that_file() {
-        let text = command(&upload("< http/my photo.jpg\n", "image/jpeg"), false);
+        let text = command(&upload("< http/my photo.jpg\n", "image/jpeg"), false, None);
         assert!(
             text.ends_with("--data-binary '@http/my photo.jpg'"),
             "{text}"
@@ -532,14 +576,22 @@ mod tests {
     #[test]
     fn a_multipart_body_is_sent_as_its_fields_with_curls_own_boundary() {
         let body = "--X\nContent-Disposition: form-data; name=\"note\"\n\n@not a file\n--X\nContent-Disposition: form-data; name=\"photo\"; filename=\"b.jpg\"\nContent-Type: image/jpeg\n\n< http/beach.jpg\n--X--";
-        let text = command(&upload(body, "multipart/form-data; boundary=X"), false);
+        let text = command(
+            &upload(body, "multipart/form-data; boundary=X"),
+            false,
+            None,
+        );
         assert_eq!(
             text,
             "curl \\\n  'https://example.com/a?b=1' \\\n  -L \\\n  -H 'X-Key: k' \\\n  --form-string 'note=@not a file' \\\n  -F 'photo=@http/beach.jpg;filename=b.jpg;type=image/jpeg'"
         );
         // Multipart that isn't fields of text or one file each goes out as written.
         let mixed = "--X\nContent-Disposition: form-data; name=\"a\"\n\nv\n< f\n--X--";
-        let text = command(&upload(mixed, "multipart/form-data; boundary=X"), false);
+        let text = command(
+            &upload(mixed, "multipart/form-data; boundary=X"),
+            false,
+            None,
+        );
         assert!(
             text.contains("-H 'Content-Type: multipart/form-data; boundary=X'"),
             "{text}"
@@ -664,8 +716,11 @@ mod tests {
         fn importing_the_command_gives_back_the_same_request(
             request in request_strategy(),
             insecure in any::<bool>(),
+            certificate in proptest::option::of(("[ -~]{1,12}", proptest::option::of("[ -~]{1,12}"))),
         ) {
-            let text = command(&request, insecure);
+            // A client certificate belongs to the environment, so importing leaves it out.
+            let certificate = certificate.map(|(certificate, key)| ClientCertificate { certificate, key });
+            let text = command(&request, insecure, certificate.as_ref());
             let back = parse_curl(&text).map_err(|e| TestCaseError::fail(format!("{e}\n{text}")))?;
             prop_assert_eq!(imported(&back), sent(&request), "{}", text);
         }

@@ -8,6 +8,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
 
 use serde_json::{Map, Value};
 
@@ -22,6 +23,9 @@ pub const PRIVATE_FILE: &str = "http-client.private.env.json";
 /// off when false.
 const SSL: &str = "SSLConfiguration";
 const VERIFY: &str = "verifyHostCertificate";
+/// The keys in it that name a client certificate's PEM file and its key's.
+const CLIENT_CERTIFICATE: &str = "clientCertificate";
+const CLIENT_CERTIFICATE_KEY: &str = "clientCertificateKey";
 
 /// Where JetBrains keeps an environment's auth configs: `"Security": {"Auth": {id: {...}}}`.
 const SECURITY: &str = "Security";
@@ -106,7 +110,36 @@ impl EnvFiles {
             accept_invalid_certs: checks_certificates(private).or(checks_certificates(shared))
                 == Some(false),
             auth: auth_configs([shared, private]),
+            client_certificate: client_certificate(private, shared),
         }
+    }
+
+    /// [`EnvFiles::environments`], with each client certificate path taken from the folder
+    /// of the file that names it: `shared_dir` for the shared file, `private_dir` for the
+    /// private one.
+    pub fn environments_in(&self, shared_dir: &Path, private_dir: &Path) -> Vec<Environment> {
+        let rooted = |env: &Environment, key: &str, path: &str| {
+            let named_privately = ssl_text(env_object(&self.private, &env.name), key).is_some();
+            let dir = if named_privately {
+                private_dir
+            } else {
+                shared_dir
+            };
+            crate::client_cert::rooted(dir, path)
+        };
+        let mut envs = self.environments();
+        for env in &mut envs {
+            let Some(cert) = env.client_certificate.clone() else {
+                continue;
+            };
+            env.client_certificate = Some(crate::client_cert::ClientCertificate {
+                certificate: rooted(env, CLIENT_CERTIFICATE, &cert.certificate),
+                key: cert
+                    .key
+                    .map(|key| rooted(env, CLIENT_CERTIFICATE_KEY, &key)),
+            });
+        }
+        envs
     }
 
     /// The files with `envs` as their environments: each environment is in the shared file,
@@ -311,6 +344,24 @@ fn auth_configs(envs: [Option<&Object>; 2]) -> AuthConfigs {
     configs
 }
 
+/// The client certificate an environment names: each key from the private file, else the
+/// shared one. A key file with no certificate names nothing.
+fn client_certificate(
+    private: Option<&Object>,
+    shared: Option<&Object>,
+) -> Option<crate::client_cert::ClientCertificate> {
+    let setting = |key: &str| ssl_text(private, key).or_else(|| ssl_text(shared, key));
+    Some(crate::client_cert::ClientCertificate {
+        certificate: setting(CLIENT_CERTIFICATE)?,
+        key: setting(CLIENT_CERTIFICATE_KEY),
+    })
+}
+
+/// The text of the setting `key` in an environment's `SSLConfiguration`.
+fn ssl_text(env: Option<&Object>, key: &str) -> Option<String> {
+    env?.get(SSL)?.get(key)?.as_str().map(str::to_string)
+}
+
 fn checks_certificates(env: Option<&Object>) -> Option<bool> {
     env?.get(SSL)?.get(VERIFY)?.as_bool()
 }
@@ -367,6 +418,7 @@ mod tests {
 
     fn env(name: &str, variables: Vec<EnvVariable>) -> Environment {
         Environment {
+            client_certificate: None,
             auth: Default::default(),
             id: name.into(),
             name: name.into(),
@@ -506,6 +558,70 @@ mod tests {
             json!({"SSLConfiguration": {"clientCertificate": "c.pem", "verifyHostCertificate": false}})
         );
         assert_eq!(saved.with_environments(&[on]).private, in_private.private);
+    }
+
+    #[test]
+    fn a_client_certificate_is_read_private_first_and_kept_on_save() {
+        use crate::client_cert::ClientCertificate;
+        let read = files(
+            json!({
+                "dev": {"SSLConfiguration": {"clientCertificate": "shared.crt", "clientCertificateKey": "shared.key"}},
+                "ci": {"SSLConfiguration": {"clientCertificate": "both.pem"}},
+                "bad": {"SSLConfiguration": {"clientCertificate": 3, "clientCertificateKey": "k"}},
+                "none": {}
+            }),
+            json!({"dev": {"SSLConfiguration": {"clientCertificate": "mine.crt"}}}),
+        );
+        let certs: Vec<_> = read
+            .environments()
+            .into_iter()
+            .map(|env| (env.name, env.client_certificate))
+            .collect();
+        let cert = |certificate: &str, key: Option<&str>| {
+            Some(ClientCertificate {
+                certificate: certificate.into(),
+                key: key.map(str::to_string),
+            })
+        };
+        assert_eq!(
+            certs,
+            [
+                ("dev".to_string(), cert("mine.crt", Some("shared.key"))),
+                ("ci".to_string(), cert("both.pem", None)),
+                ("bad".to_string(), None),
+                ("none".to_string(), None),
+            ]
+        );
+
+        let mut envs = read.environments();
+        envs[0].accept_invalid_certs = true;
+        let saved = read.with_environments(&envs);
+        assert_eq!(
+            saved.shared["dev"]["SSLConfiguration"],
+            json!({"clientCertificate": "shared.crt", "clientCertificateKey": "shared.key"})
+        );
+        assert_eq!(
+            saved.private["dev"]["SSLConfiguration"],
+            json!({"clientCertificate": "mine.crt", "verifyHostCertificate": false})
+        );
+        assert_eq!(
+            saved.environments()[0].client_certificate,
+            envs[0].client_certificate
+        );
+
+        // Compared as paths, which read `\\` and `/` alike on Windows.
+        let paths = |env: &Environment| {
+            let cert = env.client_certificate.clone()?;
+            let key = cert.key.map(std::path::PathBuf::from);
+            Some((std::path::PathBuf::from(cert.certificate), key))
+        };
+        let rooted = read.environments_in(Path::new("/team"), Path::new("/me"));
+        assert_eq!(
+            paths(&rooted[0]),
+            Some(("/me/mine.crt".into(), Some("/team/shared.key".into())))
+        );
+        assert_eq!(paths(&rooted[1]), Some(("/team/both.pem".into(), None)));
+        assert_eq!(paths(&rooted[3]), None);
     }
 
     #[test]

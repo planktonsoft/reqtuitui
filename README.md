@@ -177,6 +177,19 @@ Both map an environment's name to its variables. A variable in both files takes 
 
 Saving changes only the values you edited; keys reqtuitui doesn't use, such as `$shared`, stay. Turning certificate checks off (`c`) writes JetBrains' `"SSLConfiguration": { "verifyHostCertificate": false }`.
 
+#### Client certificates
+
+A server that asks for a client certificate (mutual TLS) gets the one the environment names, as JetBrains writes it:
+
+```json
+{ "staging": { "SSLConfiguration": { "clientCertificate": "certs/me.crt", "clientCertificateKey": "certs/me.key" } } }
+```
+
+- Both are PEM files. Leave `clientCertificateKey` out when the key is in the certificate's own file. A PKCS#12 bundle (`.p12`, `.pfx`) isn't read: convert it with `openssl pkcs12 -in me.p12 -nodes -out me.pem`. A key with a passphrase isn't supported yet, nor an X.509 version 1 certificate (what `openssl x509 -req` makes without `-extfile`): sign it with v3 extensions such as `extendedKeyUsage=clientAuth`.
+- A relative path is taken from the folder of the env file that names it; each setting may be in either file, the private one winning. Keep the paths in the private file when they differ per person.
+- The files are read at each send, so a renewed certificate is picked up without a restart. A file that is missing or isn't a PEM certificate or key stops that request, naming the file and what is wrong with it.
+- The app, `run`, `send`, `mcp` and `load` present it. While the active environment has one, the status bar names it (`🪪 client certificate me.crt`) and the environment list marks it. Saving the environment from the app keeps both settings.
+
 Environments saved by earlier versions in the local database are moved to these files on first start. Every value goes to the private file, as reqtuitui can't tell which ones are secrets; move the others above the `# private` line to share them.
 
 ### Auth
@@ -352,8 +365,8 @@ curl \
 
 - **`y`** keeps `{{variables}}` as written and adds no cookies from the jar, so nothing secret is copied. **`Y`** fills in globals, request variables and the active environment, and adds the jar's cookies for the URL (a `Cookie` header on the request wins a clash), so the command sends what the app would. The status line warns that it may hold secrets.
 - The command copies what is in the editors, saved or not. Headers come sorted by name, one per name, as the app holds them. The `Content-Type` the body type implies is added when the request sets none.
-- `-L` follows redirects, as the app does; `-k` is added when the active environment turns certificate checks off.
-- Every word is quoted for a POSIX shell (bash, zsh), and the app's own curl import (`Ctrl + O`) reads the command back as the same request.
+- `-L` follows redirects, as the app does; `-k` is added when the active environment turns certificate checks off, and `--cert` and `--key`, with absolute paths, when it has a [client certificate](#client-certificates).
+- Every word is quoted for a POSIX shell (bash, zsh), and the app's own curl import (`Ctrl + O`) reads the command back as the same request. It skips `--cert` and `--key`, as the client certificate belongs to the environment.
 
 ### Chaining requests
 
@@ -664,7 +677,7 @@ reqtuitui export oha api/users.http#me --env ci
 # oha -m GET -H 'Authorization: Bearer eyJ...' -r 10 https://api.example.com/me
 ```
 
-As with [`send`](#sending-one-request-from-the-command-line), the requests it reads a response from (such as a login) are sent first, and nothing else. Its variables, captures, Basic auth, OAuth2 token and the cookies those requests set are filled in. The command carries the method, headers, body, `-r 10` (the app follows redirects; oha does not by default) and `--insecure` when the environment turns certificate checks off. It says nothing about load; add oha's options after it.
+As with [`send`](#sending-one-request-from-the-command-line), the requests it reads a response from (such as a login) are sent first, and nothing else. Its variables, captures, Basic auth, OAuth2 token and the cookies those requests set are filled in. The command carries the method, headers, body, `-r 10` (the app follows redirects; oha does not by default) and `--insecure` when the environment turns certificate checks off, and `--cert` and `--key` when it has a [client certificate](#client-certificates). It says nothing about load; add oha's options after it.
 
 The command holds the values filled in, tokens included, so don't print it in a public CI log. Run it straight away:
 

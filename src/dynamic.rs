@@ -768,6 +768,7 @@ mod tests {
         assert!(fill_request(bad, &mut fixed()).is_err());
 
         let env = Environment {
+            client_certificate: None,
             id: "e".into(),
             name: "e".into(),
             variables: vec![crate::models::EnvVariable {

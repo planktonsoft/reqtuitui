@@ -31,6 +31,11 @@ pub struct Environment {
     /// an environment keeps the files' own `Security` as it was.
     #[serde(default)]
     pub auth: AuthConfigs,
+    /// The client certificate every request in this environment presents, from JetBrains'
+    /// `SSLConfiguration` in the env files; its paths are taken from the env files' folder
+    /// once read. Read only: saving keeps the files' own `SSLConfiguration` keys.
+    #[serde(default)]
+    pub client_certificate: Option<crate::client_cert::ClientCertificate>,
 }
 
 /// Each auth config's keys and values as written, by the config's id.
