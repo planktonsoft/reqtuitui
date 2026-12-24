@@ -121,3 +121,23 @@ GRAPHQL http://{{host}}/graphql
     request.variables.set("mine", "script");
 %}
 GET http://{{host}}/me?seen={{seen}}&mine={{mine}}&place={{place}}&where={{where}}
+
+### websocket
+# The server echoes each message and closes after the one saying "bye", so neither runner
+# waits on a quiet spell or a timeout.
+WEBSOCKET ws://{{host}}/ws
+X-Trace: ws-1
+
+===
+{"hello": "{{user}}"}
+=== wait-for-server
+{"bye": true}
+
+> {%
+    response.body.onEachMessage(function (message, unsubscribe) {
+        client.test("the server echoes", function () {
+            client.assert(JSON.parse(message).hello === "ada", "message " + message);
+        });
+        unsubscribe();
+    });
+%}

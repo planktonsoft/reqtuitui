@@ -317,6 +317,8 @@ pub struct Answer {
     pub handlers: Option<HandlerOutcome>,
     /// Where a `>>` line saved the body, or why it couldn't; `None` without one.
     pub saved: Option<Result<String, String>>,
+    /// A WebSocket request's conversation, in order; `None` for an HTTP request.
+    pub messages: Option<Vec<crate::websocket::Message>>,
 }
 
 impl RequestRun {
@@ -798,6 +800,7 @@ mod tests {
             name: name.into(),
             outcome: Outcome::Answered(Box::new(Answer {
                 saved: None,
+                messages: None,
                 target: "GET http://h/x".into(),
                 status: 200,
                 duration_ms: 12,

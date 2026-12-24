@@ -153,6 +153,7 @@ mod tests {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    messages: None,
                     status_code: 200,
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: r#"{"token":"t-1"}"#.into(),

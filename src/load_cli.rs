@@ -76,6 +76,9 @@ where
     let refill = Arc::new(ready.map_err(not_ready)?);
     // Filled in once before the load starts, so a request that can't be sent fails at once.
     let first = refill.ready().await.map_err(not_ready)?;
+    // The engine sends what it is given, a GraphQL request included; this only refuses one
+    // with no single exchange to repeat, a WebSocket conversation.
+    crate::export::over_http(first.clone()).map_err(not_ready)?;
     // As written, so the report shows no value it filled in, such as a token.
     let written = refill.written();
     let target = format!("{:?} {}", written.method, written.url.trim());
@@ -272,6 +275,7 @@ mod tests {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    messages: None,
                     status_code: if req.url.contains("500") { 500 } else { 200 },
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: r#"{"token":"t-1"}"#.into(),
@@ -297,6 +301,12 @@ GET http://h/500
 
 ### after
 GET http://h/after/{{down.response.body.$.token}}
+
+### chat
+WEBSOCKET ws://h/chat
+
+===
+hi
 ";
 
     fn words(w: &[&str]) -> Vec<String> {
@@ -426,6 +436,10 @@ latency: p50 20 ms, p90 20 ms, p95 20 ms, p99 20 ms, max 20 ms
             (
                 options(&file, &["nope", "--rate", "1/s", "--duration", "1s"]),
                 "no request named \"nope\"",
+            ),
+            (
+                options(&file, &["chat", "--rate", "1/s", "--duration", "1s"]),
+                "#chat: WEBSOCKET ws://h/chat is a conversation, not one HTTP request",
             ),
         ];
         for (options, expected) in cases {

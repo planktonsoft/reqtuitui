@@ -406,6 +406,7 @@ mod tests {
     #[test]
     fn substituting_fills_globals_request_variables_and_the_environment_as_far_as_they_go() {
         let login = ApiResponse {
+            messages: None,
             status_code: 200,
             headers: vec![],
             body: "{\"t\": \"tok\"}".into(),

@@ -16,6 +16,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
 - **Request directives:** `# @no-redirect`, `# @no-cookie-jar`, `# @timeout`, `# @connection-timeout` and `# @no-log` above a request change how it is sent. See [Request directives](#request-directives).
 - **GraphQL:** A `GRAPHQL` request holds a query and its variables as written, and goes out as the JSON `POST` a GraphQL server reads. See [GraphQL requests](#graphql-requests).
+- **WebSocket:** `send`, `run` and `mcp` hold a `WEBSOCKET` request's conversation, sending its messages and printing the server's. See [WebSocket requests](#websocket-requests).
 - **Files and uploads:** Send a body from a file, or upload files as `multipart/form-data`. See [Bodies from files and uploads](#bodies-from-files-and-uploads).
 - **Chained requests:** Capture values from one response for the next, check responses with tests that show pass or fail, keep scripts in their own files, and save responses with `>>`. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
@@ -78,7 +79,7 @@ reqtuitui
 - **`Ctrl + E`**: Open Environment variables popup
 - **`Ctrl + G`**: Open the Global Cookie Jar popup editor
 - **`Ctrl + O`**: Import cURL command
-- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, [GRAPHQL](#graphql-requests))
+- **`Ctrl + Y`**: Cycle HTTP method (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, [GRAPHQL](#graphql-requests), [WEBSOCKET](#websocket-requests))
 - **`Ctrl + B`**: Cycle request body type (None, RawJson, RawText, FormData)
 - **`Ctrl + R`**: Rename selected folder or request
 - **`F2`**: Toggle Zen Mode (zoom/unzoom) for the Params, Headers and Body editors
@@ -326,6 +327,33 @@ query ($name: String!) {
 - `{{variables}}`, dynamic variables, pre-request scripts, response handlers and `# @` directives work as for any request, in the app, `run`, `send`, `mcp` and `load`. In the app, `Ctrl + Y` reaches `GRAPHQL` after `HEAD`; the body editor holds the query and the variables as the file does.
 - A GraphQL server answers `200` with an `errors` array when it can't answer all of a query. `run` and `send` print `note GraphQL errors: <first message>` under the request, and `send --json` lists the messages as `graphql_errors`; the request still passes. Fail it with a handler test, such as `client.test("no errors", () => client.assert(!response.body.errors))`.
 - The curl copies (`y`, `Y`) and `export oha` write the same JSON `POST`. `y` keeps `{{variables}}` inside the JSON strings, so a variables block with a bare `{{n}}` (`{"n": {{n}}}`) can only be copied with `Y`, once it is filled in.
+
+### WebSocket requests
+
+A `WEBSOCKET` request's body is the messages to send, as in JetBrains HTTP Client. A `===` line starts a message; `=== wait-for-server` waits for a message from the server before the next one goes:
+
+```http
+### chat
+WEBSOCKET ws://{{host}}/chat
+
+===
+{"hello": "server"}
+=== wait-for-server
+{"bye": true}
+
+> {%
+    response.body.onEachMessage((message, unsubscribe) => {
+        client.test("a reply", () => client.assert(JSON.parse(message).ok));
+        unsubscribe();
+    });
+%}
+```
+
+- `send`, `run` and `mcp` connect (`ws://` or `wss://`) and send the messages with `{{variables}}` filled in; `send` and `mcp` print the conversation in order, `> ` before each message sent, `< ` before each one received, and `run` reports its tests as for any request. `send --json` gives it as `messages`, `[{"direction": "sent"|"received", "text": ...}]`; the status is the handshake's `101` and the headers its answer's.
+- After the last message, reqtuitui keeps reading until the server says nothing for a second, or closes. `# @timeout N` bounds the whole conversation, 30 seconds without it: a server still silent when a message is awaited fails the request, as does one that closes then.
+- The handshake carries the request's headers but not the jar's cookies, as JetBrains HTTP Client leaves them off; `wss://` checks the certificate as an HTTPS request does, `verifyHostCertificate` and the [client certificate](#client-certificates) included. A failed connection or handshake fails the request with the cause.
+- A response handler runs once the socket has closed. `response.body.onEachMessage((message, unsubscribe, output) => ...)` is called with each message the server sent, as text, until it calls `unsubscribe()`; `response.body.onTerminate(() => ...)` is called after them, once the handler has finished, wherever it was registered. `output(...)` can't send any more and fails the handler.
+- The app can't send one yet: it says so and sends nothing, and `Ctrl + Y` reaches `WEBSOCKET` after `GRAPHQL`. The curl copies, `export oha` and `load` refuse one too, as it is a conversation, not one HTTP request.
 
 ### When a request fails
 

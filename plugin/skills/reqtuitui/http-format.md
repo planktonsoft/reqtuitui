@@ -18,8 +18,9 @@ GET {{host}}/users
 
 - `###` starts a request; the text after it is its name, which `send`, `load` and `export` take after `#`. Without one, a `# @name login` line names it.
 - Then the request line (`METHOD url`), header lines, a blank line, and the body.
-- Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, GRAPHQL. Any other (`TRACE`) makes the request unreadable: `list` shows it with an `error`.
+- Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, GRAPHQL, WEBSOCKET. Any other (`TRACE`) makes the request unreadable: `list` shows it with an `error`.
 - `GRAPHQL`: the body is the query, then, after a blank line, the variables as a JSON object (`{"id": "{{id}}"}`); it goes out as a `POST` of `{"query": ..., "variables": ...}` with `Content-Type: application/json`. A last block that starts `{"` but isn't valid JSON stops the request. A response's `errors` array is noted (`graphql_errors` in `send --json`), not failed: add a handler test to fail on it.
+- `WEBSOCKET ws://...` (or `wss://`): the body is the messages to send. A `===` line starts a message; `=== wait-for-server` waits for a server message before the next. `send`, `run` and `mcp` hold the conversation, reading until the server is quiet for a second or closes; `# @timeout` bounds it all (30 s default); `send` and `mcp` print it as `> sent` and `< received` lines (`messages` in `send --json`). The handshake carries the request's headers, not the jar's cookies. A handler reads the server's messages with `response.body.onEachMessage((message, unsubscribe) => ...)` and `onTerminate(() => ...)`, after the socket closed. The app, the curl copies, `export oha` and `load` refuse it.
 - Comments are lines starting with `#` or `//`.
 
 ## Variables

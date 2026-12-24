@@ -1428,7 +1428,7 @@ fn new_folder(app: &mut App) -> Vec<Effect> {
 }
 
 /// The order `Ctrl+Y` steps through: every method, most used first.
-const METHOD_CYCLE: [HttpMethod; 8] = [
+const METHOD_CYCLE: [HttpMethod; 9] = [
     HttpMethod::GET,
     HttpMethod::POST,
     HttpMethod::PUT,
@@ -1437,6 +1437,7 @@ const METHOD_CYCLE: [HttpMethod; 8] = [
     HttpMethod::OPTIONS,
     HttpMethod::HEAD,
     HttpMethod::GRAPHQL,
+    HttpMethod::WEBSOCKET,
 ];
 
 /// The method after `method` in [`METHOD_CYCLE`], wrapping from the last to the first.
@@ -1457,6 +1458,9 @@ fn body_type_for(method: &HttpMethod, current: BodyType) -> BodyType {
         // The body is the query: text, which the engine sends as JSON.
         (HttpMethod::GRAPHQL, BodyType::None) => BodyType::RawText,
         (HttpMethod::GRAPHQL, kept) => kept,
+        // The body is the messages to send, as text.
+        (HttpMethod::WEBSOCKET, BodyType::None) => BodyType::RawText,
+        (HttpMethod::WEBSOCKET, kept) => kept,
         _ => BodyType::None,
     }
 }
@@ -1746,7 +1750,7 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
                 .env
                 .as_ref()
                 .is_some_and(|env| env.accept_invalid_certs);
-            let sent = match crate::graphql::sent(*pending.request) {
+            let sent = match crate::export::over_http(*pending.request) {
                 Ok(sent) => sent,
                 Err(why) => {
                     set_status(app, format!("❌ Not copied: {why}"));
@@ -1886,6 +1890,10 @@ fn send_selected(app: &mut App) -> Vec<Effect> {
     send_request(app, req).into_iter().collect()
 }
 
+/// What the app says when asked to send a WebSocket request.
+const WEBSOCKET_IN_APP: &str =
+    "❌ Not sent: the app can't send WebSocket requests yet; use reqtuitui send or run";
+
 /// Sends `req` as the editors show it, with globals and request variables filled in, its
 /// own cookies in one `Cookie` header, and the active environment for other `{{variables}}`.
 ///
@@ -1893,6 +1901,11 @@ fn send_selected(app: &mut App) -> Vec<Effect> {
 /// `{{variables}}` are resolved, so the engine adds them from the snapshot the shell sends.
 fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
     let req = editor_request(app, req, "❌ Not sent")?;
+    if req.method == HttpMethod::WEBSOCKET {
+        // The app has no pane for a conversation yet (#162); the command line sends one.
+        set_status(app, WEBSOCKET_IN_APP.to_string());
+        return None;
+    }
     scripts_first(app, pending(app, req, Purpose::Send))
 }
 
@@ -2729,6 +2742,7 @@ mod tests {
     /// A response from `http://localhost/` with `set_cookies` as its `Set-Cookie` headers.
     fn response(body: &str, set_cookies: &[&str]) -> ApiResponse {
         ApiResponse {
+            messages: None,
             status_code: 200,
             headers: set_cookies
                 .iter()
@@ -3950,7 +3964,7 @@ mod tests {
     fn ctrl_y_cycles_methods_and_fixes_body_type() {
         let mut app = app();
         let mut seen = vec![];
-        for _ in 0..8 {
+        for _ in 0..9 {
             let effect = only(step(&mut app, ctrl('y')));
             after(&mut app, effect.then, Ok(Output::Nothing));
             let r = tree_request(&app, "r1");
@@ -3966,6 +3980,7 @@ mod tests {
                 "OPTIONS/None",
                 "HEAD/None",
                 "GRAPHQL/RawText",
+                "WEBSOCKET/RawText",
                 "GET/None"
             ]
         );
@@ -3976,11 +3991,13 @@ mod tests {
     /// `the_method_cycle_holds_every_method_once` until it joins the cycle too.
     fn every_method() -> Vec<HttpMethod> {
         use HttpMethod::*;
-        let all = vec![GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, GRAPHQL];
+        let all = vec![
+            GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, GRAPHQL, WEBSOCKET,
+        ];
         for m in &all {
             // Not run for its value: the match stops compiling when a variant is added.
             match m {
-                GET | POST | PUT | DELETE | PATCH | OPTIONS | HEAD | GRAPHQL => {}
+                GET | POST | PUT | DELETE | PATCH | OPTIONS | HEAD | GRAPHQL | WEBSOCKET => {}
             }
         }
         all
@@ -4014,7 +4031,10 @@ mod tests {
         assert!(next_method(&HttpMethod::PATCH) == HttpMethod::OPTIONS);
         assert!(next_method(&HttpMethod::OPTIONS) == HttpMethod::HEAD);
         assert!(next_method(&HttpMethod::HEAD) == HttpMethod::GRAPHQL);
-        assert!(next_method(&HttpMethod::GRAPHQL) == HttpMethod::GET);
+        assert!(next_method(&HttpMethod::GRAPHQL) == HttpMethod::WEBSOCKET);
+        assert!(next_method(&HttpMethod::WEBSOCKET) == HttpMethod::GET);
+        assert!(body_type_for(&HttpMethod::WEBSOCKET, BodyType::None) == BodyType::RawText);
+        assert!(body_type_for(&HttpMethod::WEBSOCKET, BodyType::RawJson) == BodyType::RawJson);
         assert!(body_type_for(&HttpMethod::GRAPHQL, BodyType::None) == BodyType::RawText);
         assert!(body_type_for(&HttpMethod::GRAPHQL, BodyType::RawJson) == BodyType::RawJson);
         assert!(body_type_for(&HttpMethod::POST, BodyType::FormData) == BodyType::FormData);
@@ -5527,6 +5547,27 @@ mod tests {
     }
 
     #[test]
+    fn a_websocket_request_is_neither_sent_nor_copied_and_the_app_says_why() {
+        let mut app = app();
+        // Ctrl+Y from GET to WEBSOCKET, the last of the cycle.
+        for _ in 0..8 {
+            let effect = only(step(&mut app, ctrl('y')));
+            after(&mut app, effect.then, Ok(Output::Nothing));
+        }
+        assert_eq!(tree_request(&app, "r1").method, HttpMethod::WEBSOCKET);
+        app.url_input = tui_input::Input::default().with_value("ws://h/chat".into());
+        app.body_input = tui_textarea::TextArea::from(["===", "hi"]);
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(status(&app), WEBSOCKET_IN_APP);
+        assert!(step(&mut app, ch('y')).is_empty());
+        assert!(
+            status(&app).starts_with("❌ Not copied: WEBSOCKET ws://h/chat is a conversation"),
+            "{}",
+            status(&app)
+        );
+    }
+
+    #[test]
     fn y_copies_a_graphql_request_as_the_json_post_it_sends_or_says_why_not() {
         let mut app = app();
         // Ctrl+Y from GET to GRAPHQL, the last of the cycle.
@@ -5554,7 +5595,9 @@ mod tests {
         app.body_input = tui_textarea::TextArea::from(["{ me }", "", "{\"n\": {{n}}}"]);
         assert!(step(&mut app, ch('y')).is_empty());
         assert!(
-            status(&app).starts_with("❌ Not copied: GraphQL variables are not a JSON object"),
+            status(&app).starts_with(
+                "❌ Not copied: body of POST http://h/g: GraphQL variables are not a JSON object"
+            ),
             "{}",
             status(&app)
         );

@@ -123,15 +123,13 @@ fn oha_command(filled: &ApiRequest, env: Option<&Environment>) -> String {
 }
 
 /// `ready` as the command sends it: filled from `env` and the cookies `jar` holds for it
-/// now, and a GraphQL request as its JSON `POST`.
+/// now, as [`crate::export::over_http`] says.
 fn on_the_wire(
     ready: ApiRequest,
     env: Option<&Environment>,
     jar: &CookieJar,
 ) -> Result<ApiRequest, String> {
-    let filled = curl_export::filled(ready, env, jar, unix_now());
-    let url = filled.url.clone();
-    crate::graphql::sent(filled).map_err(|why| format!("body of POST {url}: {why}"))
+    crate::export::over_http(curl_export::filled(ready, env, jar, unix_now()))
 }
 
 /// The request `refill` fills in, or why there is none.
@@ -257,6 +255,7 @@ mod tests {
                     return Err("send POST: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    messages: None,
                     status_code: 200,
                     headers: vec![
                         ("content-type".into(), "application/json".into()),

@@ -494,7 +494,8 @@ impl Shell<'_> {
                 let filled =
                     curl_export::filled(request, env.as_ref(), &app.cookie_jar, unix_now());
                 let name = filled.name.clone();
-                let sent = crate::graphql::sent(filled).map_err(|why| format!("{name}: {why}"))?;
+                let sent =
+                    crate::export::over_http(filled).map_err(|why| format!("{name}: {why}"))?;
                 let certificate = env.as_ref().and_then(|env| env.client_certificate.as_ref());
                 curl_export::command(&sent, insecure, certificate)
             }
@@ -1086,6 +1087,7 @@ mod tests {
 
     fn response(body: &str) -> ApiResponse {
         ApiResponse {
+            messages: None,
             status_code: 200,
             headers: Vec::new(),
             body: body.to_string(),

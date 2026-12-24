@@ -210,6 +210,7 @@ mod tests {
                 .push(format!("{:?} {} {env}", req.method, req.url));
             Box::pin(async move {
                 Ok(ApiResponse {
+                    messages: None,
                     status_code: 200,
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: r#"{"token":"t-1"}"#.into(),

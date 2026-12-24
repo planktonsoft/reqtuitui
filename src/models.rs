@@ -60,6 +60,9 @@ pub enum HttpMethod {
     HEAD,
     /// A GraphQL query, sent as a JSON `POST` (see [`crate::graphql`]).
     GRAPHQL,
+    /// A WebSocket conversation: its body is the messages to send (see
+    /// [`crate::websocket`]).
+    WEBSOCKET,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -167,6 +170,10 @@ pub struct ApiResponse {
     /// text alone.
     #[serde(skip)]
     pub raw: Option<Vec<u8>>,
+    /// A WebSocket request's conversation, in order; none for an HTTP response, whose
+    /// `body` is what it says. A WebSocket response's `body` is the conversation as text.
+    #[serde(default)]
+    pub messages: Option<Vec<crate::websocket::Message>>,
 }
 
 impl ApiResponse {

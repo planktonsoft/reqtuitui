@@ -1104,6 +1104,7 @@ mod tests {
     fn render_request_with_response() {
         let mut app = sample_app();
         app.active_response = Some(ApiResponse {
+            messages: None,
             status_code: 200,
             headers: Vec::new(),
             body: "{\"ok\":true}".to_string(),
@@ -1276,6 +1277,7 @@ mod tests {
                     entries: vec![crate::history::entry(
                         HttpMethod::GET,
                         &ApiResponse {
+                            messages: None,
                             status_code: 200,
                             headers: vec![],
                             body: "{}".into(),

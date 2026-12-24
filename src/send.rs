@@ -306,6 +306,8 @@ pub fn json(run: &RequestRun, asked: bool) -> String {
             "directive_notes": answer.directive_notes,
             // And this one: the messages of a GraphQL response's `errors` array.
             "graphql_errors": answer.graphql_errors,
+            // And this one: a WebSocket request's conversation (`null` for HTTP).
+            "messages": answer.messages,
         });
         if let (Value::Object(object), Value::Object(response)) = (&mut object, response) {
             object.extend(response);
@@ -469,6 +471,7 @@ NOPE
             name: "login".into(),
             outcome: Outcome::Answered(Box::new(Answer {
                 saved: None,
+                messages: None,
                 target: "POST http://h/login".into(),
                 status: 201,
                 duration_ms: 7,
@@ -584,7 +587,21 @@ content-type: application/json
                 "saved_to": null,
                 "directive_notes": ["directive not used: # @what"],
                 "graphql_errors": ["no user"],
+                "messages": null,
             })
+        );
+        let mut talked = answered(vec![]);
+        if let Outcome::Answered(answer) = &mut talked.outcome {
+            use crate::websocket::{Direction, Message};
+            answer.messages = Some(vec![Message {
+                direction: Direction::Received,
+                text: "hi".into(),
+            }]);
+        }
+        let value: Value = serde_json::from_str(&json(&talked, true)).unwrap();
+        assert_eq!(
+            value["messages"],
+            json!([{"direction": "received", "text": "hi"}])
         );
         let mut saved = answered(vec![]);
         if let Outcome::Answered(answer) = &mut saved.outcome {
