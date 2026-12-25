@@ -106,17 +106,27 @@ pub fn open(
     root: &Path,
 ) -> Result<(StorageManager, App<'static>, Workspace), Box<dyn Error>> {
     let storage = StorageManager::new(db)?;
+    let (app, workspace) = restore(&storage, root)?;
+    Ok((storage, app, workspace))
+}
+
+/// The app and workspace [`open`] restores from the open `storage` and the `.http` files
+/// under `root`.
+fn restore(
+    storage: &StorageManager,
+    root: &Path,
+) -> Result<(App<'static>, Workspace), Box<dyn Error>> {
     let (tree, snapshot, unread) = load_workspace(root)?;
     let env_files = read_env_files(root)?;
     let workspace = Workspace::new(root.to_path_buf(), snapshot, env_files.clone());
-    let (tree, moved) = with_old_workspace(&storage, &workspace, tree)?;
-    let (envs, envs_moved) = environments(&storage, &workspace, &env_files, root)?;
+    let (tree, moved) = with_old_workspace(storage, &workspace, tree)?;
+    let (envs, envs_moved) = environments(storage, &workspace, &env_files, root)?;
     let mut app = App::new(tree, envs);
-    let legacy = restore_cookies(&storage, &mut app)?;
-    let unread_globals = restore_globals(&storage, &mut app);
+    let legacy = restore_cookies(storage, &mut app)?;
+    let unread_globals = restore_globals(storage, &mut app);
     let news = startup_status(&legacy, &unread, moved_message(moved, envs_moved));
     app.status_message = joined([news, unread_globals]).or(app.status_message.take());
-    Ok((storage, app, workspace))
+    Ok((app, workspace))
 }
 
 /// `lines` that are there, in one status line; none when none is there.
@@ -1199,13 +1209,10 @@ mod tests {
     #[test]
     fn globals_that_cant_be_read_leave_the_app_running_with_none_and_say_why() {
         let dir = TempDir::new();
-        {
-            let db = sled::open(dir.path()).unwrap();
-            let collections = db.open_tree("collections").unwrap();
-            collections.insert("globals", b"not json".to_vec()).unwrap();
-            db.flush().unwrap();
-        }
-        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let storage = StorageManager::new(&dir.path()).unwrap();
+        let collections = storage.raw_collections();
+        collections.insert("globals", b"not json".to_vec()).unwrap();
+        let (app, _workspace) = restore(&storage, &dir.ws()).unwrap();
         assert!(app.globals.is_empty());
         let status = app.status_message.unwrap_or_default();
         assert!(
@@ -1217,16 +1224,13 @@ mod tests {
     #[test]
     fn a_globals_read_failure_still_shows_beside_other_startup_news() {
         let dir = TempDir::new();
-        {
-            let db = sled::open(dir.path()).unwrap();
-            let collections = db.open_tree("collections").unwrap();
-            collections.insert("globals", b"not json".to_vec()).unwrap();
-            collections
-                .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
-                .unwrap();
-            db.flush().unwrap();
-        }
-        let (_storage, app, _workspace) = open(&dir.path(), &dir.ws()).unwrap();
+        let storage = StorageManager::new(&dir.path()).unwrap();
+        let collections = storage.raw_collections();
+        collections.insert("globals", b"not json".to_vec()).unwrap();
+        collections
+            .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
+            .unwrap();
+        let (app, _workspace) = restore(&storage, &dir.ws()).unwrap();
         let status = app.status_message.unwrap_or_default();
         assert!(status.contains("sid"), "the cookie news: {status}");
         assert!(
@@ -1238,17 +1242,13 @@ mod tests {
     #[test]
     fn open_removes_cookies_saved_without_a_host_and_names_them() {
         let dir = TempDir::new();
-        {
-            // The format older versions wrote: a name → value map with no host.
-            let db = sled::open(dir.path()).unwrap();
-            db.open_tree("collections")
-                .unwrap()
-                .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
-                .unwrap();
-            db.flush().unwrap();
-        }
+        let storage = StorageManager::new(&dir.path()).unwrap();
+        storage
+            .raw_collections()
+            .insert("global_cookies", br#"{"sid":"1"}"#.to_vec())
+            .unwrap();
 
-        let (storage, app, _workspace) = unlocked(|| open(&dir.path(), &dir.ws())).unwrap();
+        let (app, _workspace) = restore(&storage, &dir.ws()).unwrap();
         assert_eq!(
             app.status_message.as_deref(),
             Some(legacy_cookies_message(&["sid".into()]).as_str())
@@ -1325,16 +1325,13 @@ mod tests {
     #[test]
     fn open_fails_on_a_corrupt_workspace_instead_of_replacing_it() {
         let dir = TempDir::new();
-        {
-            let db = sled::open(dir.path()).unwrap();
-            db.open_tree("collections")
-                .unwrap()
-                .insert(workspace::ROOT_ID, b"not json".to_vec())
-                .unwrap();
-            db.flush().unwrap();
-        }
+        let storage = StorageManager::new(&dir.path()).unwrap();
+        storage
+            .raw_collections()
+            .insert(workspace::ROOT_ID, b"not json".to_vec())
+            .unwrap();
 
-        let err = unlocked(|| open(&dir.path(), &dir.ws()))
+        let err = restore(&storage, &dir.ws())
             .err()
             .expect("a corrupt workspace must not load");
 

@@ -111,6 +111,13 @@ pub struct StorageManager {
 }
 
 impl StorageManager {
+    /// The tree the collections, cookies and globals are kept in, for a test to write what
+    /// an older version or a damaged file left there, through the one open database.
+    #[cfg(test)]
+    pub fn raw_collections(&self) -> &Tree {
+        &self.collections_tree
+    }
+
     /// Opens or creates a new sled database at the given path, readable by its owner only
     pub fn new(path: &str) -> Result<Self, StorageError> {
         let db = sled::open(path).map_err(context("open database", path))?;
