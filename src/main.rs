@@ -36,6 +36,7 @@ mod keys_cli;
 mod line_search;
 mod list;
 mod list_cli;
+mod live_socket;
 mod load;
 mod load_cli;
 mod mcp;
@@ -173,9 +174,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);
     let (worker_results, mut from_worker) = mpsc::channel::<UiMessage>(100);
-    let executor = shell::http_executor(http);
+    let executor = shell::http_executor(Arc::clone(&http));
     listen_for_agents(worker_results.clone(), executor.clone());
-    tokio::spawn(shell::run_worker(worker_requests, worker_results, executor));
+    let sockets = shell::http_sockets(http);
+    tokio::spawn(shell::run_worker(
+        worker_requests,
+        worker_results,
+        executor,
+        sockets,
+    ));
 
     // Panics if the terminal can't be set up; also restores the terminal on any later panic.
     let mut terminal = ratatui::init();

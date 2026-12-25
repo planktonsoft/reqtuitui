@@ -23,6 +23,8 @@ pub enum Context {
     Editor,
     Response,
     FilterLine,
+    /// The line a message to an open WebSocket is typed on.
+    MessageLine,
     /// The sidebar's request search line.
     TreeSearch,
     Environments,
@@ -62,6 +64,7 @@ const TITLES: &[(Context, &str)] = &[
     (Context::Editor, "Params, headers and body editors"),
     (Context::Response, "Response pane"),
     (Context::FilterLine, "Filter line"),
+    (Context::MessageLine, "WebSocket message line"),
     (Context::TreeSearch, "Request search"),
     (Context::Environments, "Environments"),
     (Context::NewEnvironment, "New environment"),
@@ -130,6 +133,10 @@ pub enum Action {
     BackToSidebar,
     ApplyFilter,
     CancelFilter,
+    OpenMessageLine,
+    CloseSocket,
+    SendMessage,
+    CancelMessage,
     EnvironmentDown,
     EnvironmentUp,
     ChooseEnvironment,
@@ -497,6 +504,18 @@ pub const BINDINGS: &[Binding] = &[
         A::OpenSaveResponse,
         "Save the response body to a file",
     ),
+    row(
+        C::Response,
+        &[ch('i')],
+        A::OpenMessageLine,
+        "Type a message to the open WebSocket",
+    ),
+    row(
+        C::Response,
+        &[ch('x')],
+        A::CloseSocket,
+        "Close the open WebSocket",
+    ),
     row(C::Response, &[ch('?')], A::ToggleHelp, "These keys"),
     row(C::Response, &[ESC], A::BackToSidebar, "Back to the sidebar"),
     row(
@@ -506,6 +525,13 @@ pub const BINDINGS: &[Binding] = &[
         "Apply the query (empty clears the filter)",
     ),
     row(C::FilterLine, &[ESC], A::CancelFilter, "Close the line"),
+    row(
+        C::MessageLine,
+        &[ENTER],
+        A::SendMessage,
+        "Send the message; the line stays for the next",
+    ),
+    row(C::MessageLine, &[ESC], A::CancelMessage, "Close the line"),
     row(
         C::Environments,
         &[DOWN, ch('j')],
@@ -672,6 +698,7 @@ pub const TYPES_TEXT: &[Context] = &[
     Context::UrlBar,
     Context::Editor,
     Context::FilterLine,
+    Context::MessageLine,
     Context::TreeSearch,
     Context::NewEnvironment,
     Context::Variables,

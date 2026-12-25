@@ -435,16 +435,16 @@ fn filter_note(query: &str, response: Option<&ApiResponse>, matches: Option<&Mat
     }
 }
 
-/// The filter line's text and where its cursor goes, scrolled so the cursor stays in
-/// `width` columns: a `/` prompt, then the query.
-fn filter_line_view(input: &Input, width: u16) -> (String, u16) {
+/// A one-line field's text and where its cursor goes, scrolled so the cursor stays in
+/// `width` columns: `prompt`, then what is typed.
+pub fn line_view(prompt: char, input: &Input, width: u16) -> (String, u16) {
     // One column for the prompt and one for the cursor after the last character.
     let room = usize::from(width.saturating_sub(2));
     // `visual_scroll` counts columns and `skip` counts characters; they agree for the
     // one-column characters JSONPath is written in.
     let scroll = input.visual_scroll(room);
     let text = format!(
-        "/{}",
+        "{prompt}{}",
         input.value().chars().skip(scroll).collect::<String>()
     );
     let cursor = 1 + input.visual_cursor().saturating_sub(scroll);
@@ -639,7 +639,7 @@ impl ResponseViewer {
         };
         let [body, line] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-        let (text, cursor) = filter_line_view(input, line.width);
+        let (text, cursor) = line_view('/', input, line.width);
         f.render_widget(Paragraph::new(text), line);
         if focused {
             f.set_cursor_position((line.x + cursor, line.y));
@@ -1204,13 +1204,10 @@ mod tests {
     #[test]
     fn the_filter_line_scrolls_to_keep_the_cursor_in_view() {
         let input = Input::new("$.abcdefgh".to_string());
-        assert_eq!(
-            filter_line_view(&input, 20),
-            ("/$.abcdefgh".to_string(), 11)
-        );
-        assert_eq!(filter_line_view(&input, 6), ("/efgh".to_string(), 5));
+        assert_eq!(line_view('/', &input, 20), ("/$.abcdefgh".to_string(), 11));
+        assert_eq!(line_view('/', &input, 6), ("/efgh".to_string(), 5));
         let input = input.with_cursor(3);
-        assert_eq!(filter_line_view(&input, 6), ("/$.abcdefgh".to_string(), 4));
+        assert_eq!(line_view('/', &input, 6), ("/$.abcdefgh".to_string(), 4));
     }
 
     #[test]

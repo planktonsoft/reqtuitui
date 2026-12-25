@@ -16,7 +16,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
 - **Request directives:** `# @no-redirect`, `# @no-cookie-jar`, `# @timeout`, `# @connection-timeout` and `# @no-log` above a request change how it is sent. See [Request directives](#request-directives).
 - **GraphQL:** A `GRAPHQL` request holds a query and its variables as written, and goes out as the JSON `POST` a GraphQL server reads. See [GraphQL requests](#graphql-requests).
-- **WebSocket:** `send`, `run` and `mcp` hold a `WEBSOCKET` request's conversation, sending its messages and printing the server's. See [WebSocket requests](#websocket-requests).
+- **WebSocket:** the app holds a `WEBSOCKET` request's socket open in the Response pane, where you type messages as you go; `send`, `run` and `mcp` hold its conversation, sending its messages and printing the server's. See [WebSocket requests](#websocket-requests).
 - **Files and uploads:** Send a body from a file, or upload files as `multipart/form-data`. See [Bodies from files and uploads](#bodies-from-files-and-uploads).
 - **Chained requests:** Capture values from one response for the next, check responses with tests that show pass or fail, keep scripts in their own files, and save responses with `>>`. See [Chaining requests](#chaining-requests).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
@@ -116,6 +116,8 @@ When the response pane is focused (`Tab` to it):
   - Examples: `$.items[*].name`, `$..id`, `$.items[?@.price > 10]`
 - **`c`**: Copy the response body to the clipboard (JSON pretty-printed)
 - **`s`**: Save the response body to a file (see [Saving a response](#saving-a-response))
+- **`i`**: Type a message to the request's open [WebSocket](#websocket-requests) on a line at the bottom of the pane; **`Enter`** sends it and keeps the line for the next, **`Esc`** closes the line
+- **`x`**: Close the request's open WebSocket (code 1000)
 - **`?`**: Show the response pane's keys
 - **`Esc`**: Return to the sidebar
 
@@ -387,7 +389,10 @@ WEBSOCKET ws://{{host}}/chat
 - After the last message, reqtuitui keeps reading until the server says nothing for a second, or closes. `# @timeout N` bounds the whole conversation, 30 seconds without it: a server still silent when a message is awaited fails the request, as does one that closes then.
 - The handshake carries the request's headers but not the jar's cookies, as JetBrains HTTP Client leaves them off; `wss://` checks the certificate as an HTTPS request does, `verifyHostCertificate` and the [client certificate](#client-certificates) included. A failed connection or handshake fails the request with the cause.
 - A response handler runs once the socket has closed. `response.body.onEachMessage((message, unsubscribe, output) => ...)` is called with each message the server sent, as text, until it calls `unsubscribe()`; `response.body.onTerminate(() => ...)` is called after them, once the handler has finished, wherever it was registered. `output(...)` can't send any more and fails the handler.
-- The app can't send one yet: it says so and sends nothing, and `Ctrl + Y` reaches `WEBSOCKET` after `GRAPHQL`. The curl copies, `export oha` and `load` refuse one too, as it is a conversation, not one HTTP request.
+- In the app, `F5` opens the socket and the Response pane shows the conversation as it happens, each line with the time since the socket opened (`+0.412s > hello`). The written messages go out as on the command line, then the socket stays open until you or the server close it: `@timeout` bounds only connecting and each `=== wait-for-server`. In the Response pane, `i` opens a line to type a message on, `Enter` sends it, `Esc` closes the line, and `x` closes the socket. The pane's title says whether it is open and how many messages it holds, and the status bar counts the open sockets.
+- Each request holds one socket: sending it again closes the open one and opens a fresh one. HTTP requests, and other WebSocket requests, keep working meanwhile, and selecting a request shows its own conversation.
+- Once closed, by you or by the server (with its code and reason), the conversation becomes the request's response, as on the command line: status `101`, the handshake's headers, and the timed transcript ending with how it closed as the body. Its handlers run and their tests show, and it goes to the history, the copy and save keys like any response. A socket that fails to open, or breaks, leaves the conversation in the pane and says why on the status line.
+- `Ctrl + Y` reaches `WEBSOCKET` after `GRAPHQL`. The curl copies, `export oha` and `load` refuse one, as it is a conversation, not one HTTP request.
 
 ### When a request fails
 
@@ -813,7 +818,7 @@ rename = ["f10"]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `key_passphrase`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `message_line` (the WebSocket message line), `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `key_passphrase`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 

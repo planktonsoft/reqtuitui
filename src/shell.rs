@@ -5,6 +5,7 @@
 //! Everything that needs a real terminal or the network is passed in (a key source, a
 //! `Terminal` backend, an executor), so the loop and the worker run under test as well.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -38,6 +39,7 @@ use crate::handler::{self, HandlerOutcome};
 use crate::history_store::{self, HistoryStore};
 use crate::input::{self, Effect, Io, Output, UserInput};
 use crate::key_events;
+use crate::live_socket::{Command, Ending, Happened};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, Collection, CollectionItem, EnvVariable, Environment,
     Folder, HttpMethod, RequestBody,
@@ -439,6 +441,24 @@ fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
             seen,
             globals,
         },
+        Io::OpenSocket {
+            serial,
+            request,
+            env,
+        } => WorkMessage::OpenSocket {
+            serial,
+            request,
+            env,
+        },
+        Io::SocketCommand {
+            id,
+            serial,
+            command,
+        } => WorkMessage::SocketCommand {
+            id,
+            serial,
+            command,
+        },
         other => unreachable!("not a worker effect: {other:?}"),
     }
 }
@@ -457,9 +477,11 @@ impl Shell<'_> {
                 done(self.save_io(app, io))
             }
             Io::CopyToClipboard(_) | Io::CopyFilledCurl { .. } => done(self.copy_io(app, io)),
-            Io::SendRequest(..) | Io::RunHandlers { .. } | Io::RunPreRequest { .. } => {
-                self.work_io(app, io).await
-            }
+            Io::SendRequest(..)
+            | Io::OpenSocket { .. }
+            | Io::SocketCommand { .. }
+            | Io::RunHandlers { .. }
+            | Io::RunPreRequest { .. } => self.work_io(app, io).await,
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
             Io::EditText { .. } | Io::CaptureMouse(_) => Ok(self.terminal_io(io)),
             Io::WriteFile { .. } | Io::SaveResponse { .. } => Ok(file_io(io)),
@@ -473,7 +495,7 @@ impl Shell<'_> {
         app: &App<'_>,
         io: Io,
     ) -> Result<Result<Output, String>, Box<dyn Error>> {
-        if let Io::SendRequest(_, Some(env)) = &io
+        if let Io::SendRequest(_, Some(env)) | Io::OpenSocket { env: Some(env), .. } = &io
             && let Some(lock) = locked(env)
         {
             return Ok(Ok(Output::Locked(lock)));
@@ -816,67 +838,230 @@ pub fn http_executor(
     }
 }
 
+/// What holding a socket open comes to: how it ended.
+pub type SocketRun = Pin<Box<dyn Future<Output = Ending> + Send>>;
+
+/// Holds sockets open with `http`, for [`run_worker`]: a failure to open or to go on is
+/// an ending that says why, as the command line says it.
+pub fn http_sockets(
+    http: Arc<HttpManager>,
+) -> impl Fn(
+    ApiRequest,
+    Option<Environment>,
+    mpsc::Receiver<Command>,
+    mpsc::Sender<Happened>,
+) -> SocketRun
++ Clone
++ Send
++ 'static {
+    move |req, env, commands, seen| {
+        let http = Arc::clone(&http);
+        Box::pin(async move {
+            let held = async {
+                let (req, env) = dynamic::for_send(req, env, &mut dynamic::Live::now())?;
+                (http.live(req, env.as_ref(), commands, seen).await).map_err(|e| errors::chain(&e))
+            };
+            held.await.unwrap_or_else(Ending::Failed)
+        })
+    }
+}
+
 /// The network worker: for each request it receives, reports it started, runs it with
 /// `execute` concurrently with the others, and reports the result; for each set of response
-/// handlers, runs them off the async threads and reports what they did. Stops when the UI
-/// side of `requests` closes.
+/// handlers, runs them off the async threads and reports what they did; holds each socket
+/// open with `open`, passing on the user's commands and reporting what happens on it.
+/// Stops when the UI side of `requests` closes, which closes every socket.
 ///
 /// A send to the UI fails only once the UI has dropped its receiver, i.e. the app is shutting
 /// down. Nobody is left to show results then, so the worker stops instead of running more.
-pub async fn run_worker<F>(
+pub async fn run_worker<F, O>(
     mut requests: mpsc::Receiver<WorkMessage>,
     results: mpsc::Sender<UiMessage>,
     execute: F,
+    open: O,
 ) where
     F: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static,
+    O: Fn(
+            ApiRequest,
+            Option<Environment>,
+            mpsc::Receiver<Command>,
+            mpsc::Sender<Happened>,
+        ) -> SocketRun
+        + Clone
+        + Send
+        + 'static,
 {
+    let mut sockets = Sockets::default();
     while let Some(message) = requests.recv().await {
-        let (req, env, jar) = match message {
-            WorkMessage::RunRequest(req, env, jar) => (req, env, jar),
-            WorkMessage::RunHandlers {
-                id,
-                handlers,
-                response,
-                globals,
-            } => {
-                let results = results.clone();
-                tokio::spawn(async move {
-                    let outcome = run_handlers(handlers, *response, globals).await;
-                    results.send(UiMessage::HandlersRan(id, outcome)).await.ok();
-                });
-                continue;
+        let ui_gone = match message {
+            WorkMessage::RunRequest(req, env, jar) => {
+                run_request(&results, execute.clone(), *req, env, jar).await
             }
-            WorkMessage::PreRequest {
-                pending,
-                seen,
-                globals,
+            WorkMessage::OpenSocket {
+                serial,
+                request,
+                env,
             } => {
-                let results = results.clone();
-                tokio::spawn(async move {
-                    let (pending, outcome) = read_then_run(pending, *seen, globals).await;
-                    let ran = UiMessage::PreRequestRan(pending, outcome);
-                    results.send(ran).await.ok();
-                });
-                continue;
+                let commands = sockets.open(&request.id, serial);
+                let seen = Seen::new(results.clone(), request.id.clone(), serial);
+                let sender = seen.sender();
+                tokio::spawn(seen.hold(open(*request, env, commands, sender)));
+                false
+            }
+            WorkMessage::SocketCommand {
+                id,
+                serial,
+                command,
+            } => {
+                sockets.command(&id, serial, command).await;
+                false
+            }
+            other => {
+                spawn_scripts(&results, other);
+                false
             }
         };
-        let id = req.id.clone();
-        if results
-            .send(UiMessage::RequestStarted(id.clone()))
-            .await
-            .is_err()
-        {
+        if ui_gone {
             return;
         }
-        let (results, execute) = (results.clone(), execute.clone());
-        tokio::spawn(async move {
-            let result = execute(*req, env, jar).await;
-            // Err means the UI is gone (see above); this task ends either way.
-            results
-                .send(UiMessage::RequestCompleted(id, result))
-                .await
-                .ok();
-        });
+    }
+}
+
+/// Reports request `req` started, then runs it with `execute` on a task of its own and
+/// reports its result; true if the UI is gone.
+async fn run_request<F>(
+    results: &mpsc::Sender<UiMessage>,
+    execute: F,
+    req: ApiRequest,
+    env: Option<Environment>,
+    jar: CookieJar,
+) -> bool
+where
+    F: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Send + 'static,
+{
+    let id = req.id.clone();
+    if results
+        .send(UiMessage::RequestStarted(id.clone()))
+        .await
+        .is_err()
+    {
+        return true;
+    }
+    let results = results.clone();
+    tokio::spawn(async move {
+        let result = execute(req, env, jar).await;
+        // Err means the UI is gone (see above); this task ends either way.
+        results
+            .send(UiMessage::RequestCompleted(id, result))
+            .await
+            .ok();
+    });
+    false
+}
+
+/// Runs response handlers or pre-request scripts off the async threads, reporting what
+/// they did.
+fn spawn_scripts(results: &mpsc::Sender<UiMessage>, message: WorkMessage) {
+    let results = results.clone();
+    match message {
+        WorkMessage::RunHandlers {
+            id,
+            handlers,
+            response,
+            globals,
+        } => {
+            tokio::spawn(async move {
+                let outcome = run_handlers(handlers, *response, globals).await;
+                results.send(UiMessage::HandlersRan(id, outcome)).await.ok();
+            });
+        }
+        WorkMessage::PreRequest {
+            pending,
+            seen,
+            globals,
+        } => {
+            tokio::spawn(async move {
+                let (pending, outcome) = read_then_run(pending, *seen, globals).await;
+                let ran = UiMessage::PreRequestRan(pending, outcome);
+                results.send(ran).await.ok();
+            });
+        }
+        _ => unreachable!("only scripts are spawned here"),
+    }
+}
+
+/// The open sockets' command lines, by request, with the send each belongs to.
+#[derive(Default)]
+struct Sockets(HashMap<String, (u64, mpsc::Sender<Command>)>);
+
+impl Sockets {
+    /// A new command line for request `id`'s send `serial`. The line of an earlier send of
+    /// it is dropped, which closes that socket.
+    fn open(&mut self, id: &str, serial: u64) -> mpsc::Receiver<Command> {
+        let (sender, commands) = mpsc::channel(16);
+        self.0.insert(id.to_string(), (serial, sender));
+        commands
+    }
+
+    /// Hands `command` to request `id`'s socket if it is still its send `serial`. A socket
+    /// that has ended reports that itself, so a command it can't take is dropped.
+    async fn command(&self, id: &str, serial: u64, command: Command) {
+        if let Some((_, sender)) = self.0.get(id).filter(|(open, _)| *open == serial) {
+            sender.send(command).await.ok();
+        }
+    }
+}
+
+/// Where news of request `id`'s socket, opened by its send `serial`, goes: the UI.
+struct Seen {
+    results: mpsc::Sender<UiMessage>,
+    id: String,
+    serial: u64,
+    sender: mpsc::Sender<Happened>,
+    news: mpsc::Receiver<Happened>,
+}
+
+impl Seen {
+    fn new(results: mpsc::Sender<UiMessage>, id: String, serial: u64) -> Self {
+        let (sender, news) = mpsc::channel(64);
+        Self {
+            results,
+            id,
+            serial,
+            sender,
+            news,
+        }
+    }
+
+    /// Where the socket's task tells what happens.
+    fn sender(&self) -> mpsc::Sender<Happened> {
+        self.sender.clone()
+    }
+
+    /// Passes on what happens on the socket while `run` holds it, then how it ended.
+    async fn hold(self, run: SocketRun) {
+        let Self {
+            results,
+            id,
+            serial,
+            sender,
+            mut news,
+        } = self;
+        // Only the task's own sender may keep the news open, so the news ends with it.
+        drop(sender);
+        let tell = |happened| UiMessage::Socket {
+            id: id.clone(),
+            serial,
+            happened,
+        };
+        let forward = async {
+            while let Some(happened) = news.recv().await {
+                // Err: the UI is gone; the socket closes once its commands drop.
+                results.send(tell(happened)).await.ok();
+            }
+        };
+        let (ending, ()) = tokio::join!(run, forward);
+        results.send(tell(Happened::Ended(ending))).await.ok();
     }
 }
 
@@ -1767,6 +1952,45 @@ mod tests {
         };
         assert_eq!(sent.id, "s2");
 
+        // A socket waits for the key as a send does; its commands go as they are.
+        dev.client_certificate.as_mut().unwrap().passphrase = None;
+        let open = |env: &Environment| Io::OpenSocket {
+            serial: 3,
+            request: Box::new(sample_request("s3")),
+            env: Some(env.clone()),
+        };
+        let held = shell.perform(&app, open(&dev)).await.unwrap();
+        assert!(matches!(held, Ok(Output::Locked(_))), "{held:?}");
+        assert!(requests.try_recv().is_err(), "nothing reached the worker");
+        let opened = shell.perform(&app, open(&app.environments[0])).await;
+        assert_eq!(opened.unwrap(), Ok(Output::Nothing));
+        let Ok(WorkMessage::OpenSocket {
+            serial: 3, request, ..
+        }) = requests.try_recv()
+        else {
+            panic!("socket not opened");
+        };
+        assert_eq!(request.id, "s3");
+        let close = Io::SocketCommand {
+            id: "s3".into(),
+            serial: 3,
+            command: crate::live_socket::Command::Close,
+        };
+        assert_eq!(
+            shell.perform(&app, close).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        let Ok(WorkMessage::SocketCommand {
+            id,
+            serial,
+            command,
+        }) = requests.try_recv()
+        else {
+            panic!("command not sent");
+        };
+        assert_eq!((id.as_str(), serial), ("s3", 3));
+        assert_eq!(command, crate::live_socket::Command::Close);
+
         let run = Io::RunHandlers {
             id: "s1".into(),
             handlers: vec![crate::models::Handler::Script("1".into())],
@@ -2473,11 +2697,112 @@ mod tests {
         })
     }
 
+    /// A socket that answers each message with itself and ends when told to close, or as
+    /// closed by the server when its commands are dropped; one to a `fail` URL never opens.
+    fn parrot(
+        req: ApiRequest,
+        _env: Option<Environment>,
+        mut commands: mpsc::Receiver<Command>,
+        seen: mpsc::Sender<Happened>,
+    ) -> SocketRun {
+        use crate::live_socket::Handshake;
+        use crate::websocket::{Direction, Message};
+        Box::pin(async move {
+            if req.url.contains("fail") {
+                return Ending::Failed("refused".into());
+            }
+            let handshake = Handshake {
+                url: req.url.clone(),
+                status: 101,
+                headers: vec![],
+            };
+            seen.send(Happened::Opened(handshake)).await.unwrap();
+            while let Some(command) = commands.recv().await {
+                let text = match command {
+                    Command::Send(text) => text,
+                    Command::Close => return Ending::ByYou,
+                };
+                let back = Message::new(Direction::Received, text);
+                seen.send(Happened::Message(back)).await.unwrap();
+            }
+            Ending::ByServer {
+                code: None,
+                reason: "dropped".into(),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn the_worker_holds_each_socket_and_passes_on_its_commands_and_news() {
+        use crate::live_socket::Handshake;
+        use crate::websocket::{Direction, Message};
+        let (to_worker, requests) = mpsc::channel(8);
+        let (results, mut from_worker) = mpsc::channel(16);
+        let worker = tokio::spawn(run_worker(requests, results, echo, parrot));
+        let open = |serial, url: &str| {
+            let mut request = sample_request("a");
+            request.url = url.into();
+            WorkMessage::OpenSocket {
+                serial,
+                request: Box::new(request),
+                env: None,
+            }
+        };
+        let command = |serial, command| WorkMessage::SocketCommand {
+            id: "a".into(),
+            serial,
+            command,
+        };
+        let say = |text: &str| Command::Send(text.into());
+        for message in [
+            open(1, "ws://h/"),
+            command(1, say("hi")),
+            // An earlier send's command, or one to a request with no socket, goes nowhere.
+            command(9, say("stale")),
+            // Sending again drops the first socket's commands, which ends it.
+            open(2, "ws://h/"),
+            command(2, Command::Close),
+            open(3, "ws://fail/"),
+        ] {
+            to_worker.send(message).await.unwrap();
+        }
+        drop(to_worker);
+        worker.await.unwrap();
+
+        let mut news: HashMap<u64, Vec<Happened>> = HashMap::new();
+        while let Some(message) = from_worker.recv().await {
+            let UiMessage::Socket {
+                id,
+                serial,
+                happened,
+            } = message
+            else {
+                panic!("only sockets were opened");
+            };
+            assert_eq!(id, "a");
+            news.entry(serial).or_default().push(happened);
+        }
+        let opened = Happened::Opened(Handshake {
+            url: "ws://h/".into(),
+            status: 101,
+            headers: vec![],
+        });
+        let back = Happened::Message(Message::new(Direction::Received, "hi"));
+        let dropped = Happened::Ended(Ending::ByServer {
+            code: None,
+            reason: "dropped".into(),
+        });
+        assert_eq!(news[&1], [opened.clone(), back, dropped]);
+        assert_eq!(news[&2], [opened, Happened::Ended(Ending::ByYou)]);
+        let refused = Happened::Ended(Ending::Failed("refused".into()));
+        assert_eq!(news[&3], [refused]);
+    }
+
     #[tokio::test]
     async fn worker_reports_start_and_result_for_each_request() {
         let (to_worker, requests) = mpsc::channel(4);
         let (results, mut from_worker) = mpsc::channel(8);
-        let worker = tokio::spawn(run_worker(requests, results, echo));
+        let worker = tokio::spawn(run_worker(requests, results, echo, parrot));
 
         let mut failing = sample_request("b");
         failing.url = "http://fail".into();
@@ -2502,9 +2827,10 @@ mod tests {
                 UiMessage::RequestCompleted(id, result) => {
                     completed.insert(id, result.map(|r| r.body));
                 }
-                UiMessage::HandlersRan(..) | UiMessage::PreRequestRan(..) | UiMessage::Agent(_) => {
-                    panic!("only requests were sent")
-                }
+                UiMessage::HandlersRan(..)
+                | UiMessage::PreRequestRan(..)
+                | UiMessage::Agent(_)
+                | UiMessage::Socket { .. } => panic!("only requests were sent"),
             }
         }
         assert_eq!(started, ["a", "b"]);
@@ -2516,7 +2842,7 @@ mod tests {
     async fn worker_runs_handlers_and_reports_what_they_did() {
         let (to_worker, requests) = mpsc::channel(4);
         let (results, mut from_worker) = mpsc::channel(8);
-        let worker = tokio::spawn(run_worker(requests, results, echo));
+        let worker = tokio::spawn(run_worker(requests, results, echo, parrot));
         to_worker
             .send(WorkMessage::RunHandlers {
                 id: "a".into(),
@@ -2547,7 +2873,7 @@ mod tests {
     async fn worker_runs_pre_request_scripts_and_hands_back_the_request() {
         let (to_worker, requests) = mpsc::channel(4);
         let (results, mut from_worker) = mpsc::channel(8);
-        let worker = tokio::spawn(run_worker(requests, results, echo));
+        let worker = tokio::spawn(run_worker(requests, results, echo, parrot));
         let mut request = sample_request("a");
         request.pre_request = vec![crate::models::Handler::Script(
             "request.variables.set('v', request.url.getRaw())".into(),
@@ -2646,7 +2972,7 @@ mod tests {
         let (to_worker, requests) = mpsc::channel(1);
         let (results, from_worker) = mpsc::channel(1);
         drop(from_worker);
-        let worker = tokio::spawn(run_worker(requests, results, echo));
+        let worker = tokio::spawn(run_worker(requests, results, echo, parrot));
 
         to_worker
             .send(WorkMessage::RunRequest(

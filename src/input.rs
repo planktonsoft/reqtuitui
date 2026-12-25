@@ -31,6 +31,7 @@ use crate::importer;
 use crate::json_filter::FilterError;
 use crate::key_events;
 use crate::keymap::{self, Action, Context};
+use crate::live_socket::{Command, Ending, Happened, Phase, Session};
 use crate::models::{
     ApiRequest, ApiResponse, BodyType, EnvVariable, Environment, Folder, HttpMethod, RequestBody,
 };
@@ -76,6 +77,20 @@ pub enum Io {
     },
     /// Hand a request to the network worker. Failing to do so is fatal: the worker is gone.
     SendRequest(Box<ApiRequest>, Option<Environment>),
+    /// Have the network worker open the WebSocket `request` asks for, as the app's send
+    /// `serial`, and hold it open; fatal on failure, as for a send.
+    OpenSocket {
+        serial: u64,
+        request: Box<ApiRequest>,
+        env: Option<Environment>,
+    },
+    /// Hand what the user asks of request `id`'s socket (send `serial`) to the network
+    /// worker; fatal on failure, as for a send.
+    SocketCommand {
+        id: String,
+        serial: u64,
+        command: Command,
+    },
     /// Have the network worker run `pending`'s pre-request scripts, which see it as
     /// `seen`, from `globals`; failing to hand them over is fatal, as for a send.
     RunPreRequest {
@@ -233,6 +248,8 @@ fn sent_unless_locked(
     result: Result<Output, String>,
 ) {
     if let Ok(Output::Locked(lock)) = result {
+        // A socket held for the key never opened; the send after the passphrase opens one.
+        app.sockets.remove(&request.id);
         remember_passphrase(app, &lock.environment, None);
         app.unlock = Some(Unlock {
             lock,
@@ -253,12 +270,14 @@ fn remember_passphrase(app: &mut App, name: &str, passphrase: Option<Passphrase>
     }
 }
 
-/// Sends `request` under `env`, unless the shell finds its key locked.
-fn send_effect(request: Box<ApiRequest>, env: Option<Environment>) -> Effect {
-    Effect::new(
-        Io::SendRequest(request.clone(), env.clone()),
-        Then::SentUnlessLocked(request, env),
-    )
+/// Sends `request` under `env`, unless the shell finds its key locked: a WebSocket request
+/// opens its socket and holds it open, any other goes out as one exchange.
+fn send_effect(app: &mut App, request: Box<ApiRequest>, env: Option<Environment>) -> Effect {
+    let io = match request.method {
+        HttpMethod::WEBSOCKET => open_socket(app, request.clone(), env.clone()),
+        _ => Io::SendRequest(request.clone(), env.clone()),
+    };
+    Effect::new(io, Then::SentUnlessLocked(request, env))
 }
 
 /// Sends the held request again with the passphrase typed, which the app keeps for its
@@ -275,7 +294,7 @@ fn unlock_key(app: &mut App) -> Vec<Effect> {
         }
         env
     });
-    vec![send_effect(unlock.request, env)]
+    vec![send_effect(app, unlock.request, env)]
 }
 
 /// Drops the held request, saying it was not sent and why.
@@ -474,6 +493,11 @@ const POPUPS: &[Popup] = &[
         Context::FilterLine,
         Some(PasteInto::Line(TextLine::Filter)),
     ),
+    (
+        |app| app.message_line.is_some(),
+        Context::MessageLine,
+        Some(PasteInto::Line(TextLine::Message)),
+    ),
     (|app| app.history_list.is_some(), Context::History, None),
     (|app| app.globals_view.is_some(), Context::Globals, None),
     (
@@ -656,6 +680,7 @@ const TYPING: &[(Context, KeyHandler)] = &[
     }),
     (Context::Editor, editor_key),
     (Context::FilterLine, filter_line_key),
+    (Context::MessageLine, message_line_key),
     (Context::TreeSearch, |app, key| {
         if let Some(search) = app.tree_search.as_mut() {
             search.query.handle_event(&Event::Key(key));
@@ -817,6 +842,13 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
     (Action::ApplyFilter, |app| {
         let change = app.response_viewer.apply_filter_line();
         filter_closed(app, change)
+    }),
+    (Action::OpenMessageLine, open_message_line),
+    (Action::CloseSocket, close_socket),
+    (Action::SendMessage, send_message),
+    (Action::CancelMessage, |app| {
+        app.message_line = None;
+        vec![]
     }),
     (Action::CancelFilter, |app| {
         let change = Ok(app.response_viewer.cancel_filter_line());
@@ -1092,6 +1124,8 @@ enum TextLine {
     NewEnvironment,
     Rename,
     Filter,
+    /// The line a message to an open WebSocket is typed on.
+    Message,
     Url,
     TreeSearch,
     SavePath,
@@ -1163,6 +1197,7 @@ fn passing_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_
     match line {
         TextLine::AuthField => app.auth_form.as_mut()?.field_mut(),
         TextLine::Filter => app.response_viewer.filter_line(),
+        TextLine::Message => app.message_line.as_mut(),
         TextLine::TreeSearch => app.tree_search.as_mut().map(|search| &mut search.query),
         _ => popup_line(app, line),
     }
@@ -2067,10 +2102,6 @@ fn send_selected(app: &mut App) -> Vec<Effect> {
     send_request(app, req).into_iter().collect()
 }
 
-/// What the app says when asked to send a WebSocket request.
-const WEBSOCKET_IN_APP: &str =
-    "❌ Not sent: the app can't send WebSocket requests yet; use reqtuitui send or run";
-
 /// Sends `req` as the editors show it, with globals and request variables filled in, its
 /// own cookies in one `Cookie` header, and the active environment for other `{{variables}}`.
 ///
@@ -2078,11 +2109,6 @@ const WEBSOCKET_IN_APP: &str =
 /// `{{variables}}` are resolved, so the engine adds them from the snapshot the shell sends.
 fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
     let req = editor_request(app, req, "❌ Not sent")?;
-    if req.method == HttpMethod::WEBSOCKET {
-        // The app has no pane for a conversation yet (#162); the command line sends one.
-        set_status(app, WEBSOCKET_IN_APP.to_string());
-        return None;
-    }
     scripts_first(app, pending(app, req, Purpose::Send))
 }
 
@@ -2176,7 +2202,7 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
     }
     let request = Box::new(req);
     Some(match purpose {
-        Purpose::Send => send_effect(request, env),
+        Purpose::Send => send_effect(app, request, env),
         Purpose::CopyFilled => {
             let insecure = env.as_ref().is_some_and(|env| env.accept_invalid_certs);
             Effect::report(
@@ -2372,7 +2398,118 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
         UiMessage::HandlersRan(id, outcome) => handlers_ran(app, id, outcome),
         UiMessage::PreRequestRan(pending, outcome) => pre_request_ran(app, pending, outcome),
         UiMessage::Agent(event) => agent_event(app, event),
+        UiMessage::Socket {
+            id,
+            serial,
+            happened,
+        } => socket_news(app, id, serial, happened),
     }
+}
+
+// --- WebSockets ---
+
+/// Starts request `request`'s socket as the app's next send, ending an earlier one of the
+/// same request, and clears the pane for it as a send does.
+fn open_socket(app: &mut App, request: Box<ApiRequest>, env: Option<Environment>) -> Io {
+    app.socket_serial += 1;
+    let serial = app.socket_serial;
+    app.sockets.insert(request.id.clone(), Session::new(serial));
+    app.handler_results.remove(&request.id);
+    if app.active_request_id.as_ref() == Some(&request.id) {
+        app.response_viewer.reset_scroll();
+        app.active_response = None;
+    }
+    Io::OpenSocket {
+        serial,
+        request,
+        env,
+    }
+}
+
+/// Applies what `happened` on request `id`'s socket, if it is still its latest send. Once
+/// the socket ends it is done with as a response is: closed, it is kept and its handlers
+/// run; failed, the status line says why.
+fn socket_news(app: &mut App, id: String, serial: u64, happened: Happened) -> Vec<Effect> {
+    let Some(session) = app.sockets.get(&id).filter(|s| s.serial == serial) else {
+        return vec![];
+    };
+    let session = session.clone().after(happened);
+    app.sockets.insert(id.clone(), session.clone());
+    let Phase::Ended(ending) = &session.phase else {
+        return vec![];
+    };
+    if app.active_request_id.as_ref() == Some(&id) {
+        app.message_line = None;
+    }
+    let effects = match &session.response() {
+        Some(response) => request_completed(app, id, Ok(response.clone())),
+        None => request_completed(app, id, Err(ending.to_string())),
+    };
+    if matches!(ending, Ending::ByYou | Ending::ByServer { .. }) {
+        set_status(app, format!("🔌 WebSocket {ending}."));
+    }
+    effects
+}
+
+/// The selected request's socket, while it is open or opening.
+fn live_socket<'a>(app: &'a App) -> Option<(&'a String, &'a Session)> {
+    let id = app.active_request_id.as_ref()?;
+    Some(id).zip(app.sockets.get(id).filter(|s| s.is_live()))
+}
+
+/// What the status line says when a key wants an open WebSocket and there is none.
+const NO_SOCKET: &str = "❗ No open WebSocket here: send a WEBSOCKET request (F5) to open one.";
+
+/// Opens the line to type a message to the selected request's socket, if it is open.
+fn open_message_line(app: &mut App) -> Vec<Effect> {
+    match live_socket(app).is_some_and(|(_, session)| session.is_open()) {
+        true => app.message_line = Some(Input::default()),
+        false => set_status(app, NO_SOCKET),
+    }
+    vec![]
+}
+
+/// Asks the selected request's socket to close.
+fn close_socket(app: &mut App) -> Vec<Effect> {
+    socket_command(app, Command::Close)
+}
+
+/// Sends the typed message on the selected request's socket, clearing the line for the
+/// next; an empty line sends nothing.
+fn send_message(app: &mut App) -> Vec<Effect> {
+    let Some(line) = app.message_line.as_mut() else {
+        return vec![];
+    };
+    let text = line.value().to_string();
+    if text.is_empty() {
+        return vec![];
+    }
+    *line = Input::default();
+    socket_command(app, Command::Send(text))
+}
+
+/// Hands `command` to the selected request's socket, or says there is none.
+fn socket_command(app: &mut App, command: Command) -> Vec<Effect> {
+    let Some((id, session)) = live_socket(app) else {
+        app.message_line = None;
+        set_status(app, NO_SOCKET);
+        return vec![];
+    };
+    let io = Io::SocketCommand {
+        id: id.clone(),
+        serial: session.serial,
+        command,
+    };
+    vec![Effect::new(io, Then::Nothing)]
+}
+
+/// A key typed on the message line, which takes every key while it is open; `Enter` and
+/// `Esc` are the keymap's.
+fn message_line_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    if let Some(line) = app.message_line.as_mut() {
+        line.handle_event(&Event::Key(key));
+    }
+    vec![]
 }
 
 // --- Agents ---
@@ -5726,8 +5863,8 @@ mod tests {
         assert!(text.contains("-k"), "{text}");
     }
 
-    #[test]
-    fn a_websocket_request_is_neither_sent_nor_copied_and_the_app_says_why() {
+    /// `app` with request r1 made a WebSocket request to `ws://h/chat`.
+    fn websocket_app() -> App<'static> {
         let mut app = app();
         // Ctrl+Y from GET to WEBSOCKET, the last of the cycle.
         for _ in 0..8 {
@@ -5737,8 +5874,137 @@ mod tests {
         assert_eq!(tree_request(&app, "r1").method, HttpMethod::WEBSOCKET);
         app.url_input = tui_input::Input::default().with_value("ws://h/chat".into());
         app.body_input = tui_textarea::TextArea::from(["===", "hi"]);
+        app
+    }
+
+    /// Sends r1 with F5 and returns the socket's serial.
+    fn open_r1(app: &mut App) -> u64 {
+        let effect = only(step(app, key(KeyCode::F(5))));
+        let Io::OpenSocket {
+            serial, request, ..
+        } = effect.io
+        else {
+            panic!("expected OpenSocket, got {:?}", effect.io);
+        };
+        assert_eq!(request.url, "ws://h/chat");
+        after(app, effect.then, Ok(Output::Nothing));
+        serial
+    }
+
+    fn news(app: &mut App, serial: u64, happened: Happened) -> Vec<Effect> {
+        on_ui_message(
+            app,
+            UiMessage::Socket {
+                id: "r1".into(),
+                serial,
+                happened,
+            },
+        )
+    }
+
+    fn opened() -> Happened {
+        Happened::Opened(crate::live_socket::Handshake {
+            url: "ws://h/chat".into(),
+            status: 101,
+            headers: vec![],
+        })
+    }
+
+    #[test]
+    fn sending_a_websocket_request_opens_its_socket_and_typed_messages_go_to_it() {
+        let mut app = websocket_app();
+        let serial = open_r1(&mut app);
+        assert!(app.sockets["r1"].is_live());
+        app.focus = Focus::Response;
+        // Not open yet: no line to type on.
+        assert!(step(&mut app, ch('i')).is_empty());
+        assert!(app.message_line.is_none());
+        assert_eq!(status(&app), NO_SOCKET);
+        assert!(news(&mut app, serial, opened()).is_empty());
+
+        step(&mut app, ch('i'));
+        // The line takes every key, the Response pane's own too, and pastes.
+        type_text(&mut app, "xi");
+        assert!(paste_text(&mut app, " j").is_empty());
+        assert!(step(&mut app, key(KeyCode::Tab)).is_empty());
+        let effect = only(step(&mut app, key(KeyCode::Enter)));
+        let Io::SocketCommand {
+            id,
+            serial: to,
+            command,
+        } = effect.io
+        else {
+            panic!("expected SocketCommand");
+        };
+        assert_eq!((id.as_str(), to), ("r1", serial));
+        assert_eq!(command, Command::Send("xi j".into()));
+        // The line stays open and empty for the next; an empty line sends nothing.
+        assert_eq!(app.message_line.as_ref().unwrap().value(), "");
         assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
-        assert_eq!(status(&app), WEBSOCKET_IN_APP);
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(app.message_line.is_none());
+
+        let effect = only(step(&mut app, ch('x')));
+        assert!(matches!(
+            effect.io,
+            Io::SocketCommand {
+                command: Command::Close,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_closed_socket_becomes_the_request_response_and_a_failed_one_says_why() {
+        use crate::websocket::{Direction, Message};
+        let mut app = websocket_app();
+        let serial = open_r1(&mut app);
+        news(&mut app, serial, opened());
+        app.focus = Focus::Response;
+        step(&mut app, ch('i'));
+        let message = Message::new(Direction::Received, "hello");
+        assert!(news(&mut app, serial, Happened::Message(message)).is_empty());
+        // News of an earlier send of the request is stale.
+        assert!(news(&mut app, serial + 1, Happened::Ended(Ending::ByYou)).is_empty());
+        assert!(app.sockets["r1"].is_open());
+
+        let ending = Ending::ByServer {
+            code: Some(1000),
+            reason: "done".into(),
+        };
+        news(&mut app, serial, Happened::Ended(ending));
+        assert!(app.message_line.is_none());
+        assert_eq!(
+            status(&app),
+            "🔌 WebSocket closed by the server: 1000 done."
+        );
+        let response = app.active_response.as_ref().expect("the conversation");
+        assert_eq!(response.status_code, 101);
+        assert!(
+            response
+                .body
+                .ends_with("< hello\n[closed by the server: 1000 done]")
+        );
+        // Ended, its keys say there is no socket.
+        assert!(step(&mut app, ch('x')).is_empty());
+        assert_eq!(status(&app), NO_SOCKET);
+
+        let again = open_r1(&mut app);
+        assert_eq!((serial, again), (1, 2), "each send is told apart");
+        let serial = again;
+        assert!(app.active_response.is_none());
+        let failed = Ending::Failed("connection refused".into());
+        news(&mut app, serial, Happened::Ended(failed));
+        assert!(
+            status(&app).contains("connection refused"),
+            "{}",
+            status(&app)
+        );
+    }
+
+    #[test]
+    fn a_websocket_request_is_not_copied_and_the_app_says_why() {
+        let mut app = websocket_app();
         assert!(step(&mut app, ch('y')).is_empty());
         assert!(
             status(&app).starts_with("❌ Not copied: WEBSOCKET ws://h/chat is a conversation"),
