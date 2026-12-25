@@ -147,9 +147,11 @@ mod tests {
     fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution {
         move |req, env, _jar| {
             let env = env.map_or("-".into(), |e| e.name);
-            sent.lock().unwrap().push(format!("{} {env}", req.url));
+            sent.lock()
+                .unwrap()
+                .push(format!("{} {env}", crate::sent_url::unmarked(&req.url)));
             Box::pin(async move {
-                if req.url.contains("fail") {
+                if crate::sent_url::unmarked(&req.url).contains("fail") {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
@@ -158,7 +160,7 @@ mod tests {
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: r#"{"token":"t-1"}"#.into(),
                     duration_ms: 3,
-                    url: req.url.clone(),
+                    url: crate::sent_url::unmarked(&req.url),
                     raw: None,
                 })
             })

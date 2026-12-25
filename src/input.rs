@@ -4502,7 +4502,7 @@ mod tests {
         let Io::SendRequest(req, _) = only(step(&mut app, key(KeyCode::F(5)))).io else {
             panic!("expected SendRequest");
         };
-        assert_eq!(req.url, "http://file/file/{{env}}");
+        assert_eq!(crate::sent_url::sent(&req.url), "http://file/file/{{env}}");
     }
 
     #[test]
@@ -5528,7 +5528,8 @@ mod tests {
         let Io::SendRequest(req, _) = only(step(&mut app, key(KeyCode::Enter))).io else {
             panic!("expected SendRequest");
         };
-        assert_eq!(req.url, "{{base}}/5?t=x", "the environment fills the rest");
+        let url = crate::sent_url::sent(&req.url);
+        assert_eq!(url, "{{base}}/5?t=x", "the environment fills the rest");
         assert_eq!(req.headers["X-Tag"], "t");
         assert_eq!(req.body.content.as_deref(), Some("{\"t\": \"x\"}"));
     }
@@ -5928,7 +5929,7 @@ mod tests {
             panic!("expected SendRequest");
         };
         // The script saw `{{a}}` filled with the global as it stood: `http://h/{{v}}/1`.
-        assert_eq!(req.url, "http://h/16/changed");
+        assert_eq!(crate::sent_url::sent(&req.url), "http://h/16/changed");
         assert_eq!(app.globals["a"], "changed");
 
         on_ui_message(&mut app, UiMessage::RequestStarted("r1".into()));
@@ -6148,7 +6149,7 @@ mod tests {
         let Io::CopyFilledCurl { request, .. } = copied.io else {
             panic!("expected CopyFilledCurl");
         };
-        assert_eq!(request.url, "http://h/x/1");
+        assert_eq!(crate::sent_url::sent(&request.url), "http://h/x/1");
         assert!(
             app.pre_request_logs.is_empty(),
             "a copy has no response to show them with"

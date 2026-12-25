@@ -366,7 +366,7 @@ pub fn fill(text: &str, source: &mut impl Source) -> Result<String, String> {
 
 /// `req` with dynamic variables filled into its URL, headers and body, or why one can't be.
 pub fn fill_request(mut req: ApiRequest, source: &mut impl Source) -> Result<ApiRequest, String> {
-    req.url = fill(&req.url, source)?;
+    req.url = crate::sent_url::fill_each(&req.url, |p| fill(p, source))?;
     let mut headers = HashMap::with_capacity(req.headers.len());
     for (name, value) in std::mem::take(&mut req.headers) {
         headers.insert(fill(&name, source)?, fill(&value, source)?);
@@ -753,7 +753,7 @@ mod tests {
             .insert("X-{{$randomInt 1 2}}".into(), "{{$randomInt 2 3}}".into());
         req.body.content = Some("{\"n\": {{$randomInt 3 4}}}".into());
         let req = fill_request(req, &mut fixed()).unwrap();
-        assert_eq!(req.url, "http://h/5");
+        assert_eq!(crate::sent_url::sent(&req.url), "http://h/5");
         assert_eq!(req.headers.get("X-1").map(String::as_str), Some("2"));
         assert_eq!(req.body.content.as_deref(), Some("{\"n\": 3}"));
         let bad = request("{{$nope}}");

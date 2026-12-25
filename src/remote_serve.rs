@@ -247,9 +247,11 @@ GET http://h/fail
     /// Answers every request with a token, except URLs holding "fail".
     fn fake(sent: Sent) -> impl Executor {
         move |req: ApiRequest, _env, _jar| -> Execution {
-            sent.lock().unwrap().push(req.url.clone());
+            sent.lock()
+                .unwrap()
+                .push(crate::sent_url::unmarked(&req.url));
             Box::pin(async move {
-                if req.url.contains("fail") {
+                if crate::sent_url::unmarked(&req.url).contains("fail") {
                     return Err("refused".to_string());
                 }
                 Ok(ApiResponse {
@@ -258,7 +260,7 @@ GET http://h/fail
                     headers: vec![],
                     body: r#"{"token":"t-1"}"#.into(),
                     duration_ms: 1,
-                    url: req.url,
+                    url: crate::sent_url::unmarked(&req.url),
                     raw: None,
                 })
             })

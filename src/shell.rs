@@ -519,8 +519,9 @@ impl Shell<'_> {
                 // curl can't draw values, so the copy carries one of each. They are drawn
                 // first, as a send does, so env values and Basic auth carry them too.
                 let (request, env) = dynamic::for_send(*request, env, &mut dynamic::Live::now())?;
-                let filled =
+                let mut filled =
                     curl_export::filled(request, env.as_ref(), &app.cookie_jar, unix_now());
+                filled.url = crate::sent_url::sent(&filled.url);
                 let name = filled.name.clone();
                 let sent =
                     crate::export::over_http(filled).map_err(|why| format!("{name}: {why}"))?;
@@ -1805,7 +1806,8 @@ mod tests {
         };
         app.cookie_jar = CookieJar::from_lines(["example.com sid=1"], 0).unwrap();
         let mut request = sample_request("c1");
-        request.url = "{{base}}/a".into();
+        // A filled value in the query goes out encoded, as a send sends it.
+        request.url = "{{base}}/a?id={{id}}&w=a b".into();
         request.headers = [("X-Id".into(), "{{id}}".into())].into();
         let env = crate::models::Environment {
             client_certificate: None,
@@ -1822,7 +1824,7 @@ mod tests {
                 },
                 crate::models::EnvVariable {
                     key: "id".into(),
-                    value: "n{{$randomInt 7 8}}".into(),
+                    value: "n={{$randomInt 7 8}}".into(),
                     enabled: true,
                     private: false,
                 },
@@ -1842,9 +1844,9 @@ mod tests {
             panic!("expected one copy, got {copied:?}");
         };
         for want in [
-            "https://example.com/a",
+            "'https://example.com/a?id=n%3D7&w=a+b'",
             "-H 'Cookie: sid=1'",
-            "-H 'X-Id: n7'",
+            "-H 'X-Id: n=7'",
             "-k",
         ] {
             assert!(text.contains(want), "{want} missing from {text}");

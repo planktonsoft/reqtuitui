@@ -25,7 +25,9 @@ GET {{host}}/users
 
 ## Variables
 
-`{{name}}` is filled from, in order: a request variable a pre-request script set (`request.variables.set`), an in-place variable (an `@name = value` line anywhere in the file outside a body; the later of two lines for a name wins, but set each name once as `ijhttp` was seen leaving a name set twice empty; its value may use other `{{names}}`), a global a handler set (`client.global.set`), then the environment chosen with `--env`. A `{{name}}` nothing fills stops that request in `run`, `send`, `load` and `export`.
+`{{name}}` is filled from, in order: a request variable a pre-request script set (`request.variables.set`), an in-place variable (an `@name = value` line anywhere in the file outside a body; the later of two lines for a name wins, but set each name once as `ijhttp` was seen leaving a name set twice empty or unfilled; its value may use other `{{names}}`), a global a handler set (`client.global.set`), then the environment chosen with `--env`. A `{{name}}` nothing fills stops that request in `run`, `send`, `load` and `export`.
+
+The query goes out encoded as `ijhttp` sends it: it is split into `name=value` pairs as written, and each name and value is filled, `%XX`-decoded and form-encoded (letters, digits and `. - * _` stay, a space becomes `+`, anything else `%XX`), so `?q={{q}}` with `q` = `a=b&c d` sends `?q=a%3Db%26c+d`. A written `+` goes out as `%2B`: write a space as `%20`. A query that is one variable (`?{{query}}`) is filled first, then split. The path is not encoded.
 
 Each env file maps an environment's name to its variables. A variable in both files takes the private value:
 

@@ -104,7 +104,8 @@ pub(crate) async fn start(
         .and_then(|(ready, env)| on_the_wire(ready, env.as_ref(), &jar).map(|sent| (sent, env)))
         .map_err(|why| format!("{}#{}: {why}", plan.name, asked_name(options)))?;
     match tokens(filled, env.clone()).await {
-        Ok(filled) => {
+        Ok(mut filled) => {
+            filled.url = crate::sent_url::sent(&filled.url);
             writeln!(out, "{}", oha_command(&filled, env.as_ref()))?;
             Ok(0)
         }
@@ -249,9 +250,11 @@ mod tests {
     /// Answers every request with a token and a session cookie, except URLs holding "fail".
     fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution {
         move |req, _env, _jar| {
-            sent.lock().unwrap().push(req.url.clone());
+            sent.lock()
+                .unwrap()
+                .push(crate::sent_url::unmarked(&req.url));
             Box::pin(async move {
-                if req.url.contains("fail") {
+                if crate::sent_url::unmarked(&req.url).contains("fail") {
                     return Err("send POST: refused".to_string());
                 }
                 Ok(ApiResponse {
@@ -263,7 +266,7 @@ mod tests {
                     ],
                     body: r#"{"token":"t-1"}"#.into(),
                     duration_ms: 3,
-                    url: req.url.clone(),
+                    url: crate::sent_url::unmarked(&req.url),
                     raw: None,
                 })
             })
@@ -363,6 +366,22 @@ GET http://h/x/{{broken.response.body.$.token}}
             "oha -m GET -H 'Authorization: Bearer t-1' -H 'Cookie: sid=s1' -r 10 --insecure https://h/me\n"
         );
         assert_eq!(done.err, "");
+    }
+
+    #[tokio::test]
+    async fn the_command_carries_the_url_a_send_sends() {
+        let dir = TempDir::new();
+        let file = dir.put("q.http", "### q\nGET {{base}}/q?v={{v}}&w=a+b\n");
+        dir.put(
+            "http-client.env.json",
+            r#"{"ci": {"base": "https://h", "v": "a=b&c d"}}"#,
+        );
+        let done = export(&options(file, "q", Some("ci")), false).await;
+        assert_eq!(done.code, Ok(0), "{}", done.err);
+        assert_eq!(
+            done.out,
+            "oha -m GET -r 10 'https://h/q?v=a%3Db%26c+d&w=a%2Bb'\n"
+        );
     }
 
     #[tokio::test]

@@ -177,7 +177,7 @@ pub fn fill_request(
     response_of: &dyn Fn(&str) -> Result<ApiResponse, String>,
 ) -> Result<ApiRequest, String> {
     let fill = |text: &str| fill(text, globals, response_of);
-    req.url = fill(&req.url)?;
+    req.url = crate::sent_url::fill_each(&req.url, fill)?;
     // Names too: the engine fills the environment into header names, so globals go there
     // as well.
     req.headers = std::mem::take(&mut req.headers)

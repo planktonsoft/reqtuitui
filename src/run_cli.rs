@@ -645,9 +645,9 @@ mod tests {
         move |req, _env, jar| {
             sent.lock()
                 .unwrap()
-                .push((req.url.clone(), jar.cookies().len()));
+                .push((crate::sent_url::unmarked(&req.url), jar.cookies().len()));
             Box::pin(async move {
-                if req.url.contains("fail") {
+                if crate::sent_url::unmarked(&req.url).contains("fail") {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
@@ -943,7 +943,9 @@ GET http://h/{{g}}
             let answer = fake(Sent::default());
             move |req: ApiRequest, env, jar| {
                 bodies.lock().unwrap().push(req.body.content.clone());
-                urls.lock().unwrap().push(req.url.clone());
+                urls.lock()
+                    .unwrap()
+                    .push(crate::sent_url::unmarked(&req.url));
                 answer(req, env, jar)
             }
         };

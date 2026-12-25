@@ -62,6 +62,7 @@ mod save_response;
 mod save_to;
 mod send;
 mod send_cli;
+mod sent_url;
 mod shell;
 #[cfg(test)]
 mod skill_docs;

@@ -141,3 +141,13 @@ X-Trace: ws-1
         unsubscribe();
     });
 %}
+
+### encoded
+# A filled value can't break the query apart: each name and value is form-encoded, as
+# is a pair written by hand (`+` goes out as %2B), and a query that is one variable is
+# split once filled.
+@extra = n=1&m=two words
+GET http://{{host}}/me?pair={{pair}}&escaped={{escaped}}&{{extra}}&plus=a+b
+
+### whole query
+GET http://{{host}}/me?{{query}}
