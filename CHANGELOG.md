@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A URL's query goes out encoded as JetBrains' `ijhttp` sends it (#166), so a filled `{{variable}}` can't break it apart: `?q={{q}}` with `q` = `a=b&c d` sends `?q=a%3Db%26c+d`. Each `name=value` pair as written is filled, `%XX`-decoded and form-encoded (a space as `+`); a query that is one variable is split once filled; the path is not encoded. A query written by hand is encoded the same way, so a `+` now goes out as `%2B`. The app, `run`, `send`, `mcp`, `load`, `Y` and `export oha` send the same URL.
 - `send`, `run`, `load`, `export` and `list` find the env files of a request below `./http` that has none beside it (#139): they look in the folders above it, up to `./http`, and read the shared and private files from the nearest folder holding either. Env files beside the request and `--env-file` / `--private-env-file` still come first, and files outside `./http` are looked up as before.
 
+### Fixed
+- A request under a `< {%` pre-request script that never closes is never rewritten (#172): a `%}` in its new text would have closed the script and taken the request into it, losing it from the file. Unclosed scripts are now named by the line they open on (`the pre-request script '< {%' on line 5 has no closing '%}'`), in the app's status line and in `run`, `send`, `list` and `mcp`.
+
 ## [0.10.0] - 2026-12-12
 
 ### Added
