@@ -109,7 +109,14 @@ impl fmt::Display for EditRefused {
     }
 }
 
-impl std::error::Error for EditRefused {}
+impl std::error::Error for EditRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NoSuchRequest(_) => None,
+            Self::UnclosedScript(error) => Some(error),
+        }
+    }
+}
 
 /// The methods a request line may start with, as the model names them.
 const METHODS: [(&str, HttpMethod); 9] = [
@@ -871,11 +878,17 @@ Content-Type: application/json
         edit.headers = vec![("A".into(), "%}".into())];
         let unclosed = RequestError::UnclosedPreRequest { line: 1 };
         let refused = file.with_request(0, &edit);
-        assert_eq!(refused, Err(EditRefused::UnclosedScript(unclosed)));
+        assert_eq!(refused, Err(EditRefused::UnclosedScript(unclosed.clone())));
+        let refused = refused.unwrap_err();
         assert_eq!(
-            refused.unwrap_err().to_string(),
+            refused.to_string(),
             "not rewritten: the pre-request script '< {%' on line 1 has no closing '%}'"
         );
+        // The script's own error stays the cause.
+        let cause = std::error::Error::source(&refused).map(ToString::to_string);
+        assert_eq!(cause, Some(unclosed.to_string()));
+        let missing = std::error::Error::source(&EditRefused::NoSuchRequest(3));
+        assert!(missing.is_none());
         // Other unreadable requests are rewritten into readable ones, as before.
         let trace = parse("TRACE /a\n");
         let edited = trace.with_request(0, &edit).unwrap();
