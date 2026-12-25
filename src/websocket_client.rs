@@ -492,6 +492,11 @@ mod tests {
     /// A local server that echoes each text message, closes with 1000 "done" after one
     /// that says "bye", and answers a close in kind; at `ws://{address}/`.
     async fn echo_server() -> std::net::SocketAddr {
+        echo_server_after(Duration::ZERO).await
+    }
+
+    /// [`echo_server`], waiting `delay` before each echo.
+    async fn echo_server_after(delay: Duration) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -501,6 +506,7 @@ mod tests {
                     while let Some(Ok(frame)) = socket.next().await {
                         let Frame::Text(text) = frame else { continue };
                         let bye = text.contains("bye");
+                        tokio::time::sleep(delay).await;
                         socket.send(Frame::Text(text)).await.unwrap();
                         if bye {
                             let close = tungstenite::protocol::CloseFrame {
@@ -523,15 +529,30 @@ mod tests {
         written: &[&str],
         commands: Vec<Command>,
     ) -> (Ending, Vec<(Direction, String)>) {
+        let steps = (written.iter())
+            .map(|text| Step::Send(text.to_string()))
+            .collect();
+        live_steps(address, steps, Duration::from_secs(5), commands).await
+    }
+
+    /// [`live_with`] for written `steps`, each wait for the server giving up after
+    /// `deadline`.
+    async fn live_steps(
+        address: std::net::SocketAddr,
+        steps: Vec<Step>,
+        deadline: Duration,
+        commands: Vec<Command>,
+    ) -> (Ending, Vec<(Direction, String)>) {
         use tungstenite::client::IntoClientRequest;
+        let written = (steps.iter())
+            .filter(|step| matches!(step, Step::Send(_)))
+            .count();
         let opening = Opening {
             request: format!("ws://{address}/").into_client_request().unwrap(),
             tls: tls(false, None).unwrap(),
             connect_timeout: Duration::from_secs(5),
-            steps: (written.iter())
-                .map(|text| Step::Send(text.to_string()))
-                .collect(),
-            deadline: Duration::from_secs(5),
+            steps,
+            deadline,
         };
         let (to_socket, from_user) = mpsc::channel(8);
         let (seen, mut news) = mpsc::channel(32);
@@ -543,7 +564,7 @@ mod tests {
         let mut messages = vec![];
         let mut commands = commands.into_iter();
         // Each command waits for the echo of what went before, so the order is known.
-        let mut awaited = written.len();
+        let mut awaited = written;
         if awaited == 0
             && let Some(command) = commands.next()
         {
@@ -598,6 +619,32 @@ mod tests {
             reason: "done".into(),
         };
         assert_eq!((ending, messages.len()), (closed, 2));
+    }
+
+    #[tokio::test]
+    async fn each_reply_starts_the_next_wait_for_the_server_afresh() {
+        // Two waits of 300 ms each fit a 500 ms limit only if each reply restarts it.
+        let address = echo_server_after(Duration::from_millis(300)).await;
+        let steps = vec![
+            Step::Send("a".into()),
+            Step::AwaitServer,
+            Step::Send("b".into()),
+            Step::AwaitServer,
+        ];
+        let close = vec![Command::Close];
+        let deadline = Duration::from_millis(500);
+        let (ending, messages) = within(live_steps(address, steps, deadline, close)).await;
+        assert_eq!((ending, messages.len()), (Ending::ByYou, 4));
+    }
+
+    #[test]
+    fn only_a_wait_for_the_server_has_a_deadline() {
+        let before = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let waiting_for_it = State::AwaitingServer(vec![], websocket::Mode::Live);
+        let at = waiting(&waiting_for_it, timeout).expect("a deadline");
+        assert!(at >= before + timeout, "{:?} from now", at - before);
+        assert_eq!(waiting(&State::Open, timeout), None);
     }
 
     fn heard(frame: Result<Frame, tungstenite::Error>) -> Result<Heard, String> {

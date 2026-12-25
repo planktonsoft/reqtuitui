@@ -1124,6 +1124,18 @@ mod tests {
     }
 
     #[test]
+    fn the_message_line_needs_a_row_of_its_own() {
+        let input = tui_input::Input::new("hi".into());
+        let one_row = Rect::new(0, 0, 10, 1);
+        let (talk, typed) = message_line_area(one_row, Some(&input));
+        assert_eq!((talk, typed.is_none()), (one_row, true));
+        let two_rows = Rect::new(0, 0, 10, 2);
+        let (talk, typed) = message_line_area(two_rows, Some(&input));
+        assert_eq!(talk.height, 1);
+        assert_eq!(typed.map(|(row, _)| row.y), Some(1));
+    }
+
+    #[test]
     fn a_websocket_shows_its_latest_lines_its_keys_the_message_line_and_the_open_count() {
         use crate::live_socket::{Ending, Handshake, Happened, Session};
         use crate::websocket::{Direction, Message};
@@ -1148,6 +1160,15 @@ mod tests {
         assert!(!screen.contains("< line 0 "), "only the latest that fit");
         assert!(screen.contains(">hel"));
         assert!(screen.contains(" 1 WebSocket open"), "{screen}");
+        // The cursor sits after what was typed, on the message line.
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let (row, line) = (screen.lines().enumerate())
+            .find(|(_, line)| line.contains(">hel"))
+            .expect("the message line");
+        let column = line.chars().take_while(|c| *c != '>').count() + ">hel".len();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (column as u16, row as u16));
 
         app.focus = Focus::Sidebar;
         app.message_line = None;
