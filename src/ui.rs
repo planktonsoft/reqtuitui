@@ -1407,12 +1407,14 @@ mod tests {
             }
             let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
             terminal.draw(|f| render(f, &mut app)).unwrap();
-            terminal.get_cursor_position().unwrap().x
+            terminal.get_cursor_position().unwrap()
         };
-        let end = cursor_after(0);
+        // The 70-column, 4-row box is centred in 120 x 40: its border at column 25, row
+        // 18; the dots start one in, on the row below.
+        assert_eq!(cursor_after(6), Position { x: 26, y: 19 });
         // Six characters, one dot each: the wide one counts as one column too.
-        assert_eq!(cursor_after(6), end - 6);
-        assert_eq!(cursor_after(2), end - 2);
+        assert_eq!(cursor_after(2), Position { x: 30, y: 19 });
+        assert_eq!(cursor_after(0), Position { x: 32, y: 19 });
     }
 
     #[test]

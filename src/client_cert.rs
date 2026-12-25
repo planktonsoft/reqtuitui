@@ -695,7 +695,10 @@ mod tests {
             key: None,
             passphrase: Some(secret()),
         };
-        assert!(!format!("{cert:?}").contains("s3cret"));
+        let shown = format!("{cert:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+        // It still says that there is one, so a debug print shows a passphrase was given.
+        assert!(shown.contains("Some(Passphrase(..))"), "{shown}");
     }
 
     #[test]
