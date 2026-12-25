@@ -6,8 +6,12 @@
 //! last message is sent, the conversation goes on until the server falls quiet for
 //! [`QUIET`] or closes; a deadline (`@timeout`, else [`TIMEOUT`]) bounds the whole of it.
 //!
-//! The conversation is a state machine: [`start`] gives its first state and what to do,
-//! [`step`] the next ones for each [`Event`] the shell sees.
+//! In the app ([`Mode::Live`]) the socket instead stays open once the written messages are
+//! sent, until the user or the server closes it, and the user may send messages of their
+//! own at any time; only a wait for the server is bounded by the deadline.
+//!
+//! The conversation is a state machine: [`start`] (or [`begin`] in a mode) gives its first
+//! state and what to do, [`step`] the next ones for each [`Event`] the shell sees.
 
 use std::fmt;
 use std::time::Duration;
@@ -64,13 +68,25 @@ fn sent(lines: &[&str]) -> Option<Step> {
     (!text.trim().is_empty()).then(|| Step::Send(text.to_string()))
 }
 
+/// How a conversation goes on once its written messages are sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// As `send` and `run` hold it: until the server falls quiet.
+    Script,
+    /// As the app holds it: open until the user or the server closes it.
+    Live,
+}
+
 /// Where a conversation is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
-    /// Waiting for a message from the server; the steps after the wait come next.
-    AwaitingServer(Vec<Step>),
+    /// Waiting for a message from the server; the steps after the wait come next, then the
+    /// conversation goes on as the mode says.
+    AwaitingServer(Vec<Step>, Mode),
     /// Every message is sent: reading what the server still says until it falls quiet.
     Draining,
+    /// Every written message is sent, in the app: open until someone closes it.
+    Open,
     /// The socket is closed.
     Closed,
 }
@@ -86,6 +102,10 @@ pub enum Event {
     TimedOut,
     /// The server closed the socket.
     ServerClosed,
+    /// The user typed a message to send (in the app).
+    Typed(String),
+    /// The user asked to close the socket (in the app).
+    CloseAsked,
 }
 
 /// What the shell does next.
@@ -125,14 +145,20 @@ impl fmt::Display for Problem {
 
 impl std::error::Error for Problem {}
 
-/// The first state of a conversation over `steps`, and what to send before it.
+/// The first state of a conversation over `steps` as `send` and `run` hold it, and what to
+/// send before it.
 pub fn start(steps: &[Step]) -> (State, Vec<Action>) {
+    begin(steps, Mode::Script)
+}
+
+/// The first state of a conversation over `steps` held in `mode`, and what to send before it.
+pub fn begin(steps: &[Step], mode: Mode) -> (State, Vec<Action>) {
     let (now, state) = match steps.iter().position(|step| *step == Step::AwaitServer) {
         Some(wait) => (
             &steps[..wait],
-            State::AwaitingServer(steps[wait + 1..].to_vec()),
+            State::AwaitingServer(steps[wait + 1..].to_vec(), mode),
         ),
-        None => (steps, State::Draining),
+        None => (steps, after_the_written(mode)),
     };
     let actions = now.iter().filter_map(|step| match step {
         Step::Send(text) => Some(Action::Send(text.clone())),
@@ -141,18 +167,67 @@ pub fn start(steps: &[Step]) -> (State, Vec<Action>) {
     (state, actions.collect())
 }
 
+/// Where a conversation in `mode` is once every written message is sent.
+fn after_the_written(mode: Mode) -> State {
+    match mode {
+        Mode::Script => State::Draining,
+        Mode::Live => State::Open,
+    }
+}
+
 /// The transition table: the next state after `event` in `state`, and what to do.
+///
+/// The user's own moves (a typed message, a close) are open to them in any state but
+/// [`State::Closed`]; the shell offers them only in the app.
 pub fn step(state: State, event: Event) -> Result<(State, Vec<Action>), Problem> {
     match (state, event) {
-        (State::AwaitingServer(rest), Event::Received) => Ok(start(&rest)),
-        (State::Draining, Event::Received) => Ok((State::Draining, vec![])),
-        (State::Draining, Event::Quiet | Event::TimedOut) => {
-            Ok((State::Closed, vec![Action::Close]))
-        }
-        (State::Draining, Event::ServerClosed) => Ok((State::Closed, vec![])),
-        (State::AwaitingServer(_), Event::TimedOut) => Err(Problem::NoReply),
-        (State::AwaitingServer(_), Event::ServerClosed) => Err(Problem::ClosedEarly),
-        (state, event) => Err(Problem::Unexpected { state, event }),
+        (State::Closed, event) => Err(Problem::Unexpected {
+            state: State::Closed,
+            event,
+        }),
+        (state, Event::Typed(text)) => Ok((state, vec![Action::Send(text)])),
+        (_, Event::CloseAsked) => Ok((State::Closed, vec![Action::Close])),
+        (State::AwaitingServer(rest, mode), event) => awaiting(rest, mode, event),
+        (State::Draining, event) => draining(event),
+        (State::Open, event) => open(event),
+    }
+}
+
+/// The table's rows for a conversation waiting on the server, `rest` still to go.
+fn awaiting(rest: Vec<Step>, mode: Mode, event: Event) -> Result<(State, Vec<Action>), Problem> {
+    match event {
+        Event::Received => Ok(begin(&rest, mode)),
+        Event::TimedOut => Err(Problem::NoReply),
+        Event::ServerClosed => Err(Problem::ClosedEarly),
+        event => Err(Problem::Unexpected {
+            state: State::AwaitingServer(rest, mode),
+            event,
+        }),
+    }
+}
+
+/// The table's rows for a script reading until the server is quiet.
+fn draining(event: Event) -> Result<(State, Vec<Action>), Problem> {
+    match event {
+        Event::Received => Ok((State::Draining, vec![])),
+        Event::Quiet | Event::TimedOut => Ok((State::Closed, vec![Action::Close])),
+        Event::ServerClosed => Ok((State::Closed, vec![])),
+        event => Err(Problem::Unexpected {
+            state: State::Draining,
+            event,
+        }),
+    }
+}
+
+/// The table's rows for a live socket held open until either side closes it.
+fn open(event: Event) -> Result<(State, Vec<Action>), Problem> {
+    match event {
+        Event::Received => Ok((State::Open, vec![])),
+        Event::ServerClosed => Ok((State::Closed, vec![])),
+        event => Err(Problem::Unexpected {
+            state: State::Open,
+            event,
+        }),
     }
 }
 
@@ -169,17 +244,36 @@ pub enum Direction {
 pub struct Message {
     pub direction: Direction,
     pub text: String,
+    /// When it went or came, in milliseconds since the socket opened; the app keeps it,
+    /// `send` and `run` leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+impl Message {
+    /// A message in `direction` with no time.
+    pub fn new(direction: Direction, text: impl Into<String>) -> Self {
+        Self {
+            direction,
+            text: text.into(),
+            elapsed_ms: None,
+        }
+    }
 }
 
 /// `messages` as text, one per line in order: `> ` before a sent one, `< ` before a
-/// received one, with a message's own line breaks kept under it.
+/// received one, with a message's own line breaks kept under it. A message with a time
+/// starts with it, in seconds since the socket opened: `+0.412s > hello`.
 pub fn transcript(messages: &[Message]) -> String {
     let line = |message: &Message| {
         let arrow = match message.direction {
             Direction::Sent => ">",
             Direction::Received => "<",
         };
-        format!("{arrow} {}", message.text)
+        let time = message.elapsed_ms.map_or(String::new(), |ms| {
+            format!("+{}.{:03}s ", ms / 1000, ms % 1000)
+        });
+        format!("{time}{arrow} {}", message.text)
     };
     messages.iter().map(line).collect::<Vec<_>>().join("\n")
 }
@@ -230,7 +324,7 @@ mod tests {
             actions,
             vec![Action::Send("b".into()), Action::Send("c".into())]
         );
-        assert_eq!(state, State::AwaitingServer(vec![]));
+        assert_eq!(state, State::AwaitingServer(vec![], Mode::Script));
         let (state, actions) = step(state, Event::Received).unwrap();
         assert_eq!((&state, actions), (&State::Draining, vec![]));
         let (state, actions) = step(state, Event::Received).unwrap();
@@ -247,73 +341,100 @@ mod tests {
     /// The table, written out as the rule allows it; every other pair is an error.
     #[test]
     fn the_transition_table_holds_the_allowed_moves_only() {
-        let waiting = || State::AwaitingServer(vec![send("x")]);
-        let close = vec![Action::Close];
-        let cases: [Case; 12] = [
-            (
-                waiting(),
-                Event::Received,
-                Ok((State::Draining, vec![Action::Send("x".into())])),
-            ),
-            (
-                waiting(),
-                Event::Quiet,
-                Err(Problem::Unexpected {
-                    state: waiting(),
-                    event: Event::Quiet,
-                }),
-            ),
-            (waiting(), Event::TimedOut, Err(Problem::NoReply)),
-            (waiting(), Event::ServerClosed, Err(Problem::ClosedEarly)),
+        let waiting = |mode| State::AwaitingServer(vec![send("x")], mode);
+        let (close, none) = (|| vec![Action::Close], Vec::new);
+        let typed = || Event::Typed("t".into());
+        let sends_typed = |state| Ok((state, vec![Action::Send("t".into())]));
+        let unexpected = |state, event| Err(Problem::Unexpected { state, event });
+        let mut cases: Vec<Case> = vec![];
+        for mode in [Mode::Script, Mode::Live] {
+            let after = match mode {
+                Mode::Script => State::Draining,
+                Mode::Live => State::Open,
+            };
+            cases.extend([
+                (
+                    waiting(mode),
+                    Event::Received,
+                    Ok((after, vec![Action::Send("x".into())])),
+                ),
+                (
+                    waiting(mode),
+                    Event::Quiet,
+                    unexpected(waiting(mode), Event::Quiet),
+                ),
+                (waiting(mode), Event::TimedOut, Err(Problem::NoReply)),
+                (
+                    waiting(mode),
+                    Event::ServerClosed,
+                    Err(Problem::ClosedEarly),
+                ),
+                (waiting(mode), typed(), sends_typed(waiting(mode))),
+                (
+                    waiting(mode),
+                    Event::CloseAsked,
+                    Ok((State::Closed, close())),
+                ),
+            ]);
+        }
+        cases.extend([
             (
                 State::Draining,
                 Event::Received,
-                Ok((State::Draining, vec![])),
+                Ok((State::Draining, none())),
             ),
+            (State::Draining, Event::Quiet, Ok((State::Closed, close()))),
             (
                 State::Draining,
-                Event::Quiet,
-                Ok((State::Closed, close.clone())),
-            ),
-            (State::Draining, Event::TimedOut, Ok((State::Closed, close))),
-            (
-                State::Draining,
-                Event::ServerClosed,
-                Ok((State::Closed, vec![])),
-            ),
-            (
-                State::Closed,
-                Event::Received,
-                Err(Problem::Unexpected {
-                    state: State::Closed,
-                    event: Event::Received,
-                }),
-            ),
-            (
-                State::Closed,
-                Event::Quiet,
-                Err(Problem::Unexpected {
-                    state: State::Closed,
-                    event: Event::Quiet,
-                }),
-            ),
-            (
-                State::Closed,
                 Event::TimedOut,
-                Err(Problem::Unexpected {
-                    state: State::Closed,
-                    event: Event::TimedOut,
-                }),
+                Ok((State::Closed, close())),
             ),
             (
-                State::Closed,
+                State::Draining,
                 Event::ServerClosed,
-                Err(Problem::Unexpected {
-                    state: State::Closed,
-                    event: Event::ServerClosed,
-                }),
+                Ok((State::Closed, none())),
             ),
+            (State::Draining, typed(), sends_typed(State::Draining)),
+            (
+                State::Draining,
+                Event::CloseAsked,
+                Ok((State::Closed, close())),
+            ),
+            (State::Open, Event::Received, Ok((State::Open, none()))),
+            (
+                State::Open,
+                Event::Quiet,
+                unexpected(State::Open, Event::Quiet),
+            ),
+            (
+                State::Open,
+                Event::TimedOut,
+                unexpected(State::Open, Event::TimedOut),
+            ),
+            (
+                State::Open,
+                Event::ServerClosed,
+                Ok((State::Closed, none())),
+            ),
+            (State::Open, typed(), sends_typed(State::Open)),
+            (State::Open, Event::CloseAsked, Ok((State::Closed, close()))),
+        ]);
+        let events = [
+            Event::Received,
+            Event::Quiet,
+            Event::TimedOut,
+            Event::ServerClosed,
+            typed(),
+            Event::CloseAsked,
         ];
+        for event in events {
+            cases.push((
+                State::Closed,
+                event.clone(),
+                unexpected(State::Closed, event),
+            ));
+        }
+        assert_eq!(cases.len(), 2 * 6 + 3 * 6);
         for (state, event, want) in cases {
             assert_eq!(
                 step(state.clone(), event.clone()),
@@ -321,6 +442,20 @@ mod tests {
                 "{state:?} {event:?}"
             );
         }
+    }
+
+    #[test]
+    fn live_the_socket_stays_open_after_the_written_messages() {
+        let (state, actions) = begin(&[send("a"), Step::AwaitServer, send("b")], Mode::Live);
+        assert_eq!(actions, vec![Action::Send("a".into())]);
+        assert_eq!(state, State::AwaitingServer(vec![send("b")], Mode::Live));
+        let (state, actions) = step(state, Event::Received).unwrap();
+        assert_eq!(
+            (&state, actions),
+            (&State::Open, vec![Action::Send("b".into())])
+        );
+        assert_eq!(begin(&[], Mode::Live), (State::Open, vec![]));
+        assert_eq!(start(&[]), (State::Draining, vec![]));
     }
 
     #[test]
@@ -343,16 +478,25 @@ mod tests {
     #[test]
     fn a_transcript_marks_each_message_with_its_direction() {
         let messages = [
-            Message {
-                direction: Direction::Sent,
-                text: "hi".into(),
-            },
-            Message {
-                direction: Direction::Received,
-                text: "a\nb".into(),
-            },
+            Message::new(Direction::Sent, "hi"),
+            Message::new(Direction::Received, "a\nb"),
         ];
         assert_eq!(transcript(&messages), "> hi\n< a\nb");
+        let timed = [
+            Message {
+                elapsed_ms: Some(412),
+                ..messages[0].clone()
+            },
+            Message {
+                elapsed_ms: Some(61_005),
+                ..messages[1].clone()
+            },
+        ];
+        assert_eq!(transcript(&timed), "+0.412s > hi\n+61.005s < a\nb");
+        assert_eq!(
+            serde_json::to_string(&timed[0]).unwrap(),
+            r#"{"direction":"sent","text":"hi","elapsed_ms":412}"#
+        );
         assert_eq!(transcript(&[]), "");
         assert_eq!(
             serde_json::to_string(&messages[0]).unwrap(),

@@ -593,10 +593,7 @@ content-type: application/json
         let mut talked = answered(vec![]);
         if let Outcome::Answered(answer) = &mut talked.outcome {
             use crate::websocket::{Direction, Message};
-            answer.messages = Some(vec![Message {
-                direction: Direction::Received,
-                text: "hi".into(),
-            }]);
+            answer.messages = Some(vec![Message::new(Direction::Received, "hi")]);
         }
         let value: Value = serde_json::from_str(&json(&talked, true)).unwrap();
         assert_eq!(

@@ -302,6 +302,16 @@ pub enum RequestStage {
     Converse,
 }
 
+/// The error of a WebSocket request to `url` that failed at `stage`.
+fn socket_error(url: &str, (stage, source): (RequestStage, BoxError)) -> RequestError {
+    RequestError {
+        stage,
+        method: map_method(HttpMethod::WEBSOCKET),
+        url: url.to_string(),
+        source,
+    }
+}
+
 /// Adds the jar's cookies for `url`, `@no-cookie-jar` or not: as in JetBrains HTTP Client,
 /// it only keeps the response's cookies out of the jar. A URL that does not parse gets
 /// none; sending it fails later with its own error.
@@ -730,21 +740,10 @@ impl HttpManager {
         env: Option<&Environment>,
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
-        let req = self.with_tokens(req, env).await?;
-        let url = self.sent_url(&req.url, env);
-        let error = |stage, source: BoxError| RequestError {
-            stage,
-            method: map_method(HttpMethod::WEBSOCKET),
-            url: url.clone(),
-            source,
-        };
-        let opening = (self.opening(req, env, &url)).map_err(|(stage, e)| error(stage, e))?;
+        let (opening, url) = self.socket(req, env).await?;
         let talk = websocket_client::converse(opening)
             .await
-            .map_err(|failure| match failure {
-                websocket_client::Failure::Connect(e) => error(RequestStage::Connect, e),
-                websocket_client::Failure::Converse(e) => error(RequestStage::Converse, e),
-            })?;
+            .map_err(|failure| socket_error(&url, failure.into()))?;
         Ok(ApiResponse {
             status_code: talk.status,
             headers: talk.headers,
@@ -754,6 +753,37 @@ impl HttpManager {
             raw: None,
             messages: Some(talk.messages),
         })
+    }
+
+    /// Holds the WebSocket conversation `req` asks for as the app holds it
+    /// ([`websocket_client::live`]): open until the user, through `commands`, or the server
+    /// closes it, telling `seen` what happens. Returns how it ended.
+    pub async fn live(
+        &self,
+        req: ApiRequest,
+        env: Option<&Environment>,
+        commands: tokio::sync::mpsc::Receiver<crate::live_socket::Command>,
+        seen: tokio::sync::mpsc::Sender<crate::live_socket::Happened>,
+    ) -> Result<crate::live_socket::Ending, RequestError> {
+        let (opening, url) = self.socket(req, env).await?;
+        websocket_client::live(opening, commands, seen)
+            .await
+            .map_err(|failure| socket_error(&url, failure.into()))
+    }
+
+    /// What opening `req`'s socket takes, with its tokens and `{{variables}}` filled in, and
+    /// the URL it goes to.
+    async fn socket(
+        &self,
+        req: ApiRequest,
+        env: Option<&Environment>,
+    ) -> Result<(websocket_client::Opening, String), RequestError> {
+        let req = self.with_tokens(req, env).await?;
+        let url = self.sent_url(&req.url, env);
+        let opening = self.opening(req, env, &url);
+        opening
+            .map(|opening| (opening, url.clone()))
+            .map_err(|stage_and_cause| socket_error(&url, stage_and_cause))
     }
 
     /// What opening `req`'s socket at `url` takes: its headers, the environment's TLS

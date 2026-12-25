@@ -410,14 +410,10 @@ mod tests {
     /// A WebSocket response that sent `hi`, then received each of `received`.
     fn conversation(received: &[&str]) -> ApiResponse {
         use crate::websocket::Message;
-        let sent = Message {
-            direction: Direction::Sent,
-            text: "hi".into(),
-        };
-        let back = received.iter().map(|text| Message {
-            direction: Direction::Received,
-            text: text.to_string(),
-        });
+        let sent = Message::new(Direction::Sent, "hi");
+        let back = received
+            .iter()
+            .map(|text| Message::new(Direction::Received, *text));
         ApiResponse {
             messages: Some(std::iter::once(sent).chain(back).collect()),
             ..response(101, "application/json", "> hi")

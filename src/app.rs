@@ -155,6 +155,19 @@ pub enum WorkMessage {
         seen: Box<Seen>,
         globals: BTreeMap<String, String>,
     },
+    /// Open the WebSocket `request` asks for under `env` and hold it open, as its send
+    /// numbered `serial`; an open socket of the same request closes.
+    OpenSocket {
+        serial: u64,
+        request: Box<ApiRequest>,
+        env: Option<Environment>,
+    },
+    /// Do what the user asks of request `id`'s socket, if it is still its send `serial`.
+    SocketCommand {
+        id: String,
+        serial: u64,
+        command: crate::live_socket::Command,
+    },
 }
 
 /// Messages sent from the background HTTP worker back to the TUI
@@ -168,6 +181,12 @@ pub enum UiMessage {
     PreRequestRan(Pending, Result<Outcome, String>),
     /// Something an agent did through the window.
     Agent(crate::remote::Event),
+    /// What happened on request `id`'s socket, opened by its send `serial`.
+    Socket {
+        id: String,
+        serial: u64,
+        happened: crate::live_socket::Happened,
+    },
 }
 
 /// The sidebar's request search: the query typed so far and the row selected before it
@@ -221,6 +240,12 @@ pub struct App<'a> {
     pub active_request_id: Option<String>,
     pub loading_requests: HashSet<String>,
     pub responses: HashMap<String, ApiResponse>,
+    /// Each WebSocket request's latest send from the app, open or ended.
+    pub sockets: HashMap<String, crate::live_socket::Session>,
+    /// The number of the app's latest WebSocket send, to tell sends apart.
+    pub socket_serial: u64,
+    /// The line a message to the shown WebSocket is typed on, while it is open.
+    pub message_line: Option<Input>,
 
     // --- Environment State ---
     pub environments: Vec<Environment>,
@@ -379,6 +404,9 @@ impl<'a> App<'a> {
 
             active_request_id: None,
             loading_requests: HashSet::new(),
+            sockets: HashMap::new(),
+            socket_serial: 0,
+            message_line: None,
             responses: HashMap::new(),
             globals: BTreeMap::new(),
             globals_view: None,

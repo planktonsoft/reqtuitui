@@ -812,10 +812,20 @@ fn status_bar(app: &App) -> Paragraph<'static> {
     let env = active_env(app);
     let text = status_text(env, message);
     let warning = env.is_some_and(|env| env.accept_invalid_certs);
+    let text = with_badge(sockets_badge(app), text);
     let text = with_badge(crate::remote::badge(&app.agents), text);
     Paragraph::new(text)
         .style(app.theme.status(warning))
         .wrap(Wrap { trim: false })
+}
+
+/// How many WebSockets the app holds open, if any.
+fn sockets_badge(app: &App) -> Option<String> {
+    match app.sockets.values().filter(|s| s.is_live()).count() {
+        0 => None,
+        1 => Some("🔌 1 WebSocket open".to_string()),
+        n => Some(format!("🔌 {n} WebSockets open")),
+    }
 }
 
 /// The status bar's `text` after the agents' badge, when an agent has asked something.
@@ -927,6 +937,21 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
         .map(crate::handler::report)
         .unwrap_or_default();
     app.response_viewer.show_handler_report(report);
+    if let Some(session) = shown_socket(app) {
+        let focused = app.focus == Focus::Response;
+        let theme = &app.theme;
+        let line = app.message_line.as_ref();
+        render_socket(
+            f,
+            chunks[3],
+            session,
+            line,
+            focused,
+            focus_style(app, Focus::Response),
+            theme,
+        );
+        return;
+    }
     app.response_viewer.render(
         f,
         chunks[3],
@@ -934,6 +959,86 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
         app.active_response.as_ref(),
         app.focus == Focus::Response,
     );
+}
+
+/// The selected request's socket, if the Response pane shows it: while it is open or
+/// opening, or once it failed, which leaves no response to show instead.
+fn shown_socket<'a>(app: &'a App) -> Option<&'a crate::live_socket::Session> {
+    let id = app.active_request_id.as_ref()?;
+    let failed = |s: &&crate::live_socket::Session| {
+        matches!(
+            s.phase,
+            crate::live_socket::Phase::Ended(crate::live_socket::Ending::Failed(_))
+        )
+    };
+    (app.sockets.get(id)).filter(|session| session.is_live() || failed(session))
+}
+
+/// Draws `session`'s conversation in `area`, its latest messages at the bottom, above the
+/// message `line` while one is open.
+fn render_socket(
+    f: &mut Frame,
+    area: Rect,
+    session: &crate::live_socket::Session,
+    line: Option<&tui_input::Input>,
+    focused: bool,
+    border: Style,
+    theme: &Theme,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .title(socket_title(session, focused));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let (talk, typed) = message_line_area(inner, line);
+    let style = match session.is_live() {
+        true => Style::default(),
+        false => theme.fg(theme.hint),
+    };
+    let text = latest_lines(&session.messages, talk.height);
+    f.render_widget(Paragraph::new(text).style(style), talk);
+    if let Some((typed, input)) = typed {
+        let (text, cursor) = crate::response_viewer::line_view('>', input, typed.width);
+        f.render_widget(Paragraph::new(text), typed);
+        if focused {
+            f.set_cursor_position((typed.x + cursor, typed.y));
+        }
+    }
+}
+
+/// The socket pane's title: where the socket is, and the keys that work on it from here.
+fn socket_title(session: &crate::live_socket::Session, focused: bool) -> String {
+    let keys = match (focused, session.is_open()) {
+        (true, true) => " (i: message | x: close)",
+        (false, true) => " (Tab here to type)",
+        _ => "",
+    };
+    format!(" WebSocket · {}{keys} ", session.summary())
+}
+
+/// `inner` split into the conversation and, while `line` is open and there is room, the
+/// row it is typed on.
+fn message_line_area(
+    inner: Rect,
+    line: Option<&tui_input::Input>,
+) -> (Rect, Option<(Rect, &tui_input::Input)>) {
+    match line.filter(|_| inner.height > 1) {
+        Some(input) => {
+            let [talk, typed] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+            (talk, Some((typed, input)))
+        }
+        None => (inner, None),
+    }
+}
+
+/// The last `rows` lines of the timed transcript of `messages`.
+fn latest_lines(messages: &[crate::websocket::Message], rows: u16) -> String {
+    let transcript = crate::websocket::transcript(messages);
+    let lines: Vec<&str> = transcript.lines().collect();
+    let first = lines.len().saturating_sub(usize::from(rows));
+    lines[first..].join("\n")
 }
 
 /// The instructions shown when a folder is selected.
@@ -1016,6 +1121,74 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_message_line_needs_a_row_of_its_own() {
+        let input = tui_input::Input::new("hi".into());
+        let one_row = Rect::new(0, 0, 10, 1);
+        let (talk, typed) = message_line_area(one_row, Some(&input));
+        assert_eq!((talk, typed.is_none()), (one_row, true));
+        let two_rows = Rect::new(0, 0, 10, 2);
+        let (talk, typed) = message_line_area(two_rows, Some(&input));
+        assert_eq!(talk.height, 1);
+        assert_eq!(typed.map(|(row, _)| row.y), Some(1));
+    }
+
+    #[test]
+    fn a_websocket_shows_its_latest_lines_its_keys_the_message_line_and_the_open_count() {
+        use crate::live_socket::{Ending, Handshake, Happened, Session};
+        use crate::websocket::{Direction, Message};
+        let mut app = sample_app();
+        let opened = Happened::Opened(Handshake {
+            url: "ws://h/".into(),
+            status: 101,
+            headers: vec![],
+        });
+        let mut session = Session::new(1).after(opened);
+        for n in 0..40 {
+            let mut message = Message::new(Direction::Received, format!("line {n}"));
+            message.elapsed_ms = Some(n * 1000);
+            session = session.after(Happened::Message(message));
+        }
+        app.sockets.insert("r1".into(), session.clone());
+        app.focus = Focus::Response;
+        app.message_line = Some(tui_input::Input::new("hel".into()));
+        let screen = draw(&mut app);
+        assert!(screen.contains(" WebSocket · open · 40 messages (i: message | x: close) "));
+        assert!(screen.contains("+39.000s < line 39"), "{screen}");
+        assert!(!screen.contains("< line 0 "), "only the latest that fit");
+        assert!(screen.contains(">hel"));
+        assert!(screen.contains(" 1 WebSocket open"), "{screen}");
+        // The cursor sits after what was typed, on the message line.
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let (row, line) = (screen.lines().enumerate())
+            .find(|(_, line)| line.contains(">hel"))
+            .expect("the message line");
+        let column = line.chars().take_while(|c| *c != '>').count() + ">hel".len();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (column as u16, row as u16));
+
+        app.focus = Focus::Sidebar;
+        app.message_line = None;
+        app.sockets.insert("r2".into(), Session::new(2));
+        let screen = draw(&mut app);
+        assert!(screen.contains("(Tab here to type)"));
+        assert!(screen.contains(" 2 WebSockets open"));
+
+        let failed = session.after(Happened::Ended(Ending::Failed("reset".into())));
+        app.sockets = HashMap::from([("r1".into(), failed)]);
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains(" WebSocket · failed: reset · 40 messages "),
+            "{screen}"
+        );
+        assert!(!screen.contains("WebSockets open") && !screen.contains("WebSocket open"));
+        // Closed, the conversation is a response, shown as one.
+        let closed = Session::new(3).after(Happened::Ended(Ending::ByYou));
+        app.sockets = HashMap::from([("r1".into(), closed)]);
+        assert!(!draw(&mut app).contains(" WebSocket ·"));
     }
 
     #[test]
