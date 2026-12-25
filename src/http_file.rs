@@ -62,10 +62,11 @@ pub enum RequestError {
     UnsupportedMethod(String),
     /// A header line has no `:`.
     MalformedHeader(String),
-    /// A `> {%` handler has no closing `%}`.
-    UnclosedHandler,
-    /// A `< {%` pre-request script has no closing `%}`.
-    UnclosedPreRequest,
+    /// The `> {%` handler opened on file line `line` (from 1) has no closing `%}`.
+    UnclosedHandler { line: usize },
+    /// The `< {%` pre-request script opened on file line `line` (from 1) has no closing
+    /// `%}`.
+    UnclosedPreRequest { line: usize },
 }
 
 impl fmt::Display for RequestError {
@@ -73,15 +74,49 @@ impl fmt::Display for RequestError {
         match self {
             Self::UnsupportedMethod(m) => write!(f, "method {m:?} is not supported"),
             Self::MalformedHeader(line) => write!(f, "header line {line:?} has no ':'"),
-            Self::UnclosedHandler => write!(f, "a response handler '> {{%' has no closing '%}}'"),
-            Self::UnclosedPreRequest => {
-                write!(f, "a pre-request script '< {{%' has no closing '%}}'")
+            Self::UnclosedHandler { line } => {
+                write!(
+                    f,
+                    "the response handler '> {{%' on line {line} has no closing '%}}'"
+                )
             }
+            Self::UnclosedPreRequest { line } => write!(
+                f,
+                "the pre-request script '< {{%' on line {line} has no closing '%}}'"
+            ),
         }
     }
 }
 
 impl std::error::Error for RequestError {}
+
+/// Why [`HttpFile::with_request`] left the file as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditRefused {
+    /// The file has no request with that index.
+    NoSuchRequest(usize),
+    /// The request sits under a `< {%` script that never closes, which would take in the
+    /// rewritten lines up to the first `%}` among them: the script is fixed by hand first.
+    UnclosedScript(RequestError),
+}
+
+impl fmt::Display for EditRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchRequest(index) => write!(f, "the file has no request {}", index + 1),
+            Self::UnclosedScript(error) => write!(f, "not rewritten: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for EditRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NoSuchRequest(_) => None,
+            Self::UnclosedScript(error) => Some(error),
+        }
+    }
+}
 
 /// The methods a request line may start with, as the model names them.
 const METHODS: [(&str, HttpMethod); 9] = [
@@ -140,11 +175,15 @@ impl HttpFile {
     /// The requests in the file, in order. Blocks with no request line (only comments or
     /// variables) are skipped; a block the app cannot read is an error in its place.
     pub fn requests(&self) -> Vec<Result<HttpRequest, RequestError>> {
-        let preamble = read_request("", &self.preamble);
-        let blocks = self
-            .blocks
-            .iter()
-            .map(|b| read_request(separator_name(&b.separator), &b.text));
+        let preamble = read_request("", &self.preamble, 1);
+        // Each block's text starts on the line after its `###` line.
+        let mut line = 1 + lines_in(&self.preamble);
+        let blocks = self.blocks.iter().map(|b| {
+            line += lines_in(&b.separator);
+            let request = read_request(separator_name(&b.separator), &b.text, line);
+            line += lines_in(&b.text);
+            request
+        });
         std::iter::once(preamble).chain(blocks).flatten().collect()
     }
 
@@ -163,10 +202,25 @@ impl HttpFile {
     /// The file with request number `index` (as [`HttpFile::requests`] counts) replaced by
     /// `request`: its request lines are rewritten, and the comments and directives above
     /// them and the response handlers after them stay. Every other block keeps its text.
-    /// `None` if there is no such request.
-    pub fn with_request(&self, index: usize, request: &HttpRequest) -> Option<HttpFile> {
+    ///
+    /// Refused if there is no such request, or if it sits under a `< {%` script that never
+    /// closes: written under it, the request's lines would become script text up to the
+    /// first `%}` among them, and the request would be lost.
+    pub fn with_request(
+        &self,
+        index: usize,
+        request: &HttpRequest,
+    ) -> Result<HttpFile, EditRefused> {
+        if let Some(Err(error @ RequestError::UnclosedPreRequest { .. })) =
+            self.requests().get(index)
+        {
+            return Err(EditRefused::UnclosedScript(error.clone()));
+        }
         let mut file = self.clone();
-        match self.locate(index)? {
+        match self
+            .locate(index)
+            .ok_or(EditRefused::NoSuchRequest(index))?
+        {
             Location::Preamble { start } => {
                 // The preamble has no `###` line to carry a name, so the request moves to a
                 // block of its own, with its pre-request scripts; the variables and
@@ -177,7 +231,7 @@ impl HttpFile {
             }
             Location::Block(i) => file.blocks[i] = rewritten(&self.blocks[i].text, request),
         }
-        Some(file)
+        Ok(file)
     }
 
     /// The file without request number `index` (as [`HttpFile::requests`] counts): its
@@ -206,7 +260,7 @@ impl HttpFile {
             .blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| read_request(separator_name(&b.separator), &b.text).is_some())
+            .filter(|(_, b)| read_request(separator_name(&b.separator), &b.text, 1).is_some())
             .map(|(i, _)| Location::Block(i));
         preamble.into_iter().chain(blocks).nth(index)
     }
@@ -282,6 +336,11 @@ fn is_trivia(line: &str) -> bool {
     line.is_empty() || is_comment(line) || is_variable(line) || line.starts_with(['<', '>'])
 }
 
+/// How many line breaks `text` holds: the lines it moves the next text down by.
+fn lines_in(text: &str) -> usize {
+    text.matches('\n').count()
+}
+
 /// The request name on a `###` line.
 fn separator_name(separator: &str) -> &str {
     separator.trim_start_matches('#').trim()
@@ -348,10 +407,19 @@ fn method_name(method: &HttpMethod) -> &'static str {
 /// JetBrains shape: comment and variable lines, a request line (`METHOD URL [HTTP/x]`, the
 /// method defaulting to GET), indented lines continuing the URL, header lines up to a
 /// blank line, then the body up to a response handler (`> ...`) or redirect (`>> ...`).
-fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, RequestError>> {
+/// The request in `text`, a block's text that starts on file line `first_line`; `None` if
+/// it has no request line.
+fn read_request(
+    separator_name: &str,
+    text: &str,
+    first_line: usize,
+) -> Option<Result<HttpRequest, RequestError>> {
     let start = match lead(text) {
         Lead::Request { line, .. } => line,
-        Lead::Unclosed { .. } => return Some(Err(RequestError::UnclosedPreRequest)),
+        Lead::Unclosed { at } => {
+            let line = first_line + lines_in(&text[..at]);
+            return Some(Err(RequestError::UnclosedPreRequest { line }));
+        }
         Lead::Nothing => return None,
     };
     let (above, rest) = text.split_at(start);
@@ -371,9 +439,14 @@ fn read_request(separator_name: &str, text: &str) -> Option<Result<HttpRequest, 
             }
             let headers = read_headers(&mut lines)?;
             let body = read_body(lines);
-            let response_handlers =
-                read_scripts(handlers(rest), '>', RequestError::UnclosedHandler)?;
-            let pre_request = read_scripts(above, '<', RequestError::UnclosedPreRequest)?;
+            let after = handlers(rest);
+            let after_line = first_line + lines_in(&text[..text.len() - after.len()]);
+            let response_handlers = read_scripts(after, '>', after_line, |line| {
+                RequestError::UnclosedHandler { line }
+            })?;
+            let pre_request = read_scripts(above, '<', first_line, |line| {
+                RequestError::UnclosedPreRequest { line }
+            })?;
             let save_to = read_save(handlers(rest));
             let directives = crate::directives::read(above.lines());
             let name = match separator_name {
@@ -458,15 +531,18 @@ fn read_headers<'a>(
 /// many) and `> file.js` of the part of a request from its first `>` line on, or each
 /// `< {% script %}` and `< file.js` above its request line. `>>` lines redirect the
 /// response to a file; they are not handlers, and the file keeps them as written.
+/// `text` starts on file line `first_line`; a script that never closes is the error
+/// `unclosed` makes of the line it opened on.
 fn read_scripts(
     text: &str,
     marker: char,
-    unclosed: RequestError,
+    first_line: usize,
+    unclosed: impl Fn(usize) -> RequestError,
 ) -> Result<Vec<Handler>, RequestError> {
     let doubled = [marker, marker].iter().collect::<String>();
     let mut scripts = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
+    let mut lines = text.lines().enumerate();
+    while let Some((n, line)) = lines.next() {
         let line = line.trim_start();
         let Some(rest) = line
             .strip_prefix(marker)
@@ -476,11 +552,10 @@ fn read_scripts(
         };
         let rest = rest.trim();
         match rest.strip_prefix("{%") {
-            Some(first) => scripts.push(Handler::Script(read_script(
-                first,
-                &mut lines,
-                unclosed.clone(),
-            )?)),
+            Some(first) => {
+                let script = read_script(first, (&mut lines).map(|(_, line)| line));
+                scripts.push(Handler::Script(script.ok_or(unclosed(first_line + n))?));
+            }
             None if !rest.is_empty() => scripts.push(Handler::File(rest.to_string())),
             None => {}
         }
@@ -505,22 +580,18 @@ fn read_save(text: &str) -> Option<SaveTo> {
 }
 
 /// The script from `first`, the text after `{%`, to the closing `%}`, reading more of
-/// `lines` until one holds it; `unclosed` when none does.
-fn read_script<'a>(
-    first: &'a str,
-    lines: &mut impl Iterator<Item = &'a str>,
-    unclosed: RequestError,
-) -> Result<String, RequestError> {
+/// `lines` until one holds it; `None` when none does.
+fn read_script<'a>(first: &'a str, mut lines: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut script = String::new();
     let mut line = first;
     loop {
         if let Some(end) = line.find("%}") {
             script.push_str(&line[..end]);
-            return Ok(script.trim().to_string());
+            return Some(script.trim().to_string());
         }
         script.push_str(line);
         script.push('\n');
-        line = lines.next().ok_or(unclosed.clone())?;
+        line = lines.next()?;
     }
 }
 
@@ -783,21 +854,59 @@ Content-Type: application/json
     #[test]
     fn a_pre_request_script_without_its_closing_marker_is_an_error() {
         let file = parse("< {% client.log(1)\nGET /a\n");
-        assert_eq!(file.requests(), [Err(RequestError::UnclosedPreRequest)]);
+        let unclosed = RequestError::UnclosedPreRequest { line: 1 };
+        assert_eq!(file.requests(), [Err(unclosed.clone())]);
         assert_eq!(
-            RequestError::UnclosedPreRequest.to_string(),
-            "a pre-request script '< {%' has no closing '%}'"
+            unclosed.to_string(),
+            "the pre-request script '< {%' on line 1 has no closing '%}'"
         );
+        // The line counts from the top of the file, past the blocks above.
+        let file = parse("GET /a\n\n### b\n# c\n< {% x\nGET /b\n");
+        let unclosed = RequestError::UnclosedPreRequest { line: 5 };
+        assert_eq!(file.requests()[1], Err(unclosed));
+        let file = parse("GET /a\n### b\nGET /b\n\n### c\n< {% x\n");
+        let unclosed = RequestError::UnclosedPreRequest { line: 6 };
+        assert_eq!(file.requests()[2], Err(unclosed));
+    }
+
+    #[test]
+    fn a_request_under_a_script_that_never_closes_is_not_rewritten() {
+        // Issue 172: the edit's `%}` header would close the old script, taking in the
+        // request line before it, and the request would be gone.
+        let file = parse("< {% \n");
+        let mut edit = get("/a");
+        edit.headers = vec![("A".into(), "%}".into())];
+        let unclosed = RequestError::UnclosedPreRequest { line: 1 };
+        let refused = file.with_request(0, &edit);
+        assert_eq!(refused, Err(EditRefused::UnclosedScript(unclosed.clone())));
+        let refused = refused.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "not rewritten: the pre-request script '< {%' on line 1 has no closing '%}'"
+        );
+        // The script's own error stays the cause.
+        let cause = std::error::Error::source(&refused).map(ToString::to_string);
+        assert_eq!(cause, Some(unclosed.to_string()));
+        let missing = std::error::Error::source(&EditRefused::NoSuchRequest(3));
+        assert!(missing.is_none());
+        // Other unreadable requests are rewritten into readable ones, as before.
+        let trace = parse("TRACE /a\n");
+        let edited = trace.with_request(0, &edit).unwrap();
+        assert_eq!(edited.requests(), [Ok(edit)]);
     }
 
     #[test]
     fn a_handler_without_its_closing_marker_is_an_error() {
         let file = parse("GET /a\n\n> {% client.log(1)\n");
-        assert_eq!(file.requests(), [Err(RequestError::UnclosedHandler)]);
+        let unclosed = RequestError::UnclosedHandler { line: 3 };
+        assert_eq!(file.requests(), [Err(unclosed.clone())]);
         assert_eq!(
-            RequestError::UnclosedHandler.to_string(),
-            "a response handler '> {%' has no closing '%}'"
+            unclosed.to_string(),
+            "the response handler '> {%' on line 3 has no closing '%}'"
         );
+        let file = parse("@v = 1\n### a\nGET /a\n\n> {% ok %}\n> {% x\n");
+        let unclosed = RequestError::UnclosedHandler { line: 6 };
+        assert_eq!(file.requests(), [Err(unclosed)]);
     }
 
     #[test]
@@ -817,7 +926,12 @@ Content-Type: application/json
             out,
             "@host = x\n# top request\nGET /zero\n\n### One\n// keep me\nGET /uno\n\n> {% handler %}\n### Two\nGET /two\n"
         );
-        assert!(file.with_request(3, &edited).is_none());
+        let refused = file.with_request(3, &edited);
+        assert_eq!(refused, Err(EditRefused::NoSuchRequest(3)));
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the file has no request 4"
+        );
     }
 
     #[test]
@@ -1008,6 +1122,19 @@ GET /2
         assert_eq!(in_place_of(src), vars(&[("a", "1"), ("b", "2")]));
     }
 
+    /// `requests` with the lines their errors name set aside: an edit or a removal above
+    /// moves them.
+    fn lineless(
+        requests: Vec<Result<HttpRequest, RequestError>>,
+    ) -> Vec<Result<HttpRequest, RequestError>> {
+        let lineless = |error| match error {
+            RequestError::UnclosedHandler { .. } => RequestError::UnclosedHandler { line: 0 },
+            RequestError::UnclosedPreRequest { .. } => RequestError::UnclosedPreRequest { line: 0 },
+            other => other,
+        };
+        requests.into_iter().map(|r| r.map_err(lineless)).collect()
+    }
+
     proptest! {
         /// Adding a request leaves the file's in-place variables as they were.
         #[test]
@@ -1046,10 +1173,12 @@ GET /2
                 .map(|(_, r)| r)
                 .collect();
 
-            prop_assert_eq!(file.without_request(i).unwrap().requests(), expected);
+            let after = file.without_request(i).unwrap().requests();
+            prop_assert_eq!(lineless(after), lineless(expected));
         }
 
-        /// Editing request `i` changes only request `i`.
+        /// Editing request `i` changes only request `i`, though an error further down may
+        /// name another line.
         #[test]
         fn editing_a_request_leaves_the_others_as_they_were(
             src in file_text(),
@@ -1061,31 +1190,47 @@ GET /2
             prop_assume!(!before.is_empty());
             let i = pick.index(before.len());
 
-            let after = file.with_request(i, &r).unwrap().requests();
+            let after = match file.with_request(i, &r) {
+                Ok(edited) => edited.requests(),
+                Err(refused) => {
+                    // Only a request under a script that never closes is refused.
+                    let unclosed = matches!(before[i], Err(RequestError::UnclosedPreRequest { .. }));
+                    prop_assert!(unclosed, "{refused:?}");
+                    let error = before[i].clone().unwrap_err();
+                    prop_assert_eq!(refused, EditRefused::UnclosedScript(error));
+                    return Ok(());
+                }
+            };
 
             prop_assert_eq!(after.len(), before.len());
             for (j, (a, b)) in after.iter().zip(&before).enumerate() {
                 if j == i {
-                    // The edit keeps the old script and `# @` text, so its scripts (or an
-                    // unclosed one's error) and directives stay; the rest reads back as
-                    // written.
+                    // The edit keeps the old script, `# @` and `>>` text, so its scripts (or
+                    // an unclosed one's error), directives and saving stay; the rest reads
+                    // back as written.
                     match a {
-                        Ok(a) => prop_assert_eq!(
-                            HttpRequest {
-                                response_handlers: vec![],
-                                pre_request: vec![],
-                                directives: Default::default(),
-                                ..a.clone()
-                            },
-                            r.clone()
-                        ),
-                        Err(e) => prop_assert!(matches!(
-                            e,
-                            RequestError::UnclosedHandler | RequestError::UnclosedPreRequest
-                        )),
+                        Ok(a) => {
+                            prop_assert_eq!(
+                                HttpRequest {
+                                    response_handlers: vec![],
+                                    pre_request: vec![],
+                                    directives: Default::default(),
+                                    save_to: None,
+                                    ..a.clone()
+                                },
+                                r.clone()
+                            );
+                            if let Ok(b) = b {
+                                prop_assert_eq!(&a.save_to, &b.save_to);
+                            }
+                        }
+                        Err(e) => {
+                            let handler = matches!(e, RequestError::UnclosedHandler { .. });
+                            prop_assert!(handler, "{e:?}");
+                        }
                     }
                 } else {
-                    prop_assert_eq!(a, b);
+                    prop_assert_eq!(lineless(vec![a.clone()]), lineless(vec![b.clone()]));
                 }
             }
         }
