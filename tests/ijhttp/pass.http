@@ -201,22 +201,19 @@ GET http://{{host}}/stream/streamjson
 GET http://{{host}}/me?streamjson={{streamjson}}
 
 ### whole bodies
-# JSON lines and JSON sent in pieces are read whole, as any other body.
+# JSON sent in pieces is read whole, as any other body: ijhttp would wait on a
+# stream until a handler unsubscribed. (ijhttp also gives a whole body an
+# onEachLine of its own, which reqtuitui doesn't, so its type isn't compared.)
 GET http://{{host}}/stream/json
 
 > {%
-    client.global.set("whole", response.body.a + "," + typeof response.body.onEachLine);
+    client.global.set("whole", response.body.a);
 %}
 
 ### whole bodies seen
 GET http://{{host}}/me?whole={{whole}}
 
 ### json lines
+# Read whole too, so the run goes on to the next request. Its body isn't
+# compared: ijhttp's handler can't read it.
 GET http://{{host}}/stream/jsonl
-
-> {%
-    client.global.set("jsonl", typeof response.body.onEachLine);
-%}
-
-### json lines seen
-GET http://{{host}}/me?jsonl={{jsonl}}
