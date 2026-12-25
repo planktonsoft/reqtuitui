@@ -2441,14 +2441,31 @@ fn socket_news(app: &mut App, id: String, serial: u64, happened: Happened) -> Ve
     if app.active_request_id.as_ref() == Some(&id) {
         app.message_line = None;
     }
-    let effects = match &session.response() {
-        Some(response) => request_completed(app, id, Ok(response.clone())),
-        None => request_completed(app, id, Err(ending.to_string())),
-    };
+    let effects = request_completed(app, id.clone(), socket_result(&session, ending));
     if matches!(ending, Ending::ByYou | Ending::ByServer { .. }) {
-        set_status(app, format!("🔌 WebSocket {ending}."));
+        let closed = format!("🔌 WebSocket {ending}.");
+        set_status(app, about_request(app, &id, closed));
     }
     effects
+}
+
+/// What a socket that ended came to: its conversation, or why it failed, said once
+/// (the status line already puts "Request failed:" before it).
+fn socket_result(session: &Session, ending: &Ending) -> Result<ApiResponse, String> {
+    match (session.response(), ending) {
+        (Some(response), _) => Ok(response),
+        (None, Ending::Failed(why)) => Err(why.clone()),
+        (None, _) => Err(ending.to_string()),
+    }
+}
+
+/// News about a request, named when another request is selected, so it can be told apart.
+fn about_request(app: &App, id: &str, news: String) -> String {
+    let other = app.active_request_id.as_deref() != Some(id);
+    match history::find(&app.root_collection, id) {
+        Some((_, request)) if other => format!("'{}': {news}", request.name),
+        _ => news,
+    }
 }
 
 /// The selected request's socket, while it is open or opening.
@@ -5995,10 +6012,29 @@ mod tests {
         assert!(app.active_response.is_none());
         let failed = Ending::Failed("connection refused".into());
         news(&mut app, serial, Happened::Ended(failed));
-        assert!(
-            status(&app).contains("connection refused"),
-            "{}",
-            status(&app)
+        assert_eq!(status(&app), "❌ Request failed: connection refused");
+    }
+
+    #[test]
+    fn a_socket_that_closes_while_another_request_is_selected_names_its_request() {
+        let mut app = websocket_app();
+        let serial = open_r1(&mut app);
+        news(&mut app, serial, opened());
+        let name = tree_request(&app, "r1").name;
+        app.active_request_id = Some("elsewhere".into());
+        news(&mut app, serial, Happened::Ended(Ending::ByYou));
+        assert_eq!(
+            status(&app),
+            format!("'{name}': 🔌 WebSocket closed by you.")
+        );
+    }
+
+    #[test]
+    fn a_socket_closed_before_its_handshake_says_how() {
+        let session = Session::new(1);
+        assert_eq!(
+            socket_result(&session, &Ending::ByYou),
+            Err("closed by you".to_string())
         );
     }
 
