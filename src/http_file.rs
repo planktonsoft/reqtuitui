@@ -1192,19 +1192,25 @@ GET /2
             prop_assert_eq!(after.len(), before.len());
             for (j, (a, b)) in after.iter().zip(&before).enumerate() {
                 if j == i {
-                    // The edit keeps the old script and `# @` text, so its scripts (or an
-                    // unclosed one's error) and directives stay; the rest reads back as
-                    // written.
+                    // The edit keeps the old script, `# @` and `>>` text, so its scripts (or
+                    // an unclosed one's error), directives and saving stay; the rest reads
+                    // back as written.
                     match a {
-                        Ok(a) => prop_assert_eq!(
-                            HttpRequest {
-                                response_handlers: vec![],
-                                pre_request: vec![],
-                                directives: Default::default(),
-                                ..a.clone()
-                            },
-                            r.clone()
-                        ),
+                        Ok(a) => {
+                            prop_assert_eq!(
+                                HttpRequest {
+                                    response_handlers: vec![],
+                                    pre_request: vec![],
+                                    directives: Default::default(),
+                                    save_to: None,
+                                    ..a.clone()
+                                },
+                                r.clone()
+                            );
+                            if let Ok(b) = b {
+                                prop_assert_eq!(&a.save_to, &b.save_to);
+                            }
+                        }
                         Err(e) => {
                             let handler = matches!(e, RequestError::UnclosedHandler { .. });
                             prop_assert!(handler, "{e:?}");
