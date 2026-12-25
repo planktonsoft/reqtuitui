@@ -514,7 +514,7 @@ pub const BINDINGS: &[Binding] = &[
         C::Response,
         &[ch('x')],
         A::CloseSocket,
-        "Close the open WebSocket",
+        "Close the open WebSocket, or stop the stream being read",
     ),
     row(C::Response, &[ch('?')], A::ToggleHelp, "These keys"),
     row(C::Response, &[ESC], A::BackToSidebar, "Back to the sidebar"),

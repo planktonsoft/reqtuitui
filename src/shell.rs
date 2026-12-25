@@ -33,6 +33,7 @@ use crate::cookies::{CookieJar, unix_now};
 use crate::curl_export;
 use crate::dynamic;
 use crate::engine::HttpManager;
+use crate::engine::{Streamed, Tap};
 use crate::env_file::{self, EnvFiles};
 use crate::errors;
 use crate::handler::{self, HandlerOutcome};
@@ -48,6 +49,7 @@ use crate::mouse::{Gesture, Mouse};
 use crate::prerequest;
 use crate::save_response;
 use crate::storage::{StorageError, StorageManager};
+use crate::stream;
 use crate::ui;
 use crate::workspace::{self, LoadError, Snapshot};
 use crate::workspace_dir::{self, SaveError, Workspace, WorkspaceIoError};
@@ -430,7 +432,9 @@ fn write_file(path: &Path, bytes: &[u8], replace: bool) -> Result<Output, String
 /// with a snapshot of the cookie jar.
 fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
     match io {
-        Io::SendRequest(req, env) => WorkMessage::RunRequest(req, env, app.cookie_jar.clone()),
+        Io::SendRequest(req, env) => {
+            WorkMessage::RunRequest(req, env, app.cookie_jar.clone(), app.globals.clone())
+        }
         Io::RunHandlers {
             id,
             handlers,
@@ -451,6 +455,13 @@ fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
             seen,
             globals,
         },
+        other => live_message(other),
+    }
+}
+
+/// The message that hands `io`, an effect on an open socket or a stream, to the worker.
+fn live_message(io: Io) -> WorkMessage {
+    match io {
         Io::OpenSocket {
             serial,
             request,
@@ -469,6 +480,7 @@ fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
             serial,
             command,
         },
+        Io::StopStream { id, serial } => WorkMessage::StopStream { id, serial },
         other => unreachable!("not a worker effect: {other:?}"),
     }
 }
@@ -490,6 +502,7 @@ impl Shell<'_> {
             Io::SendRequest(..)
             | Io::OpenSocket { .. }
             | Io::SocketCommand { .. }
+            | Io::StopStream { .. }
             | Io::RunHandlers { .. }
             | Io::RunPreRequest { .. } => self.work_io(app, io).await,
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
@@ -833,15 +846,15 @@ pub type Execution = Pin<Box<dyn Future<Output = Result<ApiResponse, String>> + 
 /// Runs requests with `http`, for [`run_worker`].
 pub fn http_executor(
     http: Arc<HttpManager>,
-) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + Sync + 'static
+) -> impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Clone + Send + Sync + 'static
 {
-    move |req, env, jar| {
+    move |req, env, jar, tap| {
         let http = Arc::clone(&http);
         Box::pin(async move {
             // Drawn here, as each request goes out, so a load's every send and a run's
             // every request get values of their own.
             let (req, env) = dynamic::for_send(req, env, &mut dynamic::Live::now())?;
-            http.execute(req, env.as_ref(), &jar)
+            http.execute_tapped(req, env.as_ref(), &jar, tap)
                 .await
                 .map_err(|e| errors::chain(&e))
         })
@@ -890,7 +903,7 @@ pub async fn run_worker<F, O>(
     execute: F,
     open: O,
 ) where
-    F: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static,
+    F: Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Clone + Send + 'static,
     O: Fn(
             ApiRequest,
             Option<Environment>,
@@ -901,11 +914,16 @@ pub async fn run_worker<F, O>(
         + Send
         + 'static,
 {
-    let mut sockets = Sockets::default();
+    let (mut sockets, mut streams) = (Sockets::default(), Streams::default());
     while let Some(message) = requests.recv().await {
         let ui_gone = match message {
-            WorkMessage::RunRequest(req, env, jar) => {
-                run_request(&results, execute.clone(), *req, env, jar).await
+            WorkMessage::RunRequest(req, env, jar, globals) => {
+                let tap = streams.tap(&results, &req, globals);
+                run_request(&results, execute.clone(), *req, env, jar, tap).await
+            }
+            WorkMessage::StopStream { id, serial } => {
+                streams.stop(&id, serial);
+                false
             }
             WorkMessage::OpenSocket {
                 serial,
@@ -937,17 +955,18 @@ pub async fn run_worker<F, O>(
     }
 }
 
-/// Reports request `req` started, then runs it with `execute` on a task of its own and
-/// reports its result; true if the UI is gone.
+/// Reports request `req` started, then runs it with `execute` on a task of its own, its
+/// stream read as `tap` says, and reports its result; true if the UI is gone.
 async fn run_request<F>(
     results: &mpsc::Sender<UiMessage>,
     execute: F,
     req: ApiRequest,
     env: Option<Environment>,
     jar: CookieJar,
+    tap: Tap,
 ) -> bool
 where
-    F: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Send + 'static,
+    F: Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Send + 'static,
 {
     let id = req.id.clone();
     if results
@@ -959,7 +978,7 @@ where
     }
     let results = results.clone();
     tokio::spawn(async move {
-        let result = execute(req, env, jar).await;
+        let result = execute(req, env, jar, tap).await;
         // Err means the UI is gone (see above); this task ends either way.
         results
             .send(UiMessage::RequestCompleted(id, result))
@@ -997,6 +1016,63 @@ fn spawn_scripts(results: &mpsc::Sender<UiMessage>, message: WorkMessage) {
             });
         }
         _ => unreachable!("only scripts are spawned here"),
+    }
+}
+
+/// How to stop each request's latest send's stream, with the number of that send.
+#[derive(Default)]
+struct Streams {
+    sent: u64,
+    stops: HashMap<String, (u64, mpsc::UnboundedSender<stream::Ending>)>,
+}
+
+impl Streams {
+    /// The tap for a new send of `req`: a stream it answers with is read until it ends,
+    /// you stop it, or its handlers, watching from `globals`, are done with it; its news
+    /// goes to the UI as it comes.
+    fn tap(
+        &mut self,
+        results: &mpsc::Sender<UiMessage>,
+        req: &ApiRequest,
+        globals: std::collections::BTreeMap<String, String>,
+    ) -> Tap {
+        self.sent += 1;
+        let serial = self.sent;
+        let (stop, stopped) = mpsc::unbounded_channel();
+        self.stops.insert(req.id.clone(), (serial, stop.clone()));
+        let (news, mut heard) = mpsc::unbounded_channel();
+        let (results, id) = (results.clone(), req.id.clone());
+        let handlers = req.response_handlers.clone();
+        tokio::spawn(async move {
+            // Started with the first news, as most responses don't stream.
+            let mut feed = None;
+            while let Some(streamed) = heard.recv().await {
+                let feed =
+                    feed.get_or_insert_with(|| watching(&handlers, globals.clone(), stop.clone()));
+                // Err: the handlers are done watching, which the reading hears of.
+                feed.send(Streamed::clone(&streamed)).ok();
+                let news = UiMessage::Stream {
+                    id: id.clone(),
+                    serial,
+                    streamed,
+                };
+                // Err: the UI is gone; the reading ends with the app.
+                results.send(news).await.ok();
+            }
+        });
+        Tap {
+            limit: None,
+            news: Some(news),
+            stop: Some(stopped),
+        }
+    }
+
+    /// Stops request `id`'s stream if it is still its send `serial`. A stream that has
+    /// ended is done with, so a stop it can't take is dropped.
+    fn stop(&self, id: &str, serial: u64) {
+        if let Some((_, stop)) = self.stops.get(id).filter(|(sent, _)| *sent == serial) {
+            stop.send(stream::Ending::Stopped).ok();
+        }
     }
 }
 
@@ -1201,6 +1277,65 @@ pub async fn run_handlers(
     }
 }
 
+/// A tap that reads a stream for at most `limit` and ends it once `handlers`, run from
+/// `globals` as they will be once it has ended, are done with it: every one that
+/// subscribed with `onEachLine` has unsubscribed.
+pub fn watched(
+    handlers: &[crate::models::Handler],
+    globals: std::collections::BTreeMap<String, String>,
+    limit: Option<Duration>,
+) -> Tap {
+    let (stop, stopped) = mpsc::unbounded_channel();
+    Tap {
+        limit,
+        news: Some(watching(handlers, globals, stop)),
+        stop: Some(stopped),
+    }
+}
+
+/// Where to send a stream's news for `handlers`, run from `globals`, to watch it: once
+/// they are done with it they send on `stop`. They watch on a thread of their own, as the
+/// engine is synchronous; what they do there is thrown away.
+fn watching(
+    handlers: &[crate::models::Handler],
+    globals: std::collections::BTreeMap<String, String>,
+    stop: mpsc::UnboundedSender<stream::Ending>,
+) -> mpsc::UnboundedSender<Streamed> {
+    // A file that can't be read watches nothing here; running the handlers afterwards
+    // reports it.
+    let scripts: Vec<String> = (handlers.iter())
+        .filter_map(|handler| match handler {
+            crate::models::Handler::Script(script) => Some(script.clone()),
+            crate::models::Handler::File(path) => read_script_file(path).ok(),
+        })
+        .collect();
+    let (news, heard) = mpsc::unbounded_channel();
+    tokio::task::spawn_blocking(move || watch(&scripts, &globals, heard, &stop));
+    news
+}
+
+/// Feeds what `heard` hears to `scripts`, sending on `stop` once they are done with it.
+fn watch(
+    scripts: &[String],
+    globals: &std::collections::BTreeMap<String, String>,
+    mut heard: mpsc::UnboundedReceiver<Streamed>,
+    stop: &mpsc::UnboundedSender<stream::Ending>,
+) {
+    let Some(Streamed::Began(head)) = heard.blocking_recv() else {
+        return;
+    };
+    let Some(mut watch) = handler::LineWatch::start(scripts, &head, globals) else {
+        return;
+    };
+    while let Some(Streamed::Line(line)) = heard.blocking_recv() {
+        if !watch.line(&line.text) {
+            // The reading may have ended meanwhile, and nobody is left to stop.
+            stop.send(stream::Ending::Unsubscribed).ok();
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,6 +1452,7 @@ mod tests {
 
     fn response(body: &str) -> ApiResponse {
         ApiResponse {
+            stream: None,
             messages: None,
             status_code: 200,
             headers: Vec::new(),
@@ -1913,7 +2049,7 @@ mod tests {
         );
         // `try_recv`, not `recv`: `perform` has returned, so the request is already queued,
         // and a send that never happened fails here instead of waiting forever.
-        let Ok(WorkMessage::RunRequest(sent, _, jar)) = requests.try_recv() else {
+        let Ok(WorkMessage::RunRequest(sent, _, jar, _)) = requests.try_recv() else {
             panic!("request not sent");
         };
         assert_eq!(sent.id, "s1");
@@ -1944,7 +2080,7 @@ mod tests {
             shell.perform(&app, send(&dev)).await.unwrap(),
             Ok(Output::Nothing)
         );
-        let Ok(WorkMessage::RunRequest(sent, _, _)) = requests.try_recv() else {
+        let Ok(WorkMessage::RunRequest(sent, _, _, _)) = requests.try_recv() else {
             panic!("request not sent");
         };
         assert_eq!(sent.id, "s2");
@@ -2684,7 +2820,7 @@ mod tests {
         assert_eq!(e.source().unwrap().to_string(), "not a tty");
     }
 
-    fn echo(req: ApiRequest, _env: Option<Environment>, _jar: CookieJar) -> Execution {
+    fn echo(req: ApiRequest, _env: Option<Environment>, _jar: CookieJar, _tap: Tap) -> Execution {
         Box::pin(async move {
             if req.url.contains("fail") {
                 Err("refused".to_string())
@@ -2696,6 +2832,79 @@ mod tests {
 
     /// A socket that answers each message with itself and ends when told to close, or as
     /// closed by the server when its commands are dropped; one to a `fail` URL never opens.
+    #[tokio::test]
+    async fn a_stop_reaches_only_the_send_it_was_for() {
+        let (results, _ui) = mpsc::channel(8);
+        let mut streams = Streams::default();
+        let request = sample_request("s");
+        let _first = streams.tap(&results, &request, BTreeMap::new());
+        let mut second = streams.tap(&results, &request, BTreeMap::new());
+        let mut stop = second.stop.take().unwrap();
+        streams.stop("s", 1);
+        assert!(stop.try_recv().is_err(), "the first send's stop");
+        streams.stop("s", 2);
+        assert_eq!(stop.try_recv(), Ok(stream::Ending::Stopped));
+    }
+
+    #[tokio::test]
+    async fn the_worker_passes_a_streams_news_on_and_stops_it_when_asked() {
+        let pieces = &["data: 1\n", "data: 2\n"];
+        let endless = Duration::from_secs(30);
+        let url = crate::test_support::trickling("text/event-stream", pieces, endless).await;
+        let (to_worker, requests) = mpsc::channel(8);
+        let (results, mut from_worker) = mpsc::channel(64);
+        let execute = http_executor(Arc::new(HttpManager::new().unwrap()));
+        let worker = tokio::spawn(run_worker(requests, results, execute, parrot));
+        let mut request = sample_request("s");
+        request.url = url;
+        request.response_handlers = vec![crate::models::Handler::Script(
+            "response.body.onEachLine(() => {});".into(),
+        )];
+        let send = WorkMessage::RunRequest(
+            Box::new(request),
+            None,
+            CookieJar::default(),
+            Default::default(),
+        );
+        to_worker.send(send).await.unwrap();
+        let mut lines = vec![];
+        let completed = crate::test_support::within(async {
+            while let Some(message) = from_worker.recv().await {
+                match message {
+                    UiMessage::Stream {
+                        id,
+                        serial,
+                        streamed: Streamed::Line(line),
+                    } => {
+                        lines.push(line.text);
+                        if lines.len() == 2 {
+                            // A send that isn't the latest is not stopped.
+                            let stale = WorkMessage::StopStream {
+                                id: id.clone(),
+                                serial: serial + 1,
+                            };
+                            to_worker.send(stale).await.unwrap();
+                            to_worker
+                                .send(WorkMessage::StopStream { id, serial })
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    UiMessage::RequestCompleted(_, result) => return result,
+                    _ => {}
+                }
+            }
+            panic!("the worker stopped first");
+        })
+        .await
+        .unwrap();
+        assert_eq!(lines, ["data: 1", "data: 2"]);
+        let record = completed.stream.unwrap();
+        assert_eq!(record.ending, stream::Ending::Stopped);
+        drop(to_worker);
+        worker.await.unwrap();
+    }
+
     fn parrot(
         req: ApiRequest,
         _env: Option<Environment>,
@@ -2809,6 +3018,7 @@ mod tests {
                     Box::new(req),
                     None,
                     CookieJar::default(),
+                    Default::default(),
                 ))
                 .await
                 .unwrap();
@@ -2827,7 +3037,8 @@ mod tests {
                 UiMessage::HandlersRan(..)
                 | UiMessage::PreRequestRan(..)
                 | UiMessage::Agent(_)
-                | UiMessage::Socket { .. } => panic!("only requests were sent"),
+                | UiMessage::Socket { .. }
+                | UiMessage::Stream { .. } => panic!("only requests were sent"),
             }
         }
         assert_eq!(started, ["a", "b"]);
@@ -2976,6 +3187,7 @@ mod tests {
                 Box::new(sample_request("a")),
                 None,
                 CookieJar::default(),
+                Default::default(),
             ))
             .await
             .unwrap();
@@ -2992,6 +3204,10 @@ mod tests {
         let execute = http_executor(Arc::new(HttpManager::new().unwrap()));
         let mut req = sample_request("x");
         req.url = "http://127.0.0.1:1/".into(); // nothing listens on port 1
-        assert!(execute(req, None, CookieJar::default()).await.is_err());
+        assert!(
+            execute(req, None, CookieJar::default(), Tap::default())
+                .await
+                .is_err()
+        );
     }
 }

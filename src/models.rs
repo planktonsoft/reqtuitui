@@ -174,6 +174,10 @@ pub struct ApiResponse {
     /// `body` is what it says. A WebSocket response's `body` is the conversation as text.
     #[serde(default)]
     pub messages: Option<Vec<crate::websocket::Message>>,
+    /// A streamed response's lines and how its reading ended; none for any other. Its
+    /// `body` is every line received, as text.
+    #[serde(default)]
+    pub stream: Option<crate::stream::Record>,
 }
 
 impl ApiResponse {

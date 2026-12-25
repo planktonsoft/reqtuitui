@@ -212,6 +212,7 @@ mod tests {
 
     fn login() -> ApiResponse {
         ApiResponse {
+            stream: None,
             messages: None,
             status_code: 200,
             headers: vec![("X-Token".into(), "h-1".into())],

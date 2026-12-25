@@ -91,6 +91,12 @@ pub enum Io {
         serial: u64,
         command: Command,
     },
+    /// Have the network worker stop reading request `id`'s stream (send `serial`); fatal
+    /// on failure, as for a send.
+    StopStream {
+        id: String,
+        serial: u64,
+    },
     /// Have the network worker run `pending`'s pre-request scripts, which see it as
     /// `seen`, from `globals`; failing to hand them over is fatal, as for a send.
     RunPreRequest {
@@ -2403,6 +2409,15 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
             serial,
             happened,
         } => socket_news(app, id, serial, happened),
+        UiMessage::Stream {
+            id,
+            serial,
+            streamed,
+        } => {
+            let reading = crate::live_stream::heard(app.streams.remove(&id), serial, streamed);
+            app.streams.extend(reading.map(|reading| (id, reading)));
+            vec![]
+        }
     }
 }
 
@@ -2486,9 +2501,19 @@ fn open_message_line(app: &mut App) -> Vec<Effect> {
     vec![]
 }
 
-/// Asks the selected request's socket to close.
+/// Stops the selected request's stream while it is read, else asks its socket to close.
 fn close_socket(app: &mut App) -> Vec<Effect> {
-    socket_command(app, Command::Close)
+    let id = app.active_request_id.clone();
+    match id.and_then(|id| Some(id.clone()).zip(app.streams.get(&id))) {
+        Some((id, reading)) => {
+            let io = Io::StopStream {
+                id,
+                serial: reading.serial,
+            };
+            vec![Effect::new(io, Then::Nothing)]
+        }
+        None => socket_command(app, Command::Close),
+    }
 }
 
 /// Sends the typed message on the selected request's socket, clearing the line for the
@@ -2672,6 +2697,8 @@ fn request_completed(
     result: Result<ApiResponse, String>,
 ) -> Vec<Effect> {
     app.loading_requests.remove(&id);
+    // A stream read to its end is the response now, shown as any other.
+    app.streams.remove(&id);
     show_pre_request_logs(app, &id);
     let save = app.pending_saves.remove(&id);
     let answered = result
@@ -3075,6 +3102,7 @@ mod tests {
     /// A response from `http://localhost/` with `set_cookies` as its `Set-Cookie` headers.
     fn response(body: &str, set_cookies: &[&str]) -> ApiResponse {
         ApiResponse {
+            stream: None,
             messages: None,
             status_code: 200,
             headers: set_cookies
@@ -5892,6 +5920,48 @@ mod tests {
         app.url_input = tui_input::Input::default().with_value("ws://h/chat".into());
         app.body_input = tui_textarea::TextArea::from(["===", "hi"]);
         app
+    }
+
+    fn stream_news(app: &mut App, serial: u64, streamed: crate::engine::Streamed) {
+        let message = UiMessage::Stream {
+            id: "r1".into(),
+            serial,
+            streamed,
+        };
+        assert!(on_ui_message(app, message).is_empty());
+    }
+
+    #[test]
+    fn a_stream_is_shown_as_it_comes_x_stops_it_and_its_response_replaces_it() {
+        use crate::engine::Streamed;
+        let mut app = app();
+        app.active_request_id = Some("r1".into());
+        let line = |text: &str| {
+            Streamed::Line(crate::stream::Line {
+                text: text.into(),
+                elapsed_ms: 5,
+            })
+        };
+        stream_news(&mut app, 3, Streamed::Began(Box::new(response("", &[]))));
+        stream_news(&mut app, 3, line("data: 1"));
+        stream_news(&mut app, 2, line("late"));
+        assert_eq!(app.streams["r1"].lines.len(), 1);
+
+        app.focus = Focus::Response;
+        let effect = only(step(&mut app, ch('x')));
+        let Io::StopStream { id, serial } = effect.io else {
+            panic!("expected StopStream, got {:?}", effect.io);
+        };
+        assert_eq!((id.as_str(), serial), ("r1", 3));
+
+        on_ui_message(
+            &mut app,
+            UiMessage::RequestCompleted("r1".into(), Ok(response("data: 1\n", &[]))),
+        );
+        assert!(app.streams.is_empty(), "the response is shown now");
+        // With no stream left, `x` is the socket's key again.
+        assert!(step(&mut app, ch('x')).is_empty());
+        assert_eq!(status(&app), NO_SOCKET);
     }
 
     /// Sends r1 with F5 and returns the socket's serial.

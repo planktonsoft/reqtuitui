@@ -260,9 +260,10 @@ mod tests {
                 let window = Window {
                     ui,
                     root: dir.0.join("http"),
-                    execute: |req: crate::models::ApiRequest, _env, _jar| -> Execution {
+                    execute: |req: crate::models::ApiRequest, _env, _jar, _tap| -> Execution {
                         Box::pin(async move {
                             Ok(ApiResponse {
+                                stream: None,
                                 messages: None,
                                 status_code: 204,
                                 headers: vec![],

@@ -161,6 +161,7 @@ mod tests {
 
     fn entry(body: &str) -> HistoryEntry {
         let response = ApiResponse {
+            stream: None,
             messages: None,
             status_code: 200,
             headers: vec![("a".into(), "b".into())],

@@ -308,6 +308,9 @@ pub fn json(run: &RequestRun, asked: bool) -> String {
             "graphql_errors": answer.graphql_errors,
             // And this one: a WebSocket request's conversation (`null` for HTTP).
             "messages": answer.messages,
+            // And this one: a streamed response's lines and how its reading ended
+            // (`null` for any other).
+            "stream": answer.stream,
         });
         if let (Value::Object(object), Value::Object(response)) = (&mut object, response) {
             object.extend(response);
@@ -472,6 +475,7 @@ NOPE
             outcome: Outcome::Answered(Box::new(Answer {
                 saved: None,
                 messages: None,
+                stream: None,
                 target: "POST http://h/login".into(),
                 status: 201,
                 duration_ms: 7,
@@ -588,6 +592,7 @@ content-type: application/json
                 "directive_notes": ["directive not used: # @what"],
                 "graphql_errors": ["no user"],
                 "messages": null,
+                "stream": null,
             })
         );
         let mut talked = answered(vec![]);

@@ -13,6 +13,7 @@ use crate::cookies::{CookieJar, unix_now};
 use crate::directives;
 use crate::dynamic;
 use crate::engine::HttpManager;
+use crate::engine::Tap;
 use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors::{self, file_error};
 use crate::handler;
@@ -61,7 +62,7 @@ async fn start(options: Options) -> Result<u8, Box<dyn Error>> {
 /// to `out`: 0 if all passed, else 1.
 pub(crate) async fn run_with(
     options: &Options,
-    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
     out: &mut impl Write,
 ) -> Result<u8, Box<dyn Error>> {
     let files = read_files(&options.paths)?;
@@ -282,7 +283,7 @@ fn unknown_env(name: &str, dir: &Path, envs: &[Environment]) -> String {
 async fn run_files(
     files: &[(String, String)],
     env: Option<&Environment>,
-    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
     out: &mut impl Write,
 ) -> io::Result<Vec<RequestRun>> {
     let mut state = State::default();
@@ -353,7 +354,7 @@ impl State {
         &mut self,
         file: File<'_>,
         chosen: &[usize],
-        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
         done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
     ) -> io::Result<Vec<RequestRun>> {
         let mut responses = HashMap::new();
@@ -369,7 +370,7 @@ impl State {
         file: File<'_>,
         before: &[usize],
         target: usize,
-        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
     ) -> io::Result<(Vec<RequestRun>, Result<Refill, String>)> {
         let mut responses = HashMap::new();
         let runs = self
@@ -396,7 +397,7 @@ impl State {
         file: &File<'_>,
         chosen: &[usize],
         responses: &mut HashMap<String, ApiResponse>,
-        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
         done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
     ) -> io::Result<Vec<RequestRun>> {
         let readable = readable(file);
@@ -430,7 +431,7 @@ impl State {
         &mut self,
         request: ApiRequest,
         sent: Sent<'_>,
-        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
     ) -> Outcome {
         // The URL as written in the file: filled in, it can hold a token from the
         // environment or a capture, and CI logs are often public.
@@ -462,7 +463,7 @@ impl State {
         &mut self,
         request: ApiRequest,
         env: Option<&Environment>,
-        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
         responses: &mut HashMap<String, ApiResponse>,
         logs: Vec<String>,
     ) -> Result<Answer, String> {
@@ -477,7 +478,9 @@ impl State {
             .as_ref()
             .map(|save| save_to::filled(save, env, &mut dynamic::Live::now()))
             .transpose()?;
-        let response = execute(request, env.cloned(), self.jar.clone()).await?;
+        let limit = crate::stream::limit(request.directives.timeout);
+        let tap = shell::watched(&handlers, self.globals.clone(), Some(limit));
+        let response = execute(request, env.cloned(), self.jar.clone(), tap).await?;
         let cookie_notes = match use_jar {
             true => self.store_cookies(&response),
             false => vec![],
@@ -498,6 +501,7 @@ impl State {
             handlers: handler::after_logs(logs, handlers),
             saved: save_to.map(|save| shell::save_response(&save, response.bytes())),
             messages: response.messages.clone(),
+            stream: response.stream.clone(),
         };
         responses.insert(id, response);
         Ok(answer)
@@ -611,7 +615,9 @@ fn write_report(file: &Path, text: &str) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use crate::errors::chain as errors_chain;
-    use std::sync::Mutex;
+    use crate::test_support::within;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// A directory under the system temp dir, deleted when dropped.
     struct TempDir(PathBuf);
@@ -641,8 +647,8 @@ mod tests {
     type Sent = Arc<Mutex<Vec<(String, usize)>>>;
 
     /// Answers every request with a JSON token and a cookie, except URLs holding "fail".
-    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution {
-        move |req, _env, jar| {
+    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution {
+        move |req, _env, jar, _tap| {
             sent.lock()
                 .unwrap()
                 .push((crate::sent_url::unmarked(&req.url), jar.cookies().len()));
@@ -651,6 +657,7 @@ mod tests {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    stream: None,
                     messages: None,
                     status_code: 200,
                     headers: vec![
@@ -665,6 +672,36 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_once_its_handler_unsubscribes_and_its_line_tests_count() {
+        let pieces = &["{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n", "{\"n\":4}\n"];
+        let endless = Duration::from_secs(30);
+        let url = crate::test_support::trickling("application/x-ndjson", pieces, endless).await;
+        let text = format!(
+            "GET {url}\n\n> {{%\nresponse.body.onEachLine((line, unsubscribe) => {{\n\
+             client.test(`line ${{line.n}}`, () => client.assert(line.n !== 2, 'two'));\n\
+             if (line.n === 3) unsubscribe();\n}});\n%}}\n"
+        );
+        let execute = shell::http_executor(Arc::new(crate::engine::HttpManager::new().unwrap()));
+        let files = [("api.http".to_string(), text)];
+        let started = std::time::Instant::now();
+        let runs = within(run_files(&files, None, &execute, &mut vec![]))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let Outcome::Answered(answer) = &runs[0].outcome else {
+            panic!("{:?}", runs[0]);
+        };
+        let tests = &answer.handlers.as_ref().unwrap().tests;
+        let names: Vec<(&str, bool)> = (tests.iter())
+            .map(|test| (test.name.as_str(), test.passed))
+            .collect();
+        assert_eq!(
+            names,
+            [("line 1", true), ("line 2", false), ("line 3", true)]
+        );
     }
 
     #[tokio::test]
@@ -693,9 +730,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_graphql_request_has_its_errors_noted_and_they_do_not_fail_it() {
-        let answer_errors = |_req: ApiRequest, _env, _jar| -> Execution {
+        let answer_errors = |_req: ApiRequest, _env, _jar, _tap| -> Execution {
             Box::pin(async {
                 Ok(ApiResponse {
+                    stream: None,
                     messages: None,
                     status_code: 200,
                     headers: vec![],
@@ -941,12 +979,12 @@ GET http://h/{{g}}
             let bodies = Arc::clone(&bodies);
             let urls = Arc::clone(&urls);
             let answer = fake(Sent::default());
-            move |req: ApiRequest, env, jar| {
+            move |req: ApiRequest, env, jar, tap| {
                 bodies.lock().unwrap().push(req.body.content.clone());
                 urls.lock()
                     .unwrap()
                     .push(crate::sent_url::unmarked(&req.url));
-                answer(req, env, jar)
+                answer(req, env, jar, tap)
             }
         };
         let files = [(file, text.to_string())];

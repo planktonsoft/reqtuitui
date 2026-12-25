@@ -151,3 +151,69 @@ GET http://{{host}}/me?pair={{pair}}&escaped={{escaped}}&{{extra}}&plus=a+b
 
 ### whole query
 GET http://{{host}}/me?{{query}}
+
+### event stream
+# A stream's lines go to `onEachLine` as written, after the script has run, until the
+# handler unsubscribes; what it saw goes out with the next request. Each handler here
+# unsubscribes, as ijhttp waits for that even once the server has ended the stream.
+GET http://{{host}}/stream/sse
+
+> {%
+    var seen = ["after the call first"];
+    response.body.onEachLine(function (line, unsubscribe) {
+        seen.push(JSON.stringify(line));
+        client.global.set("events", seen.join("|"));
+        if (seen.length === 7) unsubscribe();
+    });
+    client.global.set("events", seen.join("|"));
+%}
+
+### event stream seen
+GET http://{{host}}/me?events={{events}}
+
+### json stream
+# A line of a JSON stream is parsed, and one that isn't JSON stays text.
+GET http://{{host}}/stream/ndjson
+
+> {%
+    var seen = [];
+    response.body.onEachLine(function (line, unsubscribe) {
+        seen.push(typeof line + ":" + JSON.stringify(line));
+        client.global.set("ndjson", seen.join("|"));
+        if (seen.length === 4) unsubscribe();
+    });
+%}
+
+### json stream seen
+GET http://{{host}}/me?ndjson={{ndjson}}
+
+### stream json
+GET http://{{host}}/stream/streamjson
+
+> {%
+    response.body.onEachLine(function (line, unsubscribe) {
+        client.global.set("streamjson", line.n);
+        if (line.n === 2) unsubscribe();
+    });
+%}
+
+### stream json seen
+GET http://{{host}}/me?streamjson={{streamjson}}
+
+### whole bodies
+# JSON sent in pieces is read whole, as any other body: ijhttp would wait on a
+# stream until a handler unsubscribed. (ijhttp also gives a whole body an
+# onEachLine of its own, which reqtuitui doesn't, so its type isn't compared.)
+GET http://{{host}}/stream/json
+
+> {%
+    client.global.set("whole", response.body.a);
+%}
+
+### whole bodies seen
+GET http://{{host}}/me?whole={{whole}}
+
+### json lines
+# Read whole too, so the run goes on to the next request. Its body isn't
+# compared: ijhttp's handler can't read it.
+GET http://{{host}}/stream/jsonl

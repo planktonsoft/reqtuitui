@@ -15,6 +15,7 @@ use crate::cookies::{CookieJar, unix_now};
 use crate::curl_export;
 use crate::dynamic;
 use crate::engine::HttpManager;
+use crate::engine::Tap;
 use crate::errors;
 use crate::export::{self, Command};
 use crate::models::{ApiRequest, Environment};
@@ -87,7 +88,7 @@ fn exit_code(exported: Result<u8, Box<dyn Error>>) -> ExitCode {
 /// `tokens`. Returns 0 when exported, or 1 after reporting to `err` what failed.
 pub(crate) async fn start(
     options: &Options,
-    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
     tokens: &impl Fn(ApiRequest, Option<Environment>) -> Tokens,
     out: &mut impl Write,
     err: &mut impl Write,
@@ -182,7 +183,7 @@ pub(crate) fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
 /// after reporting to `err`, when a request it reads from failed.
 pub(crate) async fn ready(
     plan: &Plan,
-    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
     err: &mut impl Write,
 ) -> io::Result<Option<(Result<Refill, String>, CookieJar)>> {
     let file = File {
@@ -248,8 +249,8 @@ mod tests {
     type Sent = Arc<Mutex<Vec<String>>>;
 
     /// Answers every request with a token and a session cookie, except URLs holding "fail".
-    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution {
-        move |req, _env, _jar| {
+    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution {
+        move |req, _env, _jar, _tap| {
             sent.lock()
                 .unwrap()
                 .push(crate::sent_url::unmarked(&req.url));
@@ -258,6 +259,7 @@ mod tests {
                     return Err("send POST: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    stream: None,
                     messages: None,
                     status_code: 200,
                     headers: vec![

@@ -133,6 +133,7 @@ impl Session {
             false => format!("{transcript}\n[{ending}]"),
         };
         Some(ApiResponse {
+            stream: None,
             status_code: handshake.status,
             headers: handshake.headers.clone(),
             body,

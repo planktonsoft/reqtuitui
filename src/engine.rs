@@ -19,8 +19,10 @@ use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, 
 use crate::oauth::{self, ClientCredentials, Token};
 use crate::parser::TemplateParser;
 use crate::sent_url;
+use crate::stream;
 use crate::websocket;
 use crate::websocket_client;
+use tokio::sync::mpsc;
 
 pub struct HttpManager {
     /// Checks TLS certificates; used unless the request's environment turned checks off.
@@ -718,18 +720,31 @@ impl HttpManager {
         Ok(builder.body(bytes))
     }
 
-    /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
-    /// `cookie_jar` that belong to the resolved URL: a WebSocket request as a conversation,
-    /// any other as one HTTP exchange.
+    /// [`HttpManager::execute_tapped`] with no tap, as most tests want.
+    #[cfg(test)]
     pub async fn execute(
         &self,
         req_data: ApiRequest,
         active_env: Option<&Environment>,
         cookie_jar: &CookieJar,
     ) -> Result<ApiResponse, RequestError> {
+        self.execute_tapped(req_data, active_env, cookie_jar, Tap::default())
+            .await
+    }
+
+    /// Sends `req_data` with `{{variables}}` from `active_env`, adding the cookies from
+    /// `cookie_jar` that belong to the resolved URL: a WebSocket request as a conversation,
+    /// any other as one HTTP exchange, whose streamed response is read as `tap` says.
+    pub async fn execute_tapped(
+        &self,
+        req_data: ApiRequest,
+        active_env: Option<&Environment>,
+        cookie_jar: &CookieJar,
+        tap: Tap,
+    ) -> Result<ApiResponse, RequestError> {
         match req_data.method {
             HttpMethod::WEBSOCKET => self.converse(req_data, active_env).await,
-            _ => self.exchange(req_data, active_env, cookie_jar).await,
+            _ => self.exchange(req_data, active_env, cookie_jar, tap).await,
         }
     }
 
@@ -745,6 +760,7 @@ impl HttpManager {
             .await
             .map_err(|failure| socket_error(&url, failure.into()))?;
         Ok(ApiResponse {
+            stream: None,
             status_code: talk.status,
             headers: talk.headers,
             body: websocket::transcript(&talk.messages),
@@ -824,6 +840,7 @@ impl HttpManager {
         req_data: ApiRequest,
         active_env: Option<&Environment>,
         cookie_jar: &CookieJar,
+        tap: Tap,
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let req_data = self.with_tokens(req_data, active_env).await?;
@@ -869,33 +886,143 @@ impl HttpManager {
             .send()
             .await
             .map_err(|e| error(send_stage(&e, host_over_https), e.into()))?;
-        let duration_ms = start_time.elapsed().as_millis();
-        let status_code = response.status().as_u16();
-        let final_url = response.url().to_string();
-        let headers = response_headers(response.headers());
+        answer(response, start_time, tap)
+            .await
+            .map_err(|(status, e)| {
+                // An unreadable body is an error, not a placeholder body that would look
+                // like the server sent it.
+                error(RequestStage::ReadBody { status }, e.into())
+            })
+    }
+}
 
-        // An unreadable body is an error, not a placeholder body that would look
-        // like the server sent it.
-        let bytes = response.bytes().await.map_err(|e| {
-            error(
-                RequestStage::ReadBody {
-                    status: status_code,
-                },
-                e.into(),
-            )
-        })?;
-        let content_type = crate::models::content_type(&headers);
-        let (body, raw) = crate::body_text::decode(bytes.to_vec(), content_type);
+/// The response `response` answers with, its body read whole, or as a stream as `tap`
+/// says; else its status and why its body could not be read.
+async fn answer(
+    response: reqwest::Response,
+    sent: Instant,
+    tap: Tap,
+) -> Result<ApiResponse, (u16, reqwest::Error)> {
+    let head = ApiResponse {
+        stream: None,
+        messages: None,
+        status_code: response.status().as_u16(),
+        headers: response_headers(response.headers()),
+        body: String::new(),
+        duration_ms: sent.elapsed().as_millis(),
+        url: response.url().to_string(),
+        raw: None,
+    };
+    let content_type = crate::models::content_type(&head.headers);
+    let failed = |e| (head.status_code, e);
+    let (bytes, stream) = match stream::kind(content_type) {
+        Some(_) => {
+            let (bytes, record) =
+                (read_stream(response, sent, tap, &head).await).map_err(failed)?;
+            (bytes, Some(record))
+        }
+        None => (response.bytes().await.map_err(failed)?.to_vec(), None),
+    };
+    let (body, raw) = crate::body_text::decode(bytes, content_type);
+    // A stream took as long as it was read; any other response, until its start.
+    let duration_ms = match stream {
+        Some(_) => sent.elapsed().as_millis(),
+        None => head.duration_ms,
+    };
+    Ok(ApiResponse {
+        stream,
+        body,
+        raw,
+        duration_ms,
+        ..head
+    })
+}
 
-        Ok(ApiResponse {
-            messages: None,
-            status_code,
-            headers,
-            body,
-            duration_ms,
-            url: final_url,
-            raw,
-        })
+/// What a caller hears of a streamed response while it is read, and how it ends the
+/// reading before the server does. A response that doesn't stream is read whole, as ever.
+#[derive(Debug, Default)]
+pub struct Tap {
+    /// The longest a stream is read, from when its request was sent; none reads it until
+    /// the server ends it, `stop` does, or the request's `@timeout` runs out.
+    pub limit: Option<Duration>,
+    /// Hears the response's start, then each line as it comes.
+    pub news: Option<mpsc::UnboundedSender<Streamed>>,
+    /// Ends the reading, for the reason it sends.
+    pub stop: Option<mpsc::UnboundedReceiver<stream::Ending>>,
+}
+
+/// What a [`Tap`] hears of a streamed response.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Streamed {
+    /// Its status and headers, before any line: an [`ApiResponse`] with no body yet.
+    Began(Box<ApiResponse>),
+    Line(stream::Line),
+}
+
+/// Reads `response`'s stream until it ends, as `tap` says: its bytes, and its lines with
+/// why the reading ended. A stream is read until it ends, so its time running out ends it
+/// as a response, not as a failure, whether `tap`'s limit or the request's `@timeout` did.
+async fn read_stream(
+    mut response: reqwest::Response,
+    sent: Instant,
+    tap: Tap,
+    head: &ApiResponse,
+) -> Result<(Vec<u8>, stream::Record), reqwest::Error> {
+    let Tap { limit, news, stop } = tap;
+    // Nobody listening any more (the app closing) is no reason to stop reading.
+    let tell = |streamed: Streamed| {
+        if let Some(news) = &news {
+            news.send(streamed).ok();
+        }
+    };
+    tell(Streamed::Began(Box::new(head.clone())));
+    let mut stop = stop;
+    let deadline = limit.map(|limit| sent + limit);
+    let (mut bytes, mut lines, mut splitter) = (vec![], vec![], stream::Splitter::default());
+    let heard = |texts: Vec<String>, lines: &mut Vec<stream::Line>| {
+        let elapsed_ms = sent.elapsed().as_millis();
+        for text in texts {
+            let line = stream::Line { text, elapsed_ms };
+            tell(Streamed::Line(line.clone()));
+            lines.push(line);
+        }
+    };
+    let ending = loop {
+        let chunk = tokio::select! {
+            chunk = response.chunk() => chunk,
+            ending = stopped(&mut stop) => break ending,
+            () = until(deadline) => break stream::Ending::TimedOut,
+        };
+        match chunk {
+            Ok(Some(chunk)) => {
+                bytes.extend_from_slice(&chunk);
+                heard(splitter.push(&chunk), &mut lines);
+            }
+            Ok(None) => break stream::Ending::Closed,
+            Err(e) if e.is_timeout() => break stream::Ending::TimedOut,
+            Err(e) => return Err(e),
+        }
+    };
+    heard(splitter.finish().into_iter().collect(), &mut lines);
+    Ok((bytes, stream::Record { lines, ending }))
+}
+
+/// Sleeps until `at`, or for ever without one.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The reason `stop` sends; never, without one or once nobody can send.
+async fn stopped(stop: &mut Option<mpsc::UnboundedReceiver<stream::Ending>>) -> stream::Ending {
+    match stop {
+        Some(stop) => match stop.recv().await {
+            Some(ending) => ending,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
     }
 }
 
@@ -903,6 +1030,7 @@ impl HttpManager {
 mod tests {
     use super::*;
     use crate::models::{BodyType, EnvVariable, HttpMethod, RequestBody};
+    use crate::test_support::{trickling, within};
     use reqwest::header::SET_COOKIE;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpSocket};
@@ -2442,6 +2570,134 @@ mod tests {
         assert_eq!(
             err_hint(&err),
             Some("no complete answer within the request's @timeout")
+        );
+    }
+
+    const EVENTS: &[&str] = &[": hi\r\n\nda", "ta: {\"n\": 1}\n", "data: last"];
+
+    /// The texts of `response`'s stream's lines, and why it ended.
+    fn streamed(response: &ApiResponse) -> (Vec<&str>, stream::Ending) {
+        let record = response.stream.as_ref().expect("a stream");
+        let texts = record.lines.iter().map(|line| line.text.as_str()).collect();
+        (texts, record.ending)
+    }
+
+    async fn tapped(request: ApiRequest, tap: Tap) -> ApiResponse {
+        let (manager, jar) = (HttpManager::new().unwrap(), CookieJar::default());
+        let sending = manager.execute_tapped(request, None, &jar, tap);
+        within(sending).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_read_line_by_line_until_the_server_ends_it() {
+        let url = trickling("text/event-stream", EVENTS, Duration::ZERO).await;
+        let (news, mut heard) = mpsc::unbounded_channel();
+        let tap = Tap {
+            news: Some(news),
+            ..Tap::default()
+        };
+        let response = tapped(get_request(url), tap).await;
+        let lines = [": hi", "", "data: {\"n\": 1}", "data: last"];
+        assert_eq!(
+            streamed(&response),
+            (lines.to_vec(), stream::Ending::Closed)
+        );
+        assert_eq!(response.body, EVENTS.concat());
+        let elapsed: Vec<u128> = (response.stream.as_ref().unwrap().lines.iter())
+            .map(|line| line.elapsed_ms)
+            .collect();
+        assert!(elapsed.is_sorted() && elapsed[3] >= 100, "{elapsed:?}");
+        assert!(response.duration_ms >= elapsed[3], "the time it was read");
+        let Some(Streamed::Began(head)) = heard.recv().await else {
+            panic!("the start first");
+        };
+        assert_eq!((head.status_code, head.body.as_str()), (200, ""));
+        for line in lines {
+            let Some(Streamed::Line(heard)) = heard.recv().await else {
+                panic!("then {line:?}");
+            };
+            assert_eq!(heard.text, line);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_at_its_limit_or_when_stopped_as_a_response() {
+        const ENDLESS: Duration = Duration::from_secs(30);
+        let url = trickling("application/x-ndjson", &["{}\n", "{}\n"], ENDLESS).await;
+        let limited = Tap {
+            limit: Some(Duration::from_millis(300)),
+            ..Tap::default()
+        };
+        let response = tapped(get_request(url.clone()), limited).await;
+        assert_eq!(
+            streamed(&response),
+            (vec!["{}", "{}"], stream::Ending::TimedOut)
+        );
+
+        let (stop, stopped) = mpsc::unbounded_channel();
+        let stoppable = Tap {
+            stop: Some(stopped),
+            ..Tap::default()
+        };
+        stop.send(stream::Ending::Unsubscribed).unwrap();
+        let response = tapped(get_request(url.clone()), stoppable).await;
+        assert_eq!(streamed(&response).1, stream::Ending::Unsubscribed);
+
+        let timed = directed(url, &["# @timeout 300 ms"]);
+        let response = tapped(timed, Tap::default()).await;
+        assert_eq!(
+            streamed(&response),
+            (vec!["{}", "{}"], stream::Ending::TimedOut)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_nobody_can_send_never_comes() {
+        let url = trickling("application/stream+json", &["1\n"], Duration::ZERO).await;
+        let (stop, stopped) = mpsc::unbounded_channel::<stream::Ending>();
+        drop(stop);
+        let tap = Tap {
+            stop: Some(stopped),
+            ..Tap::default()
+        };
+        let response = tapped(get_request(url), tap).await;
+        assert_eq!(streamed(&response), (vec!["1"], stream::Ending::Closed));
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_server_cuts_off_is_an_error_naming_its_status() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                socket.read_line(&mut line).await.unwrap();
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                        transfer-encoding: chunked\r\n\r\n8\r\ndata: 1\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            // Gone before the last chunk: the body is broken, not ended.
+        });
+        let (manager, jar) = (HttpManager::new().unwrap(), CookieJar::default());
+        let sending = manager.execute_tapped(get_request(url), None, &jar, Tap::default());
+        let err = within(sending).await.unwrap_err();
+        assert!(
+            matches!(err.stage, RequestStage::ReadBody { status: 200 }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_does_not_stream_is_read_whole() {
+        let url = trickling("application/jsonl", &["{}\n", "{}\n"], Duration::ZERO).await;
+        let response = tapped(get_request(url), Tap::default()).await;
+        assert_eq!(
+            (response.stream, response.body.as_str()),
+            (None, "{}\n{}\n")
         );
     }
 

@@ -319,6 +319,8 @@ pub struct Answer {
     pub saved: Option<Result<String, String>>,
     /// A WebSocket request's conversation, in order; `None` for an HTTP request.
     pub messages: Option<Vec<crate::websocket::Message>>,
+    /// A streamed response's lines and how its reading ended; `None` for any other.
+    pub stream: Option<crate::stream::Record>,
 }
 
 impl RequestRun {
@@ -413,6 +415,7 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .iter()
         .map(|n| format!("    note {n}"));
     let graphql = crate::graphql::note(&answer.graphql_errors).map(|n| format!("    note {n}"));
+    let stream = (answer.stream.as_ref()).map(|record| format!("    note {}", stream_note(record)));
     let logs = answer
         .handlers
         .iter()
@@ -425,8 +428,16 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         .chain(cookies)
         .chain(directives)
         .chain(graphql)
+        .chain(stream)
         .chain(logs)
         .collect()
+}
+
+/// What the report says of a streamed response, e.g. "stream: 3 lines, ended by its
+/// handler", so a stream cut short by its time limit is not taken for a whole one.
+pub fn stream_note(record: &crate::stream::Record) -> String {
+    let lines = counted(record.lines.len(), "line");
+    format!("stream: {lines}, {}", record.ending)
 }
 
 /// The run's last line, counting passed and failed requests and tests, e.g.
@@ -801,6 +812,7 @@ mod tests {
             outcome: Outcome::Answered(Box::new(Answer {
                 saved: None,
                 messages: None,
+                stream: None,
                 target: "GET http://h/x".into(),
                 status: 200,
                 duration_ms: 12,
@@ -914,6 +926,31 @@ mod tests {
             "    ok   left",
             "a passed test's message is not a failure"
         );
+    }
+
+    #[test]
+    fn a_streamed_answer_notes_its_lines_and_how_it_ended() {
+        use crate::stream::{Ending, Line, Record};
+        let mut run = answered("events", vec![], None);
+        let line = |text: &str| Line {
+            text: text.into(),
+            elapsed_ms: 1,
+        };
+        if let Outcome::Answered(answer) = &mut run.outcome {
+            answer.stream = Some(Record {
+                lines: vec![line("a"), line("b")],
+                ending: Ending::TimedOut,
+            });
+        }
+        assert_eq!(
+            request_lines(&run)[1],
+            "    note stream: 2 lines, stopped at its time limit"
+        );
+        let one = Record {
+            lines: vec![line("a")],
+            ending: Ending::Closed,
+        };
+        assert_eq!(stream_note(&one), "stream: 1 line, ended by the server");
     }
 
     #[test]

@@ -139,8 +139,14 @@ pub struct Pending {
 /// Messages sent from the TUI to the background HTTP worker
 pub enum WorkMessage {
     /// The jar is a snapshot: the worker only reads it, and the UI thread
-    /// stores the response's cookies, so two requests in flight can't lose updates.
-    RunRequest(Box<ApiRequest>, Option<Environment>, CookieJar),
+    /// stores the response's cookies, so two requests in flight can't lose updates. The
+    /// globals, a snapshot too, are what its handlers watching a stream start from.
+    RunRequest(
+        Box<ApiRequest>,
+        Option<Environment>,
+        CookieJar,
+        BTreeMap<String, String>,
+    ),
     /// Run the response handlers of request `id` for its `response`, starting from
     /// `globals`, a snapshot as for the jar.
     RunHandlers {
@@ -168,6 +174,8 @@ pub enum WorkMessage {
         serial: u64,
         command: crate::live_socket::Command,
     },
+    /// Stop reading request `id`'s stream, if it is still its send `serial`.
+    StopStream { id: String, serial: u64 },
 }
 
 /// Messages sent from the background HTTP worker back to the TUI
@@ -186,6 +194,12 @@ pub enum UiMessage {
         id: String,
         serial: u64,
         happened: crate::live_socket::Happened,
+    },
+    /// News of request `id`'s streamed response, from its send `serial`.
+    Stream {
+        id: String,
+        serial: u64,
+        streamed: crate::engine::Streamed,
     },
 }
 
@@ -242,6 +256,8 @@ pub struct App<'a> {
     pub responses: HashMap<String, ApiResponse>,
     /// Each WebSocket request's latest send from the app, open or ended.
     pub sockets: HashMap<String, crate::live_socket::Session>,
+    /// Each request's stream while the app reads it.
+    pub streams: HashMap<String, crate::live_stream::Reading>,
     /// The number of the app's latest WebSocket send, to tell sends apart.
     pub socket_serial: u64,
     /// The line a message to the shown WebSocket is typed on, while it is open.
@@ -406,6 +422,7 @@ impl<'a> App<'a> {
             loading_requests: HashSet::new(),
             sockets: HashMap::new(),
             socket_serial: 0,
+            streams: HashMap::new(),
             message_line: None,
             responses: HashMap::new(),
             globals: BTreeMap::new(),

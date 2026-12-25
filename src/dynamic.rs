@@ -871,7 +871,9 @@ mod tests {
 
         #[test]
         fn text_without_dynamic_variables_is_left_as_it_is(text in "[a-z{} $.]{0,40}") {
-            prop_assume!(!text.contains("{{$") && !text.contains("{{ $"));
+            // Any blanks may stand between the braces and the `$`.
+            let dynamic = regex::Regex::new(r"\{\{\s*\$").unwrap();
+            prop_assume!(!dynamic.is_match(&text));
             prop_assert_eq!(fill(&text, &mut fixed()), Ok(text.clone()));
         }
     }

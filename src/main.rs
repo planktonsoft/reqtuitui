@@ -37,6 +37,7 @@ mod line_search;
 mod list;
 mod list_cli;
 mod live_socket;
+mod live_stream;
 mod load;
 mod load_cli;
 mod mcp;
@@ -68,6 +69,7 @@ mod shell;
 #[cfg(test)]
 mod skill_docs;
 mod storage;
+mod stream;
 #[cfg(test)]
 mod test_support;
 mod theme;

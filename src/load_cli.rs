@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use crate::cookies::CookieJar;
 use crate::engine::HttpManager;
+use crate::engine::Tap;
 use crate::errors;
 use crate::export_cli;
 use crate::load::{self, Command, Loaded, Options, Rate, Sample, Summary};
@@ -65,7 +66,7 @@ pub(crate) async fn start<E>(
     err: &mut impl Write,
 ) -> Result<u8, Box<dyn Error>>
 where
-    E: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static,
+    E: Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Clone + Send + 'static,
 {
     let plan = export_cli::plan(&options.target)?;
     let Some((ready, jar)) = export_cli::ready(&plan, execute, err).await? else {
@@ -95,7 +96,13 @@ where
                     true => refill.ready().await?,
                     false => first,
                 };
-                execute(request, env, jar).await
+                // A stream is read for as long as `run` would read it.
+                let limit = crate::stream::limit(request.directives.timeout);
+                let tap = Tap {
+                    limit: Some(limit),
+                    ..Tap::default()
+                };
+                execute(request, env, jar, tap).await
             })
         }
     };
@@ -264,19 +271,24 @@ mod tests {
     fn fake(
         sent: Sent,
         wait: Duration,
-    ) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + 'static
+    ) -> impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Clone + Send + 'static
     {
-        move |req, env, _jar| {
+        move |req, env, _jar, tap: Tap| {
             let env = env.map_or("-".into(), |e| e.name);
-            sent.lock()
-                .unwrap()
-                .push(format!("{} {env}", crate::sent_url::unmarked(&req.url)));
+            // Every send reads a stream for a bounded time: one that wouldn't says so.
+            let bound = match tap.limit {
+                Some(_) => "",
+                None => " unbounded",
+            };
+            let url = crate::sent_url::unmarked(&req.url);
+            sent.lock().unwrap().push(format!("{url} {env}{bound}"));
             Box::pin(async move {
                 tokio::time::sleep(wait).await;
                 if crate::sent_url::unmarked(&req.url).contains("fail") {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    stream: None,
                     messages: None,
                     status_code: if crate::sent_url::unmarked(&req.url).contains("500") {
                         500
