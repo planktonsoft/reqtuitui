@@ -621,7 +621,9 @@ fn render_unlock_popup(f: &mut Frame, app: &App) {
     ];
     f.render_widget(Paragraph::new(text).block(block), area);
     f.set_cursor_position(Position {
-        x: area.x + 1 + u16::try_from(dots.chars().count()).unwrap_or(u16::MAX),
+        // One dot per character, so the cursor's place is its index in characters, not
+        // the display width that `visual_cursor` counts.
+        x: area.x + 1 + u16::try_from(unlock.passphrase.cursor()).unwrap_or(u16::MAX),
         y: area.y + 1,
     });
 }
@@ -1390,6 +1392,27 @@ mod tests {
         );
         assert!(screen.contains("Key: me.p12"), "{screen}");
         assert!(!screen.contains("s3cret"), "{screen}");
+    }
+
+    #[test]
+    fn the_passphrase_popups_cursor_sits_where_the_input_has_it() {
+        let cursor_after = |lefts: usize| {
+            let mut app = sample_app();
+            unlocking(&mut app, "s3cr\u{4e2d}t", false);
+            let unlock = app.unlock.as_mut().unwrap();
+            for _ in 0..lefts {
+                unlock
+                    .passphrase
+                    .handle(tui_input::InputRequest::GoToPrevChar);
+            }
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            terminal.get_cursor_position().unwrap().x
+        };
+        let end = cursor_after(0);
+        // Six characters, one dot each: the wide one counts as one column too.
+        assert_eq!(cursor_after(6), end - 6);
+        assert_eq!(cursor_after(2), end - 2);
     }
 
     #[test]
