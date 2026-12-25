@@ -290,6 +290,13 @@ mod tests {
         assert_eq!(sent(&second), "/me?v=a%3D1+2%26b");
     }
 
+    /// Only a query that is one value is split: two values side by side are one name.
+    #[test]
+    fn a_query_of_two_filled_values_is_not_split() {
+        let both = filled("/me?{{whole}}{{eq}}", &[WHOLE, EQ]);
+        assert_eq!(both, "/me?k%3Dv%26k2%3Dv+2a%3Db%26c+d");
+    }
+
     #[test]
     fn a_step_that_changes_nothing_marks_nothing_and_its_error_stops_the_fill() {
         assert_eq!(
