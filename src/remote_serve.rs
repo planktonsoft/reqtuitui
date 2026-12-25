@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::app::UiMessage;
 use crate::cookies::CookieJar;
+use crate::engine::Tap;
 use crate::errors;
 use crate::models::{ApiRequest, Environment};
 use crate::remote::{self, Answer, Ask, Event, Located, Note, Pane, Reply};
@@ -21,12 +22,16 @@ use crate::shell::Execution;
 
 /// What sends a request: the network, or a fake in tests.
 pub trait Executor:
-    Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + Sync + 'static
+    Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Clone + Send + Sync + 'static
 {
 }
 
 impl<E> Executor for E where
-    E: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + Sync + 'static
+    E: Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution
+        + Clone
+        + Send
+        + Sync
+        + 'static
 {
 }
 
@@ -163,8 +168,9 @@ impl<E: Executor> Window<E> {
     /// it has, and answers with what `send` prints and its exit status.
     async fn send(&self, options: &Options) -> Answer {
         let file = self.within(&options.file);
-        let execute =
-            |request: ApiRequest, env, jar| self.forwarded(file.as_deref(), request, env, jar);
+        let execute = |request: ApiRequest, env, jar, tap| {
+            self.forwarded(file.as_deref(), request, env, jar, tap)
+        };
         let mut out = vec![];
         // A send fails only before it prints anything: no such file, request or environment.
         match send_cli::start(options, &execute, &mut out).await {
@@ -181,6 +187,7 @@ impl<E: Executor> Window<E> {
         request: ApiRequest,
         env: Option<Environment>,
         jar: CookieJar,
+        tap: Tap,
     ) -> Execution {
         let at = file.and_then(|file| {
             Some(Located {
@@ -190,7 +197,7 @@ impl<E: Executor> Window<E> {
             })
         });
         let window = self.clone();
-        let sending = (self.execute)(request, env, jar);
+        let sending = (self.execute)(request, env, jar, tap);
         Box::pin(async move {
             let Some(at) = at else {
                 return sending.await;
@@ -246,7 +253,7 @@ GET http://h/fail
 
     /// Answers every request with a token, except URLs holding "fail".
     fn fake(sent: Sent) -> impl Executor {
-        move |req: ApiRequest, _env, _jar| -> Execution {
+        move |req: ApiRequest, _env, _jar, _tap| -> Execution {
             sent.lock()
                 .unwrap()
                 .push(crate::sent_url::unmarked(&req.url));
@@ -255,6 +262,7 @@ GET http://h/fail
                     return Err("refused".to_string());
                 }
                 Ok(ApiResponse {
+                    stream: None,
                     messages: None,
                     status_code: 200,
                     headers: vec![],

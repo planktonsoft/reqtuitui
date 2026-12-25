@@ -34,6 +34,49 @@ pub async fn within<F: std::future::Future>(work: F) -> F::Output {
         .expect("finished within 10 s")
 }
 
+/// A server that answers each request with a `content_type` body of `pieces`, sent
+/// 50 ms apart, then waits `linger` before it ends the body.
+pub async fn trickling(
+    content_type: &'static str,
+    pieces: &'static [&'static str],
+    linger: Duration,
+) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // The request's head, up to its blank line: a GET has no body.
+                let mut head = vec![];
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if socket.read(&mut byte).await.unwrap() == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n\
+                     transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                for piece in pieces {
+                    let chunk = format!("{:x}\r\n{piece}\r\n", piece.len());
+                    // The client may stop reading early, and close the socket.
+                    if socket.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tokio::time::sleep(linger).await;
+                socket.write_all(b"0\r\n\r\n").await.ok();
+            });
+        }
+    });
+    format!("http://{addr}/")
+}
+
 /// A place for a test's window to listen, of its own: a socket in `folder` on Unix, a pipe
 /// with a fresh name on Windows, where pipes live in one namespace and not in a folder.
 pub fn agent_place(folder: &std::path::Path) -> std::path::PathBuf {

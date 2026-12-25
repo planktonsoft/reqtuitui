@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::cookies::CookieJar;
 use crate::engine::HttpManager;
+use crate::engine::Tap;
 use crate::errors;
 use crate::models::{ApiRequest, Environment};
 use crate::run::{self, RequestRun};
@@ -58,7 +59,7 @@ fn exit_code(sent: Result<u8, Box<dyn Error>>) -> ExitCode {
 /// every request sent passed, else 1.
 pub(crate) async fn start(
     options: &Options,
-    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution,
+    execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
     out: &mut impl Write,
 ) -> Result<u8, Box<dyn Error>> {
     let name = options.file.display().to_string();
@@ -144,8 +145,8 @@ mod tests {
     type Sent = Arc<Mutex<Vec<String>>>;
 
     /// Answers every request with a JSON token, except URLs holding "fail".
-    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution {
-        move |req, env, _jar| {
+    fn fake(sent: Sent) -> impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution {
+        move |req, env, _jar, _tap| {
             let env = env.map_or("-".into(), |e| e.name);
             sent.lock()
                 .unwrap()
@@ -155,6 +156,7 @@ mod tests {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
+                    stream: None,
                     messages: None,
                     status_code: 200,
                     headers: vec![("content-type".into(), "application/json".into())],

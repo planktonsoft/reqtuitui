@@ -10,6 +10,7 @@ import base64
 import hashlib
 import http.server
 import json
+import time
 import struct
 import sys
 
@@ -168,10 +169,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # A GraphQL server answers 200 with an `errors` array for a query it can't
             # answer; the request still passes unless a test says otherwise.
             self.send(200, {"data": {"user": {"name": "Ada"}}, "errors": [{"message": "slow"}]})
+        elif self.path.startswith("/stream/"):
+            self.stream(self.path.removeprefix("/stream/"))
         elif self.path.startswith("/me"):
             self.send(200, {"auth": self.headers.get("Authorization"), "path": self.path})
         else:
             self.send(404, {"error": "not found"})
+
+    # Bodies written in pieces, a pause between them: the three streaming types, and two
+    # that are read whole however they arrive.
+    STREAMS = {
+        "sse": ("text/event-stream", [
+            b": a comment\n\n",
+            b'data: {"n": 1}\n\n',
+            b"event: note\nid: 7\ndata: plain text\n\n",
+            b"data: first line\ndata: second line\n\n",
+            b'data: {"n": 2, "last": true}\n\n',
+        ]),
+        "ndjson": ("application/x-ndjson", [b'{"n": 1}\n', b'{"n": 2}\n', b'not json\n', b'{"n": 3}\n']),
+        "jsonl": ("application/jsonl", [b'{"n": 1}\n', b'{"n": 2}\n']),
+        "streamjson": ("application/stream+json", [b'{"n": 1}\n', b'{"n": 2}\n']),
+        "json": ("application/json", [b'{"a":', b' 1}']),
+    }
+
+    def stream(self, kind):
+        content_type, pieces = self.STREAMS[kind]
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        try:
+            for piece in pieces:
+                self.wfile.write(piece)
+                self.wfile.flush()
+                time.sleep(0.3)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
 
     def send(self, status, body, extra=()):
         data = json.dumps(body).encode()

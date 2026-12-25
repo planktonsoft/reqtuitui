@@ -117,7 +117,7 @@ When the response pane is focused (`Tab` to it):
 - **`c`**: Copy the response body to the clipboard (JSON pretty-printed)
 - **`s`**: Save the response body to a file (see [Saving a response](#saving-a-response))
 - **`i`**: Type a message to the request's open [WebSocket](#websocket-requests) on a line at the bottom of the pane; **`Enter`** sends it and keeps the line for the next, **`Esc`** closes the line
-- **`x`**: Close the request's open WebSocket (code 1000)
+- **`x`**: Close the request's open WebSocket (code 1000), or stop reading its [stream](#streamed-responses)
 - **`?`**: Show the response pane's keys
 - **`Esc`**: Return to the sidebar
 
@@ -393,6 +393,28 @@ WEBSOCKET ws://{{host}}/chat
 - Each request holds one socket: sending it again closes the open one and opens a fresh one. HTTP requests, and other WebSocket requests, keep working meanwhile, and selecting a request shows its own conversation.
 - Once closed, by you or by the server (with its code and reason), the conversation becomes the request's response, as on the command line: status `101`, the handshake's headers, and the timed transcript ending with how it closed as the body. Its handlers run and their tests show, and it goes to the history, the copy and save keys like any response. A socket that fails to open, or breaks, leaves the conversation in the pane and says why on the status line.
 - `Ctrl + Y` reaches `WEBSOCKET` after `GRAPHQL`. The curl copies, `export oha` and `load` refuse one, as it is a conversation, not one HTTP request.
+
+### Streamed responses
+
+A response sent as `text/event-stream` (Server-Sent Events), `application/x-ndjson` or `application/stream+json` is a stream: the server sends it a line at a time, for as long as it likes. A response handler reads it line by line, as in JetBrains HTTP Client:
+
+```http
+### events
+GET {{host}}/events
+
+> {%
+    response.body.onEachLine((line, unsubscribe) => {
+        client.test("an event", () => client.assert(line !== "data: error"));
+        if (line === "data: done") unsubscribe();
+    });
+%}
+```
+
+- `onEachLine((line, unsubscribe) => ...)` is called with each line in order, once the handler's script has run, until it calls `unsubscribe()`. A line of an event stream is its text as sent (`data: {"n": 1}`, `: a comment`, the blank line between events); a line of a JSON stream is parsed, or its text when it isn't JSON. `application/jsonl`, `text/plain` and JSON sent in pieces are read whole, as any other body.
+- Reading ends when the server ends the stream, when every handler that called `onEachLine` has unsubscribed, or at the request's `# @timeout`. `run`, `send` and `mcp` stop at 30 seconds without one, and the app when you stop it; a stream that reaches its limit is still a response, with what came before. They note how it ended (`note stream: 6 lines, ended by its handler`), and `send --json` gives the lines with their times as `stream`.
+- In the app, the Response pane shows a stream's lines as they come, each with the time since the request went out (`+0.412s data: {"n": 1}`), and the pane's title counts them. It reads until the server ends the stream, the handlers are done with it, or `@timeout`; without one it reads until you press `x` in the Response pane. Once it has ended it is the request's response, its handlers run over every line, and it goes to the history as any response.
+- The response's body is every line received, so the response viewer, copying and `>>` saving get the whole stream.
+- Where reqtuitui differs from JetBrains HTTP Client: ijhttp waits for a handler to unsubscribe even after the server has ended the stream, and doesn't count the tests run inside `onEachLine`; reqtuitui stops at the end of the stream or the limit, and counts those tests as any other.
 
 ### When a request fails
 

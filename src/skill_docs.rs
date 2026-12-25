@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::app::UiMessage;
 use crate::cookies::CookieJar;
+use crate::engine::Tap;
 use crate::export_cli::Tokens;
 use crate::models::{ApiRequest, ApiResponse, Environment};
 use crate::shell::Execution;
@@ -178,11 +179,12 @@ impl Drop for Project {
 
 /// A server that answers every request with 200 and a token.
 fn fake()
--> impl Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Clone + Send + Sync + 'static
+-> impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Clone + Send + Sync + 'static
 {
-    |req: ApiRequest, _env, _jar| -> Execution {
+    |req: ApiRequest, _env, _jar, _tap| -> Execution {
         Box::pin(async move {
             Ok(ApiResponse {
+                stream: None,
                 messages: None,
                 status_code: 200,
                 headers: vec![("content-type".into(), "application/json".into())],

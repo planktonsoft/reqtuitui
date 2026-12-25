@@ -406,6 +406,7 @@ mod tests {
     #[test]
     fn substituting_fills_globals_request_variables_and_the_environment_as_far_as_they_go() {
         let login = ApiResponse {
+            stream: None,
             messages: None,
             status_code: 200,
             headers: vec![],
@@ -579,7 +580,12 @@ mod tests {
 
     #[test]
     fn a_runaway_script_stops_with_an_error() {
-        assert!(ran("while (true) {}").error.is_some());
+        // On a thread of its own and bounded: a script with no limit would never end.
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(ran("while (true) {}")));
+        let limit = std::time::Duration::from_secs(10);
+        let outcome = outcome.recv_timeout(limit).expect("the script ran on");
+        assert!(outcome.error.is_some());
     }
 
     proptest! {

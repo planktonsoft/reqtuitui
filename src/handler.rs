@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{ApiResponse, Handler};
+use crate::stream;
 use crate::websocket::Direction;
 
 /// The most times one loop may run: stops `while (true) {}` at once, as an error.
@@ -93,6 +94,20 @@ struct ResponseData<'a> {
     body: &'a str,
     /// The messages the server sent, for a WebSocket response; null otherwise.
     received: Option<Vec<&'a str>>,
+    /// What `onEachLine` gets for each line, for a streamed response; null otherwise.
+    lines: Option<Vec<serde_json::Value>>,
+}
+
+/// What `onEachLine` gets for each line of `response`, if it streamed.
+fn lines(response: &ApiResponse) -> Option<Vec<serde_json::Value>> {
+    let kind = stream::kind(response.content_type())?;
+    let lines = stream::lines(&response.body);
+    Some(
+        lines
+            .into_iter()
+            .map(|line| stream::value(kind, line))
+            .collect(),
+    )
 }
 
 /// The texts of the messages the server sent in `response`'s conversation, if it had one.
@@ -173,6 +188,16 @@ const response = (() => {
       // The end comes after every message, so it waits for the script to finish.
       onTerminate(fn) { __terminated.push(fn); },
     };
+  } else if (__response.lines !== null) {
+    // A stream: each subscriber gets the lines in order, from when the script has run
+    // (as they arrive after it), until it unsubscribes.
+    body = {
+      onEachLine(fn) {
+        const subscriber = { fn, on: true };
+        subscriber.off = () => { subscriber.on = false; };
+        __subscribers.push(subscriber);
+      },
+    };
   } else if (/[/+]json$/i.test(mimeType)) {
     try { body = JSON.parse(body); } catch (_) { /* a broken JSON body stays text */ }
   }
@@ -188,6 +213,29 @@ const response = (() => {
 })();
 "#;
 
+/// Gives `line` to each subscriber still subscribed; whether any still is.
+const FEED: &str = r#"
+const __subscribers = [];
+function __feed(line) {
+  for (const subscriber of __subscribers) {
+    if (subscriber.on) subscriber.fn(line, subscriber.off);
+  }
+  return __subscribers.some((subscriber) => subscriber.on);
+}
+"#;
+
+/// The prelude a handler runs after: `client` with `globals`, and `response` from `data`.
+fn setup(globals: &BTreeMap<String, String>, data: &ResponseData) -> String {
+    // JSON is valid JavaScript, so the data goes in as literals.
+    format!(
+        "const __globals = {};\nconst __response = {};\n\
+         const __out = {{ changes: [], tests: [], logs: [] }};\nconst __terminated = [];\n\
+         {FEED}{CLIENT}{RESPONSE}",
+        json(globals),
+        json(data),
+    )
+}
+
 /// Runs `script` for `response`, with `globals` as `client.global` holds them before it.
 pub fn run(
     script: &str,
@@ -199,18 +247,14 @@ pub fn run(
         headers: &response.headers,
         body: &response.body,
         received: received(response),
+        lines: lines(response),
     };
-    // JSON is valid JavaScript, so the data goes in as literals.
-    let setup = format!(
-        "const __globals = {};\nconst __response = {};\n\
-         const __out = {{ changes: [], tests: [], logs: [] }};\nconst __terminated = [];\n\
-         {CLIENT}{RESPONSE}",
-        json(globals),
-        json(&data),
+    // A new line first, so a closing `//` comment in the script can't swallow the calls.
+    let script = format!(
+        "{script}\nfor (const line of __response.lines || []) if (!__feed(line)) break;\n\
+         for (const fn of __terminated) fn();"
     );
-    // A new line first, so a closing `//` comment in the script can't swallow the call.
-    let script = format!("{script}\nfor (const fn of __terminated) fn();");
-    match evaluate::<HandlerOutcome>(&setup, &script, |_| Ok(())) {
+    match evaluate::<HandlerOutcome>(&setup(globals, &data), &script, |_| Ok(())) {
         Ok((outcome, error)) => HandlerOutcome { error, ..outcome },
         Err(e) => stopped(format!("handler {e}")),
     }
@@ -230,13 +274,7 @@ pub(crate) fn evaluate<T: DeserializeOwned>(
     script: &str,
     natives: impl FnOnce(&mut Context) -> JsResult<()>,
 ) -> Result<(T, Option<String>), String> {
-    let mut context = Context::default();
-    context
-        .runtime_limits_mut()
-        .set_loop_iteration_limit(LOOP_LIMIT);
-    context
-        .runtime_limits_mut()
-        .set_recursion_limit(RECURSION_LIMIT);
+    let mut context = engine();
     natives(&mut context)
         .and_then(|()| context.eval(Source::from_bytes(setup)).map(|_| ()))
         .map_err(|e| format!("setup failed: {e}"))?;
@@ -246,6 +284,76 @@ pub(crate) fn evaluate<T: DeserializeOwned>(
         .map(|e| e.to_string());
     let out = read_out(&mut context).map_err(|e| format!("results unreadable: {e}"))?;
     Ok((out, error))
+}
+
+/// A fresh engine with the loop and recursion limits.
+fn engine() -> Context {
+    let mut context = Context::default();
+    context
+        .runtime_limits_mut()
+        .set_loop_iteration_limit(LOOP_LIMIT);
+    context
+        .runtime_limits_mut()
+        .set_recursion_limit(RECURSION_LIMIT);
+    context
+}
+
+/// Watches a stream's lines as they arrive for the moment its handlers are done with it:
+/// they ran when the response began, and every one that subscribed with `onEachLine` has
+/// unsubscribed. What they do here is thrown away; they run again once the stream has
+/// ended, over all its lines, for what they did (see [`run_all`]).
+pub struct LineWatch {
+    context: Context,
+    kind: stream::Kind,
+}
+
+impl LineWatch {
+    /// Runs `scripts` for the start of `response` (its status and headers), with `globals`;
+    /// none if it doesn't stream, or no script subscribed, as then nothing ends it early.
+    pub fn start(
+        scripts: &[String],
+        response: &ApiResponse,
+        globals: &BTreeMap<String, String>,
+    ) -> Option<Self> {
+        let kind = stream::kind(response.content_type())?;
+        let data = ResponseData {
+            status: response.status_code,
+            headers: &response.headers,
+            body: "",
+            received: None,
+            lines: Some(vec![]),
+        };
+        let mut context = engine();
+        context
+            .eval(Source::from_bytes(&setup(globals, &data)))
+            .ok()?;
+        for script in scripts {
+            // Each in its own scope, as each runs alone once the stream has ended.
+            let scoped = format!("{{\n{script}\n}}");
+            if context.eval(Source::from_bytes(&scoped)).is_err() {
+                return None;
+            }
+        }
+        let mut watch = Self { context, kind };
+        watch.subscribed().then_some(watch)
+    }
+
+    /// Gives `line` to the handlers: whether any of them still wants the next one. One that
+    /// throws is done, as it stops there once the stream has ended too.
+    pub fn line(&mut self, line: &str) -> bool {
+        let call = format!("__feed({})", json(&stream::value(self.kind, line)));
+        match self.context.eval(Source::from_bytes(&call)) {
+            Ok(still) => still.as_boolean().unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    fn subscribed(&mut self) -> bool {
+        let any = self
+            .context
+            .eval(Source::from_bytes("__subscribers.length > 0"));
+        any.is_ok_and(|any| any.as_boolean() == Some(true))
+    }
 }
 
 /// `__out`, as the script left it.
@@ -377,6 +485,7 @@ mod tests {
 
     fn response(status: u16, content_type: &str, body: &str) -> ApiResponse {
         ApiResponse {
+            stream: None,
             messages: None,
             status_code: status,
             headers: vec![
@@ -398,6 +507,95 @@ mod tests {
 
     fn none() -> BTreeMap<String, String> {
         BTreeMap::new()
+    }
+
+    fn events(body: &str) -> ApiResponse {
+        response(200, "text/event-stream", body)
+    }
+
+    #[test]
+    fn on_each_line_gets_each_line_after_the_script_until_it_unsubscribes() {
+        let script = r#"
+            let seen = [];
+            response.body.onEachLine((line, unsubscribe) => {
+              seen.push(line);
+              if (line === "stop") unsubscribe();
+            });
+            seen.push("after-call");
+            // Never unsubscribes, so it hears every line, the first's last one included.
+            response.body.onEachLine((line) => client.global.set("seen", seen.join("|")));
+        "#;
+        let out = run(script, &events(": hi\n\ndata: 1\nstop\nlater\n"), &none());
+        assert_eq!(out.error, None);
+        assert_eq!(
+            after(&none(), &out)["seen"],
+            "after-call|: hi||data: 1|stop"
+        );
+    }
+
+    #[test]
+    fn a_json_stream_gives_parsed_lines_and_tests_in_them_count() {
+        let script = r#"
+            response.body.onEachLine((line, unsubscribe) => {
+              client.test(`line ${line.n}`, () => client.assert(line.n !== 2, "two"));
+              if (typeof line === "string") client.global.set("text", line);
+            });
+        "#;
+        let ndjson = response(
+            200,
+            "application/x-ndjson",
+            "{\"n\":1}\n{\"n\":2}\nnot json",
+        );
+        let out = run(script, &ndjson, &none());
+        assert_eq!(out.error, None);
+        assert_eq!((out.tests.len(), out.failed()), (3, 1));
+        assert_eq!(after(&none(), &out)["text"], "not json");
+    }
+
+    #[test]
+    fn a_body_that_does_not_stream_has_no_on_each_line() {
+        let script = "client.global.set('has', String(typeof response.body.onEachLine));";
+        let plain = response(200, "text/plain", "a\nb");
+        assert_eq!(
+            after(&none(), &run(script, &plain, &none()))["has"],
+            "undefined"
+        );
+    }
+
+    fn watch(scripts: &[&str], response: &ApiResponse) -> Option<LineWatch> {
+        let scripts: Vec<String> = scripts.iter().map(|s| s.to_string()).collect();
+        LineWatch::start(&scripts, response, &none())
+    }
+
+    #[test]
+    fn a_line_watch_ends_once_every_subscriber_has_unsubscribed() {
+        let first = "response.body.onEachLine((l, u) => { if (l === 'a') u(); });";
+        let second = "response.body.onEachLine((l, u) => { if (l === 'b') u(); });";
+        let mut watch = watch(&[first, second], &events("")).expect("subscribed");
+        assert!(watch.line("x"));
+        assert!(watch.line("a"), "the second still wants lines");
+        assert!(!watch.line("b"));
+    }
+
+    #[test]
+    fn a_line_watch_ends_on_a_handler_that_throws() {
+        let throws = "response.body.onEachLine((l) => { throw new Error('no'); });";
+        let mut watch = watch(&[throws], &events("")).expect("subscribed");
+        assert!(!watch.line("x"));
+    }
+
+    #[test]
+    fn nothing_to_watch_without_a_stream_or_a_subscriber() {
+        let subscribes = "response.body.onEachLine(() => {});";
+        assert!(watch(&[subscribes], &json("{}")).is_none(), "not a stream");
+        assert!(watch(&["client.log('hi');"], &events("")).is_none());
+        assert!(watch(&["throw 1;"], &events("")).is_none());
+        // Each runs in its own scope, as each does once the stream has ended.
+        let both = [
+            "const a = 1;",
+            "const a = 2; response.body.onEachLine(() => {});",
+        ];
+        assert!(watch(&both, &events("")).is_some());
     }
 
     /// `before` with `out`'s changes made.
@@ -705,17 +903,21 @@ mod tests {
         );
     }
 
+    /// `script`'s run, or a failure if it runs on: a handler with no limits never ends.
+    fn bounded(script: &'static str) -> HandlerOutcome {
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(run(script, &json("{}"), &none())));
+        let limit = std::time::Duration::from_secs(10);
+        outcome.recv_timeout(limit).expect("the handler ran on")
+    }
+
     #[test]
     fn a_runaway_handler_stops_with_an_error() {
         for script in ["while (true) {}", "function f() { return f(); } f();"] {
-            let out = run(script, &json("{}"), &none());
+            let out = bounded(script);
             assert!(out.error.is_some(), "{script}");
         }
-        let in_a_test = run(
-            "client.test('loops', () => { for (;;) {} })",
-            &json("{}"),
-            &none(),
-        );
+        let in_a_test = bounded("client.test('loops', () => { for (;;) {} })");
         // The limit can't be caught by the test's own `try`: the whole handler stops.
         let error = in_a_test.error.unwrap();
         assert!(error.starts_with("RuntimeLimitError"), "{error}");

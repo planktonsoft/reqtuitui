@@ -952,6 +952,18 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
         );
         return;
     }
+    let reading = (app.active_request_id.as_ref()).and_then(|id| app.streams.get(id));
+    if let Some(reading) = reading {
+        let focused = app.focus == Focus::Response;
+        render_stream(
+            f,
+            chunks[3],
+            reading,
+            focused,
+            focus_style(app, Focus::Response),
+        );
+        return;
+    }
     app.response_viewer.render(
         f,
         chunks[3],
@@ -1005,6 +1017,28 @@ fn render_socket(
             f.set_cursor_position((typed.x + cursor, typed.y));
         }
     }
+}
+
+/// Draws `reading`'s lines in `area` as they come, its latest at the bottom.
+fn render_stream(
+    f: &mut Frame,
+    area: Rect,
+    reading: &crate::live_stream::Reading,
+    focused: bool,
+    border: Style,
+) {
+    let keys = match focused {
+        true => " (x: stop)",
+        false => "",
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .title(format!(" Stream · {}{keys} ", reading.summary()));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let text = reading.latest(usize::from(inner.height)).join("\n");
+    f.render_widget(Paragraph::new(text), inner);
 }
 
 /// The socket pane's title: where the socket is, and the keys that work on it from here.
@@ -1121,6 +1155,30 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_stream_shows_its_latest_lines_with_their_times_and_the_key_to_stop_it() {
+        let mut app = sample_app();
+        let mut reading = crate::live_stream::Reading::new(1);
+        reading.status = Some(200);
+        reading.lines = (0..60)
+            .map(|n| crate::stream::Line {
+                text: format!("data: {n}"),
+                elapsed_ms: n * 100,
+            })
+            .collect();
+        app.streams.insert("r1".into(), reading);
+        app.focus = Focus::Response;
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains(" Stream · 200 · reading · 60 lines (x: stop) "),
+            "{screen}"
+        );
+        assert!(screen.contains("+5.900s data: 59"), "{screen}");
+        assert!(!screen.contains("data: 0 "), "only the latest that fit");
+        app.focus = Focus::Sidebar;
+        assert!(!draw(&mut app).contains("(x: stop)"));
     }
 
     #[test]
@@ -1344,6 +1402,7 @@ mod tests {
     fn render_request_with_response() {
         let mut app = sample_app();
         app.active_response = Some(ApiResponse {
+            stream: None,
             messages: None,
             status_code: 200,
             headers: Vec::new(),
@@ -1610,6 +1669,7 @@ mod tests {
                     entries: vec![crate::history::entry(
                         HttpMethod::GET,
                         &ApiResponse {
+                            stream: None,
                             messages: None,
                             status_code: 200,
                             headers: vec![],

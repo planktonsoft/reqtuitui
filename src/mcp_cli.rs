@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::cookies::CookieJar;
 use crate::engine::HttpManager;
+use crate::engine::Tap;
 use crate::errors;
 use crate::list;
 use crate::list_cli;
@@ -86,12 +87,12 @@ async fn serve(
 
 /// What sends a request: the network, or a fake in tests.
 trait Executor:
-    Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Send + Sync + 'static
+    Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Send + Sync + 'static
 {
 }
 
 impl<E> Executor for E where
-    E: Fn(ApiRequest, Option<Environment>, CookieJar) -> Execution + Send + Sync + 'static
+    E: Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Send + Sync + 'static
 {
 }
 
@@ -203,7 +204,7 @@ mod tests {
 
     /// Answers every request with a token, naming the environment it was sent with.
     fn fake(sent: Sent) -> impl Executor + Clone {
-        move |req: ApiRequest, env: Option<Environment>, _jar| -> Execution {
+        move |req: ApiRequest, env: Option<Environment>, _jar, _tap| -> Execution {
             let env = env.map_or("-".into(), |e| e.name);
             sent.lock().unwrap().push(format!(
                 "{:?} {} {env}",
@@ -212,6 +213,7 @@ mod tests {
             ));
             Box::pin(async move {
                 Ok(ApiResponse {
+                    stream: None,
                     messages: None,
                     status_code: 200,
                     headers: vec![("content-type".into(), "application/json".into())],

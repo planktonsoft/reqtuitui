@@ -201,6 +201,7 @@ mod tests {
 
     fn response(body: &str) -> ApiResponse {
         ApiResponse {
+            stream: None,
             messages: None,
             status_code: 201,
             headers: vec![],

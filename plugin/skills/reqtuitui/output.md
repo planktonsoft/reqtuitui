@@ -25,7 +25,7 @@ One object per request sent, one per line, in the order sent. The requests sent 
  "request": "GET {{host}}/me", "status": 200, "duration_ms": 12,
  "headers": [{"name": "content-type", "value": "application/json"}],
  "body": "{\"id\":7}", "cookie_notes": [], "logs": [], "saved_to": null,
- "directive_notes": [], "graphql_errors": [], "messages": null}
+ "directive_notes": [], "graphql_errors": [], "messages": null, "stream": null}
 ```
 
 - `request` is the method and URL as written, `{{variables}}` unfilled, so it is safe to quote.
@@ -35,6 +35,7 @@ One object per request sent, one per line, in the order sent. The requests sent 
 - `directive_notes` has a note for each `# @` line above the request that reqtuitui doesn't act on (`directive not used: # @what`); the request was still sent. The text output prints each as `    note directive not used: ...`.
 - `graphql_errors` has the `message` of each entry in a `GRAPHQL` request's `errors` array (an entry without one is given as JSON); it is empty for any other request. The request still passes: decide yourself, or let a handler test fail it. The text output prints `    note GraphQL errors: <first message>` with `(and N more)`.
 - `messages` is a `WEBSOCKET` request's conversation in order, each `{"direction": "sent"|"received", "text": ...}`; it is `null` for any other request. `body` then holds the same as `> sent` / `< received` lines, and `status` is the handshake's `101`.
+- `stream` is a streamed response's (`text/event-stream`, `application/x-ndjson`, `application/stream+json`) lines and how its reading ended: `{"lines": [{"text": ..., "elapsed_ms": ...}], "ending": "closed"|"stopped"|"unsubscribed"|"timed_out"}`; it is `null` for any other response. `body` holds every line received.
 
 ## `list --json`
 
