@@ -135,7 +135,7 @@ reqtuitui reads every `.http` file in the `http/` folder of the directory it sta
 - Requests directly in a folder are kept in that folder's own file, `<folder>/<folder>.http`; at the top level, `http/requests.http`.
 - Requests are separated by `###` lines, and the text after `###` is the request's name.
 - Saving rewrites only the requests you changed. Comments, `@variables`, [`# @directives`](#request-directives) and `> {% %}` response handlers stay as they are.
-- A request reqtuitui can't read (a `TRACE` request, say) is named in the status line and left in its file untouched.
+- A request reqtuitui can't read (a `TRACE` request, say) is named in the status line and left in its file untouched. A `< {%` or `> {%` script that never closes is named by the line it opens on, so you can close it with `%}`; until then everything after it is script, and the request under it is never rewritten.
 
 Workspaces saved by earlier versions in the local database are moved to `.http` files in `http/` on first start, when it has none yet.
 
