@@ -44,6 +44,8 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+pkcs8 = { version = "0.11", features = ["encryption", "pem", "std"] }
+p12-keystore = "0.4"
 
 # The profile that 'dist' will build with
 [profile.dist]

@@ -41,6 +41,11 @@ pub fn command(
     words.extend(timeouts(&request.directives));
     words.extend(certificate_words(certificate));
     words.extend(
+        certificate
+            .filter(|c| is_bundle(&c.certificate))
+            .map(|_| "--cert-type P12".to_string()),
+    );
+    words.extend(
         headers(request)
             .into_iter()
             .map(|h| format!("-H {}", quote(&h))),
@@ -58,6 +63,13 @@ pub fn certificate_words(certificate: Option<&ClientCertificate>) -> Vec<String>
     std::iter::once(format!("--cert {}", quote(&certificate.certificate)))
         .chain(key.map(|key| format!("--key {}", quote(key))))
         .collect()
+}
+
+/// Whether `path` names a PKCS#12 bundle, which curl reads only when told its type; the
+/// passphrase is left out, so curl asks for it.
+fn is_bundle(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".p12") || lower.ends_with(".pfx")
 }
 
 /// curl's options for the timeouts `directives` set, in seconds as curl reads them.
@@ -331,6 +343,7 @@ mod tests {
         let separate = ClientCertificate {
             certificate: "/w/http/me.crt".into(),
             key: Some("/w/my keys/me.key".into()),
+            passphrase: None,
         };
         assert!(
             command(&get(), true, Some(&separate))
@@ -339,8 +352,26 @@ mod tests {
         let together = ClientCertificate {
             certificate: "/w/both.pem".into(),
             key: None,
+            passphrase: None,
         };
         assert!(command(&get(), false, Some(&together)).ends_with("-L \\\n  --cert /w/both.pem"));
+    }
+
+    #[test]
+    fn a_bundle_is_named_p12_and_no_passphrase_is_copied() {
+        for name in ["/w/me.p12", "/w/ME.PFX"] {
+            let bundle = ClientCertificate {
+                certificate: name.into(),
+                key: None,
+                passphrase: Some(crate::client_cert::Passphrase::new("s3cret")),
+            };
+            let copied = command(&get(), false, Some(&bundle));
+            assert!(
+                copied.ends_with(&format!("--cert {name} \\\n  --cert-type P12")),
+                "{copied}"
+            );
+            assert!(!copied.contains("s3cret"), "{copied}");
+        }
     }
 
     #[test]
@@ -719,7 +750,7 @@ mod tests {
             certificate in proptest::option::of(("[ -~]{1,12}", proptest::option::of("[ -~]{1,12}"))),
         ) {
             // A client certificate belongs to the environment, so importing leaves it out.
-            let certificate = certificate.map(|(certificate, key)| ClientCertificate { certificate, key });
+            let certificate = certificate.map(|(certificate, key)| ClientCertificate { certificate, key, passphrase: None });
             let text = command(&request, insecure, certificate.as_ref());
             let back = parse_curl(&text).map_err(|e| TestCaseError::fail(format!("{e}\n{text}")))?;
             prop_assert_eq!(imported(&back), sent(&request), "{}", text);

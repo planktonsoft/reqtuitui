@@ -155,12 +155,13 @@ fn environments(files: &EnvFiles, dir: &Path) -> Result<Vec<Environment>, Box<dy
     let shared = env_text(files.shared, &dir.join(SHARED_FILE))?;
     let private = env_text(files.private, &dir.join(PRIVATE_FILE))?;
     // Each file's client certificate paths are taken from that file's own folder.
-    Ok(
-        env_file::parse(shared.as_deref(), private.as_deref())?.environments_in(
-            &file_folder(files.shared, dir)?,
-            &file_folder(files.private, dir)?,
-        ),
-    )
+    let envs = env_file::parse(shared.as_deref(), private.as_deref())?.environments_in(
+        &file_folder(files.shared, dir)?,
+        &file_folder(files.private, dir)?,
+    );
+    Ok(crate::client_cert::with_variables(envs, |name| {
+        std::env::var(name).ok()
+    }))
 }
 
 /// The absolute folder of the env file `given`, or `dir` where none was given.

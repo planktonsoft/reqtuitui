@@ -178,6 +178,26 @@ pub struct TreeSearch {
     pub previous: usize,
 }
 
+/// A send held until its environment's client certificate key is unlocked: the lock, the
+/// passphrase typed so far, and the request with the environment it goes out under.
+#[derive(Clone)]
+pub struct Unlock {
+    pub lock: crate::client_cert::Lock,
+    pub passphrase: Input,
+    pub request: Box<ApiRequest>,
+    pub env: Option<Environment>,
+}
+
+/// Leaves out the passphrase typed so far, so no debug output shows it.
+impl std::fmt::Debug for Unlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unlock")
+            .field("lock", &self.lock)
+            .field("request", &self.request.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The help overlay for the place it was opened from, with its scroll offset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HelpView {
@@ -262,6 +282,8 @@ pub struct App<'a> {
     pub globals: BTreeMap<String, String>,
     /// The globals popup, when open.
     pub globals_view: Option<crate::globals::GlobalsView>,
+    /// The key passphrase popup, when a send waits for one.
+    pub unlock: Option<Unlock>,
     /// What each request's response handlers did on its latest response, by request id.
     pub handler_results: HashMap<String, HandlerOutcome>,
     /// What each request's pre-request scripts logged for the send in flight, by request
@@ -360,6 +382,7 @@ impl<'a> App<'a> {
             responses: HashMap::new(),
             globals: BTreeMap::new(),
             globals_view: None,
+            unlock: None,
             handler_results: HashMap::new(),
             pre_request_logs: HashMap::new(),
             pending_saves: HashMap::new(),

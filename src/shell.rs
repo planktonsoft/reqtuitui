@@ -260,7 +260,9 @@ fn environments(
 ) -> Result<(Vec<Environment>, Option<String>), Box<dyn Error>> {
     if *files != EnvFiles::default() {
         let dir = absolute(root)?;
-        return Ok((files.environments_in(&dir, &dir), None));
+        let envs = files.environments_in(&dir, &dir);
+        let envs = crate::client_cert::with_variables(envs, |name| std::env::var(name).ok());
+        return Ok((envs, None));
     }
     let old = storage.get_all_environments()?;
     if old.is_empty() {
@@ -456,12 +458,27 @@ impl Shell<'_> {
             }
             Io::CopyToClipboard(_) | Io::CopyFilledCurl { .. } => done(self.copy_io(app, io)),
             Io::SendRequest(..) | Io::RunHandlers { .. } | Io::RunPreRequest { .. } => {
-                done(self.send(worker_message(app, io)).await?)
+                self.work_io(app, io).await
             }
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
             Io::EditText { .. } | Io::CaptureMouse(_) => Ok(self.terminal_io(io)),
             Io::WriteFile { .. } | Io::SaveResponse { .. } => Ok(file_io(io)),
         }
+    }
+
+    /// Hands an effect to the worker, except a request whose environment's key is locked:
+    /// then says so, and sends nothing.
+    async fn work_io(
+        &self,
+        app: &App<'_>,
+        io: Io,
+    ) -> Result<Result<Output, String>, Box<dyn Error>> {
+        if let Io::SendRequest(_, Some(env)) = &io
+            && let Some(lock) = locked(env)
+        {
+            return Ok(Ok(Output::Locked(lock)));
+        }
+        Ok(self.send(worker_message(app, io)).await?.map(Output::from))
     }
 
     /// Performs an effect on the terminal: handing it to the user's editor, or taking or
@@ -764,6 +781,12 @@ fn take_terminal(
     raw_mode(true).map_err(failed(DOING))?;
     execute!(out, EnterAlternateScreen, Hide).map_err(failed(DOING))?;
     enable_input_modes(out, modes).map_err(failed(DOING))
+}
+
+/// The lock on `env`'s client certificate key, read from its files now. Checked here, ahead
+/// of the worker, so the app can ask for the passphrase rather than report a failed send.
+fn locked(env: &Environment) -> Option<crate::client_cert::Lock> {
+    crate::client_cert::lock(env, |path| std::fs::read(path).ok())
 }
 
 /// An error turned into `doing`, a colon, and the error with its causes.
@@ -1712,6 +1735,36 @@ mod tests {
         };
         assert_eq!(sent.id, "s1");
         assert_eq!(jar, app.cookie_jar, "the worker gets a snapshot of the jar");
+
+        // A key that wants a passphrase holds the send; once given, it goes.
+        let p12 = std::path::Path::new("tests/client_cert/me.p12");
+        let mut dev = app.environments[0].clone();
+        dev.client_certificate = Some(crate::client_cert::ClientCertificate {
+            certificate: p12.to_string_lossy().into_owned(),
+            key: None,
+            passphrase: None,
+        });
+        let send =
+            |env: &Environment| Io::SendRequest(Box::new(sample_request("s2")), Some(env.clone()));
+        let Ok(Output::Locked(lock)) = shell.perform(&app, send(&dev)).await.unwrap() else {
+            panic!("expected the send held");
+        };
+        assert_eq!(
+            (lock.environment.as_str(), lock.wrong),
+            (dev.name.as_str(), false)
+        );
+        assert!(requests.try_recv().is_err(), "nothing reached the worker");
+        if let Some(cert) = dev.client_certificate.as_mut() {
+            cert.passphrase = Some(crate::client_cert::Passphrase::new("s3cret"));
+        }
+        assert_eq!(
+            shell.perform(&app, send(&dev)).await.unwrap(),
+            Ok(Output::Nothing)
+        );
+        let Ok(WorkMessage::RunRequest(sent, _, _)) = requests.try_recv() else {
+            panic!("request not sent");
+        };
+        assert_eq!(sent.id, "s2");
 
         let run = Io::RunHandlers {
             id: "s1".into(),

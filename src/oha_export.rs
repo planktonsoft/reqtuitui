@@ -131,6 +131,7 @@ mod tests {
         let certificate = ClientCertificate {
             certificate: "/w/me.crt".into(),
             key: Some("/w/me.key".into()),
+            passphrase: None,
         };
         assert_eq!(
             command(&get, false, Some(&certificate)),

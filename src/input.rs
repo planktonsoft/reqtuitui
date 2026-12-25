@@ -8,16 +8,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent};
+use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 use tui_textarea::CursorMove;
 use uuid::Uuid;
 
 use crate::app::{
     App, AuthForm, AuthTarget, CurrentScreen, Focus, HelpView, HistoryList, NodeType, Pending,
-    PendingDelete, Purpose, TreeSearch, UiMessage, VisibleNode,
+    PendingDelete, Purpose, TreeSearch, UiMessage, Unlock, VisibleNode,
 };
 use crate::auth;
 use crate::body_files;
+use crate::client_cert::Passphrase;
 use crate::cookies::{CookieError, CookieJar};
 use crate::curl_export;
 use crate::errors;
@@ -126,6 +128,8 @@ pub enum Output {
     Text(String),
     /// [`Io::WriteFile`] found a file at its path and left it alone.
     Exists,
+    /// [`Io::SendRequest`] held the request: its environment's key wants a passphrase.
+    Locked(crate::client_cert::Lock),
 }
 
 impl From<()> for Output {
@@ -166,6 +170,9 @@ pub enum Then {
     /// After a Vim yank's copy to the system clipboard: say once that it failed. Where
     /// there is no clipboard, as over SSH, every delete would otherwise say so again.
     WarnClipboardOnce,
+    /// After [`Io::SendRequest`]: ask for the key's passphrase if the send was held, to send
+    /// the request again under the environment once it is typed.
+    SentUnlessLocked(Box<ApiRequest>, Option<Environment>),
 }
 
 impl Io {
@@ -212,8 +219,81 @@ fn take_result(app: &mut App, then: Then, result: Result<Output, String>) {
         Then::AddEnvironment(env) => add_environment(app, env, result.map(drop)),
         Then::ShowHistory { title } => show_history(app, title, result),
         Then::ReplaceText(text_box) => replace_text(app, text_box, result),
+        Then::SentUnlessLocked(request, env) => sent_unless_locked(app, request, env, result),
         _ => {}
     }
+}
+
+/// Opens the passphrase popup for `request` if its send was held for its environment's key,
+/// forgetting the passphrase the app had for that environment, which is wrong.
+fn sent_unless_locked(
+    app: &mut App,
+    request: Box<ApiRequest>,
+    env: Option<Environment>,
+    result: Result<Output, String>,
+) {
+    if let Ok(Output::Locked(lock)) = result {
+        remember_passphrase(app, &lock.environment, None);
+        app.unlock = Some(Unlock {
+            lock,
+            passphrase: Input::default(),
+            request,
+            env,
+        });
+    }
+}
+
+/// Keeps `passphrase` as the key passphrase of the environment `name`, in memory only.
+fn remember_passphrase(app: &mut App, name: &str, passphrase: Option<Passphrase>) {
+    let certs = (app.environments.iter_mut())
+        .filter(|env| env.name == name)
+        .filter_map(|env| env.client_certificate.as_mut());
+    for cert in certs {
+        cert.passphrase = passphrase.clone();
+    }
+}
+
+/// Sends `request` under `env`, unless the shell finds its key locked.
+fn send_effect(request: Box<ApiRequest>, env: Option<Environment>) -> Effect {
+    Effect::new(
+        Io::SendRequest(request.clone(), env.clone()),
+        Then::SentUnlessLocked(request, env),
+    )
+}
+
+/// Sends the held request again with the passphrase typed, which the app keeps for its
+/// environment until it closes.
+fn unlock_key(app: &mut App) -> Vec<Effect> {
+    let Some(unlock) = app.unlock.take() else {
+        return vec![];
+    };
+    let passphrase = Passphrase::new(unlock.passphrase.value());
+    remember_passphrase(app, &unlock.lock.environment, Some(passphrase.clone()));
+    let env = unlock.env.map(|mut env| {
+        if let Some(cert) = env.client_certificate.as_mut() {
+            cert.passphrase = Some(passphrase);
+        }
+        env
+    });
+    vec![send_effect(unlock.request, env)]
+}
+
+/// Drops the held request, saying it was not sent and why.
+fn cancel_unlock(app: &mut App) -> Vec<Effect> {
+    if let Some(unlock) = app.unlock.take() {
+        app.pending_saves.remove(&unlock.request.id);
+        set_status(app, not_unlocked(&unlock.lock));
+    }
+    vec![]
+}
+
+/// The status line when a send is dropped at the passphrase popup.
+fn not_unlocked(lock: &crate::client_cert::Lock) -> String {
+    format!(
+        "❌ Not sent: the {:?} environment's key {:?} needs its passphrase",
+        lock.environment,
+        lock.file_name()
+    )
 }
 
 fn warn_clipboard_once(app: &mut App, result: Result<Output, String>) {
@@ -416,6 +496,11 @@ const POPUPS: &[Popup] = &[
         Context::ConfirmOverwrite,
         None,
     ),
+    (
+        |app| app.unlock.is_some(),
+        Context::KeyPassphrase,
+        Some(PasteInto::Line(TextLine::Passphrase)),
+    ),
 ];
 
 /// Whether the save popup is open at `stage`.
@@ -609,6 +694,12 @@ const TYPING: &[(Context, KeyHandler)] = &[
         }
         vec![]
     }),
+    (Context::KeyPassphrase, |app, key| {
+        if let Some(unlock) = app.unlock.as_mut() {
+            unlock.passphrase.handle_event(&Event::Key(key));
+        }
+        vec![]
+    }),
 ];
 
 /// What each action of the keymap does.
@@ -638,6 +729,8 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
     (Action::Rename, open_rename),
     (Action::CopyResponse, copy_response),
     (Action::OpenSaveResponse, open_save_response),
+    (Action::UnlockKey, unlock_key),
+    (Action::CancelUnlock, cancel_unlock),
     (Action::WriteResponse, write_response),
     (Action::Overwrite, write_response),
     (Action::KeepFile, |app| move_save(app, SaveEvent::Keep)),
@@ -1002,6 +1095,7 @@ enum TextLine {
     Url,
     TreeSearch,
     SavePath,
+    Passphrase,
 }
 
 /// Pastes `text` where typing would go, as one edit: an open popup's field, else the
@@ -1070,7 +1164,15 @@ fn passing_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_
         TextLine::AuthField => app.auth_form.as_mut()?.field_mut(),
         TextLine::Filter => app.response_viewer.filter_line(),
         TextLine::TreeSearch => app.tree_search.as_mut().map(|search| &mut search.query),
+        _ => popup_line(app, line),
+    }
+}
+
+/// The field of the save or passphrase popup that `line` names, if that popup is open.
+fn popup_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_input::Input> {
+    match line {
         TextLine::SavePath => app.save_form.as_mut().map(|form| &mut form.path),
+        TextLine::Passphrase => app.unlock.as_mut().map(|unlock| &mut unlock.passphrase),
         _ => None,
     }
 }
@@ -2074,7 +2176,7 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
     }
     let request = Box::new(req);
     Some(match purpose {
-        Purpose::Send => Effect::new(Io::SendRequest(request, env), Then::Nothing),
+        Purpose::Send => send_effect(request, env),
         Purpose::CopyFilled => {
             let insecure = env.as_ref().is_some_and(|env| env.accept_invalid_certs);
             Effect::report(
@@ -6573,5 +6675,144 @@ mod tests {
         assert!(matches!(on.io, Io::CaptureMouse(true)));
         assert_report(&on, "Mouse on", "❌ Mouse");
         assert!(app.mouse, "F9 works in popups too");
+    }
+
+    /// `app` with its first environment, active, presenting a client certificate whose key
+    /// has `passphrase`.
+    fn with_locked_key(app: &mut App, passphrase: Option<&str>) {
+        app.environments[0].client_certificate = Some(crate::client_cert::ClientCertificate {
+            certificate: "me.p12".into(),
+            key: None,
+            passphrase: passphrase.map(Passphrase::new),
+        });
+        app.active_env_idx = Some(0);
+    }
+
+    fn lock(wrong: bool) -> crate::client_cert::Lock {
+        crate::client_cert::Lock {
+            environment: "Dev".into(),
+            file: "me.p12".into(),
+            wrong,
+        }
+    }
+
+    fn passphrase_of(env: &Environment) -> Option<Passphrase> {
+        env.client_certificate.as_ref()?.passphrase.clone()
+    }
+
+    /// Sends the selected request, and has the shell answer that its key is locked.
+    fn held(app: &mut App, wrong: bool) {
+        let effect = only(step(app, key(KeyCode::F(5))));
+        let Io::SendRequest(..) = effect.io else {
+            panic!("expected a send: {effect:?}");
+        };
+        after(app, effect.then, Ok(Output::Locked(lock(wrong))));
+    }
+
+    #[test]
+    fn a_send_held_for_a_locked_key_asks_then_sends_with_the_passphrase_typed() {
+        let mut app = app();
+        with_locked_key(&mut app, None);
+        held(&mut app, false);
+        let unlock = app.unlock.as_ref().expect("the passphrase popup");
+        assert_eq!(unlock.lock, lock(false));
+        assert_eq!(unlock.request.id, "r1");
+
+        type_text(&mut app, "s3cr");
+        paste_text(&mut app, "et");
+        let effect = only(step(&mut app, key(KeyCode::Enter)));
+        let Io::SendRequest(req, Some(env)) = &effect.io else {
+            panic!("expected the send again: {effect:?}");
+        };
+        assert_eq!(req.id, "r1");
+        assert_eq!(passphrase_of(env), Some(Passphrase::new("s3cret")));
+        assert_eq!(
+            passphrase_of(&app.environments[0]),
+            Some(Passphrase::new("s3cret")),
+            "kept for the next send"
+        );
+        assert_eq!(passphrase_of(&app.environments[1]), None);
+        assert!(app.unlock.is_none());
+        let Then::SentUnlessLocked(again, _) = effect.then else {
+            panic!("the send again is checked too");
+        };
+        assert_eq!(again.id, "r1");
+    }
+
+    #[test]
+    fn a_wrong_passphrase_is_forgotten_and_asked_for_again() {
+        let mut app = app();
+        with_locked_key(&mut app, Some("guess"));
+        held(&mut app, true);
+        assert_eq!(app.unlock.as_ref().map(|u| u.lock.wrong), Some(true));
+        assert_eq!(passphrase_of(&app.environments[0]), None);
+        assert_eq!(app.unlock.as_ref().unwrap().passphrase.value(), "");
+    }
+
+    #[test]
+    fn esc_at_the_passphrase_drops_the_send_and_says_why() {
+        let mut app = app();
+        with_locked_key(&mut app, None);
+        held(&mut app, false);
+        app.pending_saves.insert(
+            "r1".into(),
+            crate::models::SaveTo {
+                path: "out.json".into(),
+                overwrite: false,
+            },
+        );
+        assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+        assert!(app.unlock.is_none());
+        assert!(!app.pending_saves.contains_key("r1"));
+        assert_eq!(
+            status(&app),
+            "❌ Not sent: the \"Dev\" environment's key \"me.p12\" needs its passphrase"
+        );
+    }
+
+    #[test]
+    fn a_send_the_shell_made_or_failed_asks_for_nothing() {
+        for result in [Ok(Output::Nothing), Err("worker gone".to_string())] {
+            let mut app = app();
+            with_locked_key(&mut app, None);
+            let effect = only(step(&mut app, key(KeyCode::F(5))));
+            after(&mut app, effect.then, result);
+            assert!(app.unlock.is_none());
+        }
+    }
+
+    #[test]
+    fn keys_at_the_passphrase_popup_type_into_it_not_the_panes() {
+        let mut app = app();
+        with_locked_key(&mut app, None);
+        held(&mut app, false);
+        let url = app.url_input.value().to_string();
+        type_text(&mut app, "q?x");
+        step(&mut app, key(KeyCode::Backspace));
+        assert_eq!(app.unlock.as_ref().unwrap().passphrase.value(), "q?");
+        assert_eq!(app.url_input.value(), url);
+        assert!(
+            !matches!(app.current_screen, CurrentScreen::Exiting),
+            "q doesn't quit"
+        );
+    }
+
+    #[test]
+    fn unlock_and_cancel_without_a_popup_do_nothing() {
+        let mut app = app();
+        assert!(unlock_key(&mut app).is_empty());
+        assert!(cancel_unlock(&mut app).is_empty());
+        assert_eq!(status(&app), "");
+    }
+
+    #[test]
+    fn the_unlock_debug_output_leaves_out_the_passphrase() {
+        let mut app = app();
+        with_locked_key(&mut app, None);
+        held(&mut app, false);
+        type_text(&mut app, "s3cret");
+        let shown = format!("{:?}", app.unlock);
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("me.p12"), "{shown}");
     }
 }

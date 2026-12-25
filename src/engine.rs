@@ -572,7 +572,12 @@ impl HttpManager {
                 .as_deref()
                 .zip(key.as_deref())
                 .map(|(path, bytes)| client_cert::Pem { path, bytes }),
-        )?;
+            cert.passphrase.as_ref(),
+        )
+        .map_err(|source| client_cert::EnvCertError {
+            environment: env.map(|env| env.name.clone()).unwrap_or_default(),
+            source,
+        })?;
         Ok(Some(Identity {
             certificate: cert.certificate.clone(),
             pem,
@@ -1104,9 +1109,100 @@ mod tests {
             client_certificate: Some(crate::client_cert::ClientCertificate {
                 certificate: certificate.to_string_lossy().into_owned(),
                 key: key.map(|key| key.to_string_lossy().into_owned()),
+                passphrase: None,
             }),
             ..environment(true)
         }
+    }
+
+    /// `key_pem`, a plain PKCS#8 key, encrypted with `passphrase` as openssl writes it.
+    fn encrypted(key_pem: &str, passphrase: &str) -> String {
+        use pkcs8::pkcs5::pbes2::Parameters;
+        let (_, der) = pkcs8::der::Document::from_pem(key_pem).unwrap();
+        let params = Parameters::generate_pbkdf2_sha256_aes256cbc(2048, &[7; 16], [9; 16]).unwrap();
+        let info = pkcs8::PrivateKeyInfoRef::try_from(der.as_bytes()).unwrap();
+        let secret = info.encrypt_with_params(params, passphrase).unwrap();
+        secret
+            .to_pem("ENCRYPTED PRIVATE KEY", pkcs8::LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    /// `cert_pem` and `key_pem` as a PKCS#12 bundle locked with `passphrase`.
+    fn bundled(cert_pem: &str, key_pem: &str, passphrase: &str) -> Vec<u8> {
+        use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
+        let der = |pem: &str| {
+            pkcs8::der::Document::from_pem(pem)
+                .unwrap()
+                .1
+                .as_bytes()
+                .to_vec()
+        };
+        let key = PrivateKey::from_der(&der(key_pem)).unwrap();
+        let cert = Certificate::from_der(&der(cert_pem)).unwrap();
+        let mut store = KeyStore::new();
+        let chain = PrivateKeyChain::new(vec![1u8], key, [cert]);
+        store.add_entry("me", KeyStoreEntry::PrivateKeyChain(chain));
+        store.writer(passphrase).write().unwrap()
+    }
+
+    fn locked(
+        certificate: &std::path::Path,
+        key: Option<&std::path::Path>,
+        passphrase: Option<&str>,
+    ) -> Environment {
+        let mut env = presenting(certificate, key);
+        if let Some(cert) = env.client_certificate.as_mut() {
+            cert.passphrase = passphrase.map(crate::client_cert::Passphrase::new);
+        }
+        env
+    }
+
+    #[tokio::test]
+    async fn a_locked_key_is_presented_once_its_passphrase_is_given() {
+        let (addr, cert, key) = client_certificate_server().await;
+        let dir = written(&[
+            ("me.crt", &cert),
+            ("locked.key", &encrypted(&key, "s3cret")),
+        ]);
+        std::fs::write(dir.join("me.p12"), bundled(&cert, &key, "s3cret")).unwrap();
+        let manager = HttpManager::new().unwrap();
+        let url = format!("https://{addr}/");
+        let send = |env: Environment| {
+            let manager = &manager;
+            let url = url.clone();
+            async move {
+                manager
+                    .execute(get_request(url), Some(&env), &CookieJar::default())
+                    .await
+            }
+        };
+        let (crt, locked_key, p12) = (
+            dir.join("me.crt"),
+            dir.join("locked.key"),
+            dir.join("me.p12"),
+        );
+
+        for env in [
+            locked(&crt, Some(&locked_key), Some("s3cret")),
+            locked(&p12, None, Some("s3cret")),
+        ] {
+            assert_eq!(send(env).await.unwrap().status_code, 200);
+        }
+        for (env, wrong) in [
+            (locked(&crt, Some(&locked_key), None), false),
+            (locked(&p12, None, Some("guess")), true),
+        ] {
+            let err = send(env).await.unwrap_err().to_string();
+            let why = match wrong {
+                true => "the passphrase doesn't open the key",
+                false => "the key is protected by a passphrase, and none was given",
+            };
+            assert!(err.ends_with(why), "{err}");
+            assert!(err.contains("REQTUITUI_CERT_PASSPHRASE_DEV"), "{err}");
+            assert!(!err.contains("s3cret") && !err.contains("guess"), "{err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
