@@ -187,10 +187,26 @@ A server that asks for a client certificate (mutual TLS) gets the one the enviro
 { "staging": { "SSLConfiguration": { "clientCertificate": "certs/me.crt", "clientCertificateKey": "certs/me.key" } } }
 ```
 
-- Both are PEM files. Leave `clientCertificateKey` out when the key is in the certificate's own file. A PKCS#12 bundle (`.p12`, `.pfx`) isn't read: convert it with `openssl pkcs12 -in me.p12 -nodes -out me.pem`. A key with a passphrase isn't supported yet, nor an X.509 version 1 certificate (what `openssl x509 -req` makes without `-extfile`): sign it with v3 extensions such as `extendedKeyUsage=clientAuth`.
+- Both are PEM files. Leave `clientCertificateKey` out when the key is in the certificate's own file. A PKCS#12 bundle (`.p12`, `.pfx`) can be named as `clientCertificate` with no key: it holds both. An X.509 version 1 certificate (what `openssl x509 -req` makes without `-extfile`) isn't read: sign it with v3 extensions such as `extendedKeyUsage=clientAuth`.
+- A key with a passphrase (see [Keys with a passphrase](#keys-with-a-passphrase)) is an encrypted PEM key (`BEGIN ENCRYPTED PRIVATE KEY`, what `openssl pkcs8 -topk8` writes) or a PKCS#12 bundle. A key in the old OpenSSL format (`Proc-Type: 4,ENCRYPTED`) isn't read: convert it with `openssl pkcs8 -topk8 -in old.key -out new.key`.
 - A relative path is taken from the folder of the env file that names it; each setting may be in either file, the private one winning. Keep the paths in the private file when they differ per person.
 - The files are read at each send, so a renewed certificate is picked up without a restart. A file that is missing or isn't a PEM certificate or key stops that request, naming the file and what is wrong with it.
 - The app, `run`, `send`, `mcp` and `load` present it. While the active environment has one, the status bar names it (`🪪 client certificate me.crt`) and the environment list marks it. Saving the environment from the app keeps both settings.
+
+##### Keys with a passphrase
+
+JetBrains HTTP Client marks such a key with `"hasCertificatePassphrase": true` and keeps the passphrase in its own password store. reqtuitui finds it here, first one first:
+
+1. the environment variable `REQTUITUI_CERT_PASSPHRASE_<ENV>`, where `<ENV>` is the environment's name in capitals with each character other than a letter or digit as `_` (`dev-eu` reads `REQTUITUI_CERT_PASSPHRASE_DEV_EU`);
+2. `"clientCertificatePassphrase"` in the environment's `SSLConfiguration` in the private file, `http-client.private.env.json` (never the shared one, which is committed):
+
+```json
+{ "staging": { "SSLConfiguration": { "clientCertificatePassphrase": "s3cret" } } }
+```
+
+- In the app, when neither has it (or it's wrong), the first send in that environment opens a popup naming the environment and the key's file, the passphrase typed shown as dots. **`Enter`** sends with it; a wrong one opens the popup again, saying so. **`Esc`** doesn't send. The app keeps the passphrase in memory until it closes.
+- `run`, `send`, `mcp` and `load` never ask: a missing or wrong passphrase stops the request, naming the environment, the key file and both places above.
+- The passphrase is never saved, logged, kept in history or put in a curl copy or `export oha`. A `y` or `Y` copy of a request whose environment presents a PKCS#12 bundle adds `--cert-type P12`, and curl asks for the passphrase. oha reads only PEM files.
 
 Environments saved by earlier versions in the local database are moved to these files on first start. Every value goes to the private file, as reqtuitui can't tell which ones are secrets; move the others above the `# private` line to share them.
 
@@ -394,7 +410,7 @@ curl \
 
 - **`y`** keeps `{{variables}}` as written and adds no cookies from the jar, so nothing secret is copied. **`Y`** fills in globals, request variables and the active environment, and adds the jar's cookies for the URL (a `Cookie` header on the request wins a clash), so the command sends what the app would. The status line warns that it may hold secrets.
 - The command copies what is in the editors, saved or not. Headers come sorted by name, one per name, as the app holds them. The `Content-Type` the body type implies is added when the request sets none.
-- `-L` follows redirects, as the app does; `-k` is added when the active environment turns certificate checks off, and `--cert` and `--key`, with absolute paths, when it has a [client certificate](#client-certificates).
+- `-L` follows redirects, as the app does; `-k` is added when the active environment turns certificate checks off, and `--cert` and `--key`, with absolute paths, when it has a [client certificate](#client-certificates) (with `--cert-type P12` for a PKCS#12 bundle; never its passphrase).
 - Every word is quoted for a POSIX shell (bash, zsh), and the app's own curl import (`Ctrl + O`) reads the command back as the same request. It skips `--cert` and `--key`, as the client certificate belongs to the environment.
 
 ### Chaining requests
@@ -780,7 +796,7 @@ rename = ["f10"]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `key_passphrase`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 

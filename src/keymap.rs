@@ -39,6 +39,8 @@ pub enum Context {
     SaveResponse,
     /// Whether to replace the file already at that path.
     ConfirmOverwrite,
+    /// The passphrase of an environment's client certificate key.
+    KeyPassphrase,
     Help,
 }
 
@@ -73,6 +75,7 @@ const TITLES: &[(Context, &str)] = &[
     (Context::ConfirmDelete, "Delete?"),
     (Context::SaveResponse, "Save response"),
     (Context::ConfirmOverwrite, "Replace file?"),
+    (Context::KeyPassphrase, "Key passphrase"),
     (Context::Help, "Help"),
 ];
 
@@ -167,6 +170,8 @@ pub enum Action {
     CloseSaveResponse,
     Overwrite,
     KeepFile,
+    UnlockKey,
+    CancelUnlock,
 }
 
 /// A key and the modifiers held with it. A letter's case is in its character, so Shift is
@@ -608,6 +613,13 @@ pub const BINDINGS: &[Binding] = &[
     row(C::SaveResponse, &[ENTER], A::WriteResponse, "Save"),
     row(C::SaveResponse, &[ESC], A::CloseSaveResponse, "Cancel"),
     row(
+        C::KeyPassphrase,
+        &[ENTER],
+        A::UnlockKey,
+        "Send with this passphrase",
+    ),
+    row(C::KeyPassphrase, &[ESC], A::CancelUnlock, "Don't send"),
+    row(
         C::ConfirmOverwrite,
         &[ch('y'), ch('Y'), ENTER],
         A::Overwrite,
@@ -668,6 +680,7 @@ pub const TYPES_TEXT: &[Context] = &[
     Context::Rename,
     Context::Auth,
     Context::SaveResponse,
+    Context::KeyPassphrase,
 ];
 
 /// Keys that always do what they do, whatever the user's settings, so no setting can leave

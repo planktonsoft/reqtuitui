@@ -26,6 +26,9 @@ const VERIFY: &str = "verifyHostCertificate";
 /// The keys in it that name a client certificate's PEM file and its key's.
 const CLIENT_CERTIFICATE: &str = "clientCertificate";
 const CLIENT_CERTIFICATE_KEY: &str = "clientCertificateKey";
+/// The key in the private file's `SSLConfiguration` that holds the key's passphrase. It is
+/// read from the private file alone, as one in the shared file would be committed.
+const CLIENT_CERTIFICATE_PASSPHRASE: &str = "clientCertificatePassphrase";
 
 /// Where JetBrains keeps an environment's auth configs: `"Security": {"Auth": {id: {...}}}`.
 const SECURITY: &str = "Security";
@@ -137,6 +140,7 @@ impl EnvFiles {
                 key: cert
                     .key
                     .map(|key| rooted(env, CLIENT_CERTIFICATE_KEY, &key)),
+                ..cert
             });
         }
         envs
@@ -354,6 +358,8 @@ fn client_certificate(
     Some(crate::client_cert::ClientCertificate {
         certificate: setting(CLIENT_CERTIFICATE)?,
         key: setting(CLIENT_CERTIFICATE_KEY),
+        passphrase: ssl_text(private, CLIENT_CERTIFICATE_PASSPHRASE)
+            .map(crate::client_cert::Passphrase::new),
     })
 }
 
@@ -561,6 +567,29 @@ mod tests {
     }
 
     #[test]
+    fn a_key_passphrase_is_read_from_the_private_file_alone_and_never_written() {
+        use crate::client_cert::Passphrase;
+        let read = files(
+            json!({
+                "dev": {"SSLConfiguration": {"clientCertificate": "me.p12"}},
+                "ci": {"SSLConfiguration": {
+                    "clientCertificate": "me.p12", "clientCertificatePassphrase": "committed"
+                }}
+            }),
+            json!({"dev": {"SSLConfiguration": {"clientCertificatePassphrase": "s3cret"}}}),
+        );
+        let passphrases: Vec<_> = read
+            .environments_in(Path::new("/team"), Path::new("/me"))
+            .into_iter()
+            .map(|env| env.client_certificate.and_then(|cert| cert.passphrase))
+            .collect();
+        assert_eq!(passphrases, [Some(Passphrase::new("s3cret")), None]);
+
+        let saved = read.with_environments(&read.environments());
+        assert_eq!(saved, read, "a save keeps the files as they were");
+    }
+
+    #[test]
     fn a_client_certificate_is_read_private_first_and_kept_on_save() {
         use crate::client_cert::ClientCertificate;
         let read = files(
@@ -581,6 +610,7 @@ mod tests {
             Some(ClientCertificate {
                 certificate: certificate.into(),
                 key: key.map(str::to_string),
+                passphrase: None,
             })
         };
         assert_eq!(

@@ -89,6 +89,10 @@ const POPUPS: &[Popup] = &[
         |app| app.save_form.as_ref().is_some_and(|form| form.replaces()),
         |f, app| render_overwrite_popup(f, app),
     ),
+    (
+        |app| app.unlock.is_some(),
+        |f, app| render_unlock_popup(f, app),
+    ),
     // Last, so it sits on top of the popup it was opened from.
     (|app| app.help.is_some(), |f, app| render_help(f, app)),
 ];
@@ -582,6 +586,42 @@ fn render_save_popup(f: &mut Frame, app: &App) {
     let cursor = form.path.visual_cursor().saturating_sub(scroll);
     f.set_cursor_position(Position {
         x: area.x + 1 + u16::try_from(cursor).unwrap_or(u16::MAX),
+        y: area.y + 1,
+    });
+}
+
+/// The passphrase for an environment's key, typed as dots, under the key's file; after a
+/// wrong one, a line saying so.
+fn render_unlock_popup(f: &mut Frame, app: &App) {
+    let Some(unlock) = &app.unlock else {
+        return;
+    };
+    let width = f.area().width.min(70);
+    let [area] = Layout::vertical([Constraint::Length(4)])
+        .flex(Flex::Center)
+        .areas(f.area());
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(area);
+    f.render_widget(Clear, area);
+    let lock = &unlock.lock;
+    let note = match lock.wrong {
+        true => format!("Wrong passphrase for {}; try again", lock.file_name()),
+        false => format!("Key: {}", lock.file_name()),
+    };
+    let block = Block::default()
+        .title(format!(" Key passphrase for {:?} ", lock.environment))
+        .title_bottom(Line::from(" Enter send, Esc don't send ").right_aligned())
+        .borders(Borders::ALL)
+        .border_style(app.theme.focused());
+    let dots = "\u{2022}".repeat(unlock.passphrase.value().chars().count());
+    let text = vec![
+        Line::from(dots.clone()),
+        Line::from(note).style(app.theme.status(lock.wrong)),
+    ];
+    f.render_widget(Paragraph::new(text).block(block), area);
+    f.set_cursor_position(Position {
+        x: area.x + 1 + u16::try_from(dots.chars().count()).unwrap_or(u16::MAX),
         y: area.y + 1,
     });
 }
@@ -1312,6 +1352,57 @@ mod tests {
         );
     }
 
+    fn unlocking(app: &mut App, typed: &str, wrong: bool) {
+        let mut passphrase = tui_input::Input::default();
+        passphrase = passphrase.with_value(typed.into());
+        app.unlock = Some(crate::app::Unlock {
+            lock: crate::client_cert::Lock {
+                environment: "dev".into(),
+                file: "certs/me.p12".into(),
+                wrong,
+            },
+            passphrase,
+            request: Box::new(match &sample_app().root_collection.items[0] {
+                CollectionItem::Request(req) => req.clone(),
+                CollectionItem::Folder(_) => unreachable!("the sample's first item is a request"),
+            }),
+            env: None,
+        });
+    }
+
+    #[test]
+    fn the_passphrase_popup_shows_dots_never_the_passphrase() {
+        let mut app = sample_app();
+        unlocking(&mut app, "s3cret", false);
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains("Key passphrase for \"dev\"")
+                && screen.contains("Enter send, Esc don't send"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"),
+            "{screen}"
+        );
+        assert!(screen.contains("Key: me.p12"), "{screen}");
+        assert!(!screen.contains("s3cret"), "{screen}");
+    }
+
+    #[test]
+    fn the_passphrase_popup_says_when_the_last_one_was_wrong() {
+        let mut app = sample_app();
+        unlocking(&mut app, "", true);
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains("Wrong passphrase for me.p12; try again"),
+            "{screen}"
+        );
+    }
+
     #[test]
     fn render_draws_each_open_popup() {
         let setters: [fn(&mut App); 10] = [
@@ -1485,6 +1576,7 @@ mod tests {
             client_certificate: Some(crate::client_cert::ClientCertificate {
                 certificate: "/w/http/certs/me.crt".into(),
                 key: None,
+                passphrase: None,
             }),
             ..environment("Prod", false)
         };
@@ -1524,6 +1616,7 @@ mod tests {
             client_certificate: Some(crate::client_cert::ClientCertificate {
                 certificate: "me.pem".into(),
                 key: None,
+                passphrase: None,
             }),
             ..environment("Prod", true)
         };
