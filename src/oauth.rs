@@ -224,7 +224,7 @@ pub fn with_tokens(mut request: ApiRequest, tokens: &HashMap<String, String>) ->
             })
             .into_owned()
     };
-    request.url = fill(&request.url);
+    request.url = crate::sent_url::fill_all(&request.url, fill);
     request.headers = request
         .headers
         .iter()
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(ids, ["a", "b", "c"]);
         let tokens = HashMap::from([("a".into(), "TA".into()), ("b".into(), "TB".into())]);
         let filled = with_tokens(req, &tokens);
-        assert_eq!(filled.url, "http://h/TB");
+        assert_eq!(crate::sent_url::sent(&filled.url), "http://h/TB");
         assert_eq!(filled.headers["Authorization"], "Bearer TA");
         assert_eq!(
             filled.body.content.as_deref(),

@@ -59,7 +59,7 @@ fn oha(args: &[String]) -> Result<Command, String> {
 /// `load` sends: a GraphQL request as its JSON `POST`. A WebSocket request is a
 /// conversation, not one exchange, so it has none and is refused.
 pub fn over_http(request: ApiRequest) -> Result<ApiRequest, String> {
-    let url = request.url.clone();
+    let url = crate::sent_url::unmarked(&request.url);
     match request.method {
         HttpMethod::WEBSOCKET => Err(format!(
             "WEBSOCKET {url} is a conversation, not one HTTP request: \

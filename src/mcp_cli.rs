@@ -205,9 +205,11 @@ mod tests {
     fn fake(sent: Sent) -> impl Executor + Clone {
         move |req: ApiRequest, env: Option<Environment>, _jar| -> Execution {
             let env = env.map_or("-".into(), |e| e.name);
-            sent.lock()
-                .unwrap()
-                .push(format!("{:?} {} {env}", req.method, req.url));
+            sent.lock().unwrap().push(format!(
+                "{:?} {} {env}",
+                req.method,
+                crate::sent_url::unmarked(&req.url)
+            ));
             Box::pin(async move {
                 Ok(ApiResponse {
                     messages: None,
@@ -215,7 +217,7 @@ mod tests {
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: r#"{"token":"t-1"}"#.into(),
                     duration_ms: 3,
-                    url: req.url.clone(),
+                    url: crate::sent_url::unmarked(&req.url),
                     raw: None,
                 })
             })

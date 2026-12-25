@@ -230,7 +230,8 @@ pub fn filled(
 ) -> ApiRequest {
     let parser = TemplateParser::new();
     let fill = |text: &str| parser.parse_string(text, env);
-    request.url = fill(&request.url);
+    // Marked, not yet encoded: tokens may be filled in after, and the copy encodes it.
+    request.url = crate::sent_url::fill_all(&request.url, fill);
     request.headers = request
         .headers
         .iter()
@@ -247,7 +248,7 @@ pub fn filled(
 /// `request` with the cookies `jar` holds for its URL at time `now` merged into its
 /// `Cookie` header; a URL that doesn't parse gets none.
 fn with_jar_cookies(mut request: ApiRequest, jar: &CookieJar, now: i64) -> ApiRequest {
-    let Ok(url) = Url::parse(&request.url) else {
+    let Ok(url) = Url::parse(&crate::sent_url::sent(&request.url)) else {
         return request;
     };
     let own = request
@@ -538,7 +539,7 @@ mod tests {
         req.url = "{{base}}/a".into();
         let env = env(&[("base", "https://h"), ("tok", "s3"), ("name", "Auth")]);
         let sent = filled(req, Some(&env), &CookieJar::default(), 0);
-        assert_eq!(sent.url, "https://h/a");
+        assert_eq!(crate::sent_url::sent(&sent.url), "https://h/a");
         assert_eq!(
             sent.headers,
             HashMap::from([("X-Auth".to_string(), "Bearer s3".to_string())])

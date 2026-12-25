@@ -18,6 +18,7 @@ use crate::errors;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, RequestBody};
 use crate::oauth::{self, ClientCredentials, Token};
 use crate::parser::TemplateParser;
+use crate::sent_url;
 use crate::websocket;
 use crate::websocket_client;
 
@@ -596,12 +597,19 @@ impl HttpManager {
             let token = self.token_for(&id, env).await.map_err(|why| RequestError {
                 stage: RequestStage::Token { id: id.clone() },
                 method: map_method(req.method.clone()),
-                url: self.parser.parse_string(&req.url, env),
+                url: self.sent_url(&req.url, env),
                 source: why.into(),
             })?;
             tokens.insert(id, token);
         }
         Ok(oauth::with_tokens(req, &tokens))
+    }
+
+    /// `url` with `env` filled in, as it goes out: see [`sent_url`].
+    fn sent_url(&self, url: &str, env: Option<&Environment>) -> String {
+        sent_url::sent(&sent_url::fill_all(url, |p| {
+            self.parser.parse_string(p, env)
+        }))
     }
 
     /// The access token for the auth config `id` of `env`.
@@ -723,7 +731,7 @@ impl HttpManager {
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let req = self.with_tokens(req, env).await?;
-        let url = self.parser.parse_string(&req.url, env);
+        let url = self.sent_url(&req.url, env);
         let error = |stage, source: BoxError| RequestError {
             stage,
             method: map_method(HttpMethod::WEBSOCKET),
@@ -789,7 +797,7 @@ impl HttpManager {
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
         let req_data = self.with_tokens(req_data, active_env).await?;
-        let parsed_url = self.parser.parse_string(&req_data.url, active_env);
+        let parsed_url = self.sent_url(&req_data.url, active_env);
         let directives = req_data.directives.clone();
         let method = map_method(req_data.method.clone());
         let error = |stage, source: BoxError| RequestError {
@@ -864,7 +872,7 @@ impl HttpManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{BodyType, HttpMethod, RequestBody};
+    use crate::models::{BodyType, EnvVariable, HttpMethod, RequestBody};
     use reqwest::header::SET_COOKIE;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpSocket};
@@ -1434,6 +1442,50 @@ mod tests {
         headers.insert(COOKIE, HeaderValue::from_bytes(b"x=\xff").unwrap());
         add_jar_cookies(&mut headers, &jar, &url, now);
         assert_eq!(headers.get(COOKIE).unwrap().as_bytes(), b"x=\xff");
+    }
+
+    /// A server that answers one request with its request line's target as the body.
+    async fn echo_target() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let target = head.split(' ').nth(1).unwrap_or_default().to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{target}",
+                target.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn the_query_goes_out_with_each_filled_value_encoded_as_ijhttp_sends_it() {
+        let addr = echo_target().await;
+        // A global filled in before the engine, as the app and `run` do, then the
+        // environment, which the engine fills.
+        let globals = [("g".to_string(), "a=b&c d".to_string())].into();
+        let written = format!("http://{addr}/me/{{{{e}}}}?g={{{{g}}}}&e={{{{e}}}}&w=a+b");
+        let req =
+            crate::variables::fill_request(get_request(written), &globals, &|_| Err("none".into()))
+                .unwrap();
+        let mut env = environment(false);
+        env.variables = vec![EnvVariable {
+            key: "e".into(),
+            value: "x y/z".into(),
+            enabled: true,
+            private: false,
+        }];
+        let response = HttpManager::new()
+            .unwrap()
+            .execute(req, Some(&env), &CookieJar::default())
+            .await
+            .unwrap();
+        assert_eq!(response.body, "/me/x%20y/z?g=a%3Db%26c+d&e=x+y%2Fz&w=a%2Bb");
     }
 
     #[tokio::test]

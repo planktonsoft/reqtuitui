@@ -268,19 +268,25 @@ mod tests {
     {
         move |req, env, _jar| {
             let env = env.map_or("-".into(), |e| e.name);
-            sent.lock().unwrap().push(format!("{} {env}", req.url));
+            sent.lock()
+                .unwrap()
+                .push(format!("{} {env}", crate::sent_url::unmarked(&req.url)));
             Box::pin(async move {
                 tokio::time::sleep(wait).await;
-                if req.url.contains("fail") {
+                if crate::sent_url::unmarked(&req.url).contains("fail") {
                     return Err("send GET: refused".to_string());
                 }
                 Ok(ApiResponse {
                     messages: None,
-                    status_code: if req.url.contains("500") { 500 } else { 200 },
+                    status_code: if crate::sent_url::unmarked(&req.url).contains("500") {
+                        500
+                    } else {
+                        200
+                    },
                     headers: vec![("content-type".into(), "application/json".into())],
                     body: r#"{"token":"t-1"}"#.into(),
                     duration_ms: 3,
-                    url: req.url.clone(),
+                    url: crate::sent_url::unmarked(&req.url),
                     raw: None,
                 })
             })

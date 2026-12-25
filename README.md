@@ -155,10 +155,27 @@ GET {{base}}/orders
 ```
 
 - A line applies to the requests above it too. A line inside a request's body is body text.
-- Set each name once. Of two lines for the same name, reqtuitui uses the later one everywhere in the file; JetBrains' `ijhttp` was seen filling such a name as empty.
+- Set each name once. Of two lines for the same name, reqtuitui uses the later one everywhere in the file; JetBrains' `ijhttp` was seen filling such a name as empty, and leaving it unfilled.
 - `{{name}}` is filled from, in order: the request variables a pre-request script sets, the file's in-place variables, the globals, then the environment.
 - A value can use other names: `{{host}}` in `@base` is filled from the in-place variables before it or the globals, else from the environment.
 - They apply in the app, `Y`, `run`, `send`, `mcp`, `load` and `export`. The app keeps the lines as written; change them in the file (`F6` opens your editor). `list` leaves a name an in-place variable sets out of `needs`, but lists what its value needs, such as `host` above.
+
+### Filled values in a URL
+
+A URL's query goes out encoded as JetBrains' `ijhttp` sends it, so a filled value can't break it apart. With `@q = a=b&c d`:
+
+```http
+GET https://example.com/search?q={{q}}&page=2
+```
+
+goes out as `https://example.com/search?q=a%3Db%26c+d&page=2`.
+
+- The query is split into `name=value` pairs as written, on `&` and then at the first `=`. Each name and value is filled, any `%XX` in it is decoded, and it is form-encoded: letters, digits and `. - * _` stay, a space becomes `+`, and anything else becomes `%XX`.
+- This holds for every value: the environment, in-place variables, globals, request variables, dynamic variables and tokens. It holds for a query written by hand too: `a+b` goes out as `a%2Bb`, `x%20y` as `x+y`, and a `#` in the query as `%23`.
+- A query that is one variable and nothing else (`?{{query}}`) is filled first, then split into pairs, so `query` can hold several (`page=2&sort=name`).
+- The path goes out as filled, not encoded.
+- An empty pair (`&&`) is left out, and `name=` goes out as `name`, as `ijhttp` sends it. A `%` without two hex digits after it goes out as `%25`; `ijhttp` refuses such a request.
+- The app, `run`, `send`, `mcp`, `load`, `Y` and `export oha` send the same URL. `y` copies the URL as written.
 
 ### Environments on disk
 
