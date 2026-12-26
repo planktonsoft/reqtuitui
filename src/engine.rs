@@ -1161,17 +1161,24 @@ mod tests {
         assert!(!err.contains("s3cret"), "{err}");
     }
 
+    /// A test server's TLS settings, up to whether it asks for client certificates.
+    fn server_tls() -> tokio_rustls::rustls::ConfigBuilder<
+        tokio_rustls::rustls::ServerConfig,
+        tokio_rustls::rustls::WantsVerifier,
+    > {
+        tokio_rustls::rustls::ServerConfig::builder_with_provider(websocket_client::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+    }
+
     /// An HTTPS server on 127.0.0.1 with a freshly generated self-signed certificate, so no
     /// client can verify it. It answers every request with 200 "ok".
     async fn self_signed_https_server() -> std::net::SocketAddr {
-        use tokio_rustls::rustls::{
-            ServerConfig,
-            pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
-        };
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
         let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
-        let config = ServerConfig::builder()
+        let config = server_tls()
             .with_no_client_auth()
             .with_single_cert(vec![issued.cert.der().clone()], key)
             .unwrap();
@@ -1193,7 +1200,7 @@ mod tests {
             BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         };
         use tokio_rustls::rustls::{
-            RootCertStore, ServerConfig,
+            RootCertStore,
             pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
             server::WebPkiClientVerifier,
         };
@@ -1212,12 +1219,15 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(ca.der().clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
-            .build()
-            .unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            websocket_client::provider(),
+        )
+        .build()
+        .unwrap();
         let server = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(server.signing_key.serialize_der()));
-        let config = ServerConfig::builder()
+        let config = server_tls()
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![server.cert.der().clone()], key)
             .unwrap();
@@ -1973,7 +1983,7 @@ mod tests {
         use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
-        tokio_rustls::rustls::ServerConfig::builder()
+        server_tls()
             .with_no_client_auth()
             .with_single_cert(vec![issued.cert.der().clone()], key)
             .unwrap()
