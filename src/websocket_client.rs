@@ -69,7 +69,8 @@ pub fn tls(
     accept_invalid_certs: bool,
     identity: Option<&[u8]>,
 ) -> Result<ClientConfig, rustls::Error> {
-    let builder = ClientConfig::builder();
+    let builder =
+        ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?;
     let builder = match accept_invalid_certs {
         true => builder
             .dangerous()
@@ -99,6 +100,12 @@ fn identity_parts(
     Ok((certificates, key))
 }
 
+/// The cryptography TLS runs on: aws-lc-rs, named here because rustls deprecates picking one
+/// for the whole process.
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// Accepts any server certificate, for an environment with certificate checks off.
 /// Signatures are still checked, so the handshake itself stays sound.
 #[derive(Debug)]
@@ -106,7 +113,7 @@ struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
 
 impl AnyCertificate {
     fn new() -> Self {
-        Self(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        Self(provider())
     }
 }
 
