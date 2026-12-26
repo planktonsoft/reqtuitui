@@ -63,6 +63,9 @@ pub enum HttpMethod {
     /// A WebSocket conversation: its body is the messages to send (see
     /// [`crate::websocket`]).
     WEBSOCKET,
+    /// A `run` block: it sends requests of other files instead of one of its own (see
+    /// [`crate::reuse`]).
+    RUN,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -96,8 +99,9 @@ pub struct ApiRequest {
     #[serde(default)]
     pub pre_request: Vec<Handler>,
     /// Where a `>> path` (or `>>! path`) line after the request saves its response's body.
+    /// Boxed, as `directives` is.
     #[serde(default)]
-    pub save_to: Option<SaveTo>,
+    pub save_to: Option<Box<SaveTo>>,
     /// What its `# @` lines ask of its send: redirects, the jar, timeouts, history.
     /// Boxed: most requests have none, and the tree holds requests by value.
     #[serde(default)]
@@ -106,6 +110,10 @@ pub struct ApiRequest {
     /// variables and before the globals. The file keeps them; saving writes none.
     #[serde(default)]
     pub in_place: crate::in_place::InPlace,
+    /// The paths on its file's `import` lines, as written: the files whose requests it may
+    /// name. The file keeps them; saving writes none.
+    #[serde(default)]
+    pub imports: Vec<String>,
     // No `deny_unknown_fields`: requests saved by older versions still carry
     // the removed `pre_script`/`post_script` fields and must keep loading.
 }

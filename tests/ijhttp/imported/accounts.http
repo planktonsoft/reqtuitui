@@ -1,0 +1,21 @@
+@where = imported
+
+### login
+POST http://{{host}}/login
+Content-Type: application/json
+
+{"user": "{{user}}"}
+
+> {%
+    client.global.set("token", response.body.token);
+%}
+
+### A title
+# @name tagged
+GET http://{{host}}/tagged
+
+### Two words
+GET http://{{host}}/two-words
+
+### variables
+GET http://{{host}}/variables?where={{where}}&only={{only}}&spaced={{spaced}}

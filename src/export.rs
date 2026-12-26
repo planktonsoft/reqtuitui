@@ -65,6 +65,10 @@ pub fn over_http(request: ApiRequest) -> Result<ApiRequest, String> {
             "WEBSOCKET {url} is a conversation, not one HTTP request: \
              curl, oha and load can't send it"
         )),
+        HttpMethod::RUN => Err(format!(
+            "'run {url}' sends other files' requests, not one of its own: name one of those \
+             to curl, oha or load"
+        )),
         _ => crate::graphql::sent(request).map_err(|why| format!("body of POST {url}: {why}")),
     }
 }
@@ -76,6 +80,7 @@ mod tests {
     fn request(method: HttpMethod, body: &str) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: "1".into(),
             name: "chat".into(),
             url: "ws://h/chat".into(),
@@ -96,6 +101,15 @@ mod tests {
     fn parts(request: &ApiRequest) -> (HttpMethod, String, Option<String>) {
         let content = request.body.content.clone();
         (request.method.clone(), request.url.clone(), content)
+    }
+
+    #[test]
+    fn a_run_block_has_no_request_of_its_own_to_export() {
+        let why = over_http(request(HttpMethod::RUN, "")).unwrap_err();
+        assert!(
+            why.contains("sends other files' requests, not one of its own"),
+            "{why}"
+        );
     }
 
     #[test]

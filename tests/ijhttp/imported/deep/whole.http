@@ -1,0 +1,14 @@
+import ../accounts.http
+
+### first
+# Its body file is found from this file's folder.
+POST http://{{host}}/deep/first
+Content-Type: application/json
+
+< ./note.json
+
+### inner run
+run #variables
+
+### last
+GET http://{{host}}/deep/last?where={{where}}

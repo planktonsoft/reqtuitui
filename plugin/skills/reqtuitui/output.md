@@ -50,6 +50,7 @@ One object: the requests of each file, then the environments beside them:
    {"name": "dev", "variables": [{"name": "host", "private": false}, {"name": "password", "private": true}]}]}]}
 ```
 
+- A `run` block has the method `RUN` and what its first line runs as the `url`.
 - `reads`: the requests whose responses it reads, which `send` sends first.
 - `directive_notes`: a note for each `# @` line above the request that reqtuitui doesn't act on; the text output prints each under its request as `    note directive not used: ...`.
 - `needs`: the variables the environment must set. Request variables, `{{$auth.token(…)}}` and globals set by a handler in the same file are left out.

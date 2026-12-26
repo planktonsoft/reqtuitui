@@ -179,6 +179,7 @@ fn requests_of(
     };
     let mut items = Vec::new();
     let in_place = file.in_place();
+    let imports = file.imports();
     for (n, request) in file.requests().into_iter().enumerate() {
         match request {
             Ok(request) => {
@@ -186,6 +187,7 @@ fn requests_of(
                 snapshot.requests.insert(id.clone(), (path.to_string(), n));
                 let request = ApiRequest {
                     in_place: in_place.clone(),
+                    imports: imports.clone(),
                     ..to_api(&request, id)
                 };
                 items.push(CollectionItem::Request(request));
@@ -445,6 +447,8 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.to_ascii_lowercase());
     let body_type = match (&request.body, content_type) {
+        // Its body is where more `run` lines go, so there is room for one.
+        _ if request.method == HttpMethod::RUN => BodyType::RawText,
         (None, _) => BodyType::None,
         (Some(_), Some(ct)) if ct.contains("json") => BodyType::RawJson,
         (Some(_), Some(ct)) if ct.contains("x-www-form-urlencoded") => BodyType::FormData,
@@ -452,6 +456,7 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
     };
     ApiRequest {
         in_place: Default::default(),
+        imports: vec![],
         id,
         name: match request.name.as_str() {
             "" => request.url.clone(),
@@ -462,7 +467,7 @@ pub fn to_api(request: &HttpRequest, id: String) -> ApiRequest {
         headers: crate::headers::merge(request.headers.iter().cloned()),
         response_handlers: request.response_handlers.clone(),
         pre_request: request.pre_request.clone(),
-        save_to: request.save_to.clone(),
+        save_to: request.save_to.clone().map(Box::new),
         directives: Box::new(request.directives.clone()),
         body: RequestBody {
             body_type,
@@ -488,6 +493,9 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
     };
     one_line("name", &request.name).map_err(invalid)?;
     one_line("URL", &request.url).map_err(invalid)?;
+    if request.method == HttpMethod::RUN {
+        runs_only(request).map_err(invalid)?;
+    }
     let mut headers = written_headers(request).map_err(invalid)?;
     let body = written_body(request).map_err(invalid)?;
     let has_type = headers
@@ -516,9 +524,20 @@ fn to_http(request: &ApiRequest) -> Result<HttpRequest, RenderError> {
 fn written_content_type(request: &ApiRequest) -> Option<&'static str> {
     match request.method {
         // A WebSocket request's messages carry no type the file must name.
-        HttpMethod::GRAPHQL | HttpMethod::WEBSOCKET => None,
+        HttpMethod::GRAPHQL | HttpMethod::WEBSOCKET | HttpMethod::RUN => None,
         _ => crate::engine::default_content_type(&request.body.body_type),
     }
+}
+
+/// Whether `block`, a `run` block, holds only lines its file would read back: `run` lines.
+fn runs_only(block: &ApiRequest) -> Result<(), String> {
+    if !block.headers.is_empty() {
+        return Err("a run block has no headers: set them in the file it runs".into());
+    }
+    if block.url.trim().is_empty() {
+        return Err("it runs nothing: write #name or ./file.http".into());
+    }
+    crate::reuse::run_lines(block).map(drop)
 }
 
 fn one_line(what: &str, text: &str) -> Result<(), String> {
@@ -605,6 +624,7 @@ mod tests {
     fn request(name: &str, url: &str) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: uuid::Uuid::new_v4().to_string(),
             name: name.to_string(),
             url: url.to_string(),
@@ -1209,5 +1229,48 @@ Content-Type: application/json
             CollectionItem::Request(_) => true,
             CollectionItem::Folder(f) => has_requests(f),
         })
+    }
+
+    #[test]
+    fn a_run_block_holds_run_lines_and_nothing_else() {
+        let block = |url: &str, body: &str| {
+            let mut block = request("go", url);
+            block.method = HttpMethod::RUN;
+            block.headers.clear();
+            block.body.body_type = BodyType::RawText;
+            block.body.content = Some(body.into());
+            block
+        };
+        let refused = |block: &ApiRequest| to_http(block).unwrap_err().to_string();
+        assert_eq!(to_http(&block("#x", "")).unwrap().body, None);
+        assert_eq!(
+            to_http(&block("#x", "run #y")).unwrap().body.as_deref(),
+            Some("run #y")
+        );
+        assert!(refused(&block("#x", "GET /")).contains("\"GET /\" is not a 'run' line"));
+        assert!(refused(&block(" ", "")).contains("it runs nothing"));
+        let mut with_header = block("#x", "");
+        with_header.headers.insert("A".into(), "b".into());
+        assert!(refused(&with_header).contains("no headers"));
+    }
+
+    #[test]
+    fn a_loaded_file_gives_its_requests_the_files_it_imports() {
+        let files = BTreeMap::from([(
+            "a.http".to_string(),
+            "import ./b.http\n\nrun #x\n\n### y\nGET /\n".to_string(),
+        )]);
+        let (collection, _, errors) = load("w", files);
+        assert!(errors.is_empty());
+        let entries = crate::variables::requests_at(&collection, "a.http").unwrap();
+        let requests: Vec<ApiRequest> = entries.into_iter().map(|(_, r)| r.unwrap()).collect();
+        assert!(requests.iter().all(|r| r.imports == ["./b.http"]));
+        assert_eq!(requests[0].name, "run #x");
+        assert_eq!(requests[0].body.body_type, BodyType::RawText);
+        assert!(crate::variables::requests_at(&collection, "b.http").is_err());
+        assert_eq!(
+            crate::variables::in_reach(&collection, &requests[0]).len(),
+            2
+        );
     }
 }
