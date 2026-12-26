@@ -197,8 +197,6 @@ pub fn requests(file: &str, text: &str) -> Vec<Entry> {
     let file_text = http_file::parse(text);
     let imports = file_text.imports();
     let in_place = file_text.in_place();
-    // As an `import` line would lead to it, so one file has one id however it is named.
-    let file = crate::reuse::normal(file);
     file_text
         .requests()
         .into_iter()

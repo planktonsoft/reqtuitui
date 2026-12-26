@@ -111,6 +111,7 @@ pub fn requests_at(tree: &Collection, path: &str) -> Result<Vec<Entry>, String> 
     }
 }
 
+/// Adds the requests of the file at `path` under `items` to `found`.
 fn collect_at(items: &[CollectionItem], path: &str, found: &mut Vec<Entry>) {
     for item in items {
         match item {

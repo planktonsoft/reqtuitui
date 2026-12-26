@@ -204,6 +204,8 @@ fn reads(planned: &[Entry], index: usize) -> Vec<usize> {
     read_by_name(planned, request).collect()
 }
 
+/// The places of the requests that those `block` sends read, but for ones it has sent by
+/// then.
 fn block_reads(planned: &[Entry], block: &ApiRequest) -> Vec<usize> {
     let files = |path: &str| {
         let of_file = |(_, r): &&Entry| r.as_ref().is_ok_and(|r| reuse::file_of(&r.id) == path);
@@ -232,7 +234,7 @@ fn read_by_name(planned: &[Entry], request: &ApiRequest) -> impl Iterator<Item =
 /// The request `name` means in `request`, as request variables find it: the first of its
 /// own file, else of the files it imports, in order.
 fn read_by(planned: &[Entry], request: &ApiRequest, name: &str) -> Option<usize> {
-    let own = reuse::file_of(&request.id).to_string();
+    let own = reuse::file_of(&request.id);
     std::iter::once(own)
         .chain(reuse::imported_paths(request))
         .find_map(|file| {

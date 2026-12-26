@@ -30,10 +30,11 @@ pub enum Target {
     File(String),
 }
 
-/// One `run` line: what it sends, and the variables it passes.
+/// One `run` line, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunLine {
     pub target: Target,
+    /// The variables it passes to what it sends.
     pub variables: InPlace,
 }
 
@@ -105,6 +106,7 @@ pub fn run_lines(block: &ApiRequest) -> Result<Vec<RunLine>, String> {
         .collect()
 }
 
+/// Why `line`, in a `run` block, can't be read.
 fn not_a_run(line: &str) -> String {
     format!("line {line:?} is not a 'run' line")
 }
@@ -138,9 +140,12 @@ pub fn normal(path: &str) -> String {
     parts.join("/")
 }
 
-/// The file request `id` (`file#place`) is in; empty for a request in no file.
-pub fn file_of(id: &str) -> &str {
-    id.rsplit_once('#').map_or("", |(file, _)| file)
+/// The path of the file request `id` (`file#place`) is in, as an `import` would lead to it;
+/// empty for a request in no file. The id keeps the path as the user gave it, `.\\a.http`
+/// say, for what is shown and saved.
+pub fn file_of(id: &str) -> String {
+    id.rsplit_once('#')
+        .map_or_else(String::new, |(file, _)| normal(file))
 }
 
 /// The paths of the files `request`'s file imports, in order.
@@ -149,14 +154,14 @@ pub fn imported_paths(request: &ApiRequest) -> impl Iterator<Item = String> + '_
     request
         .imports
         .iter()
-        .map(move |path| path_from(from, path))
+        .map(move |path| path_from(&from, path))
 }
 
 /// The readable requests a `{{name.response...}}` in `request` may read, the first of a
 /// name winning: its own file's, then those of the files it imports, in order. A file that
 /// can't be read has none.
 pub fn in_reach(request: &ApiRequest, files: &Files) -> Vec<ApiRequest> {
-    std::iter::once(file_of(&request.id).to_string())
+    std::iter::once(file_of(&request.id))
         .chain(imported_paths(request))
         .filter_map(|path| files(&path).ok())
         .flatten()
@@ -255,7 +260,7 @@ fn found(block: &ApiRequest, target: &Target, files: &Files) -> Result<Vec<Entry
     match target {
         Target::Named(name) => named(block, name, files).map(|entry| vec![entry]),
         Target::File(path) => {
-            files(&path_from(file_of(&block.id), path)).map_err(|why| format!("run {path}: {why}"))
+            files(&path_from(&file_of(&block.id), path)).map_err(|why| format!("run {path}: {why}"))
         }
     }
 }
@@ -263,7 +268,7 @@ fn found(block: &ApiRequest, target: &Target, files: &Files) -> Result<Vec<Entry
 /// `request` as `block` runs it with `variables`: they win over its own file's variables,
 /// which win over those of `block`.
 fn passed_to(request: ApiRequest, block: &ApiRequest, variables: &InPlace) -> ApiRequest {
-    let caller = filled(&block.in_place, &vec![]);
+    let caller = filled(&block.in_place, &InPlace::new());
     // A value passed is written in the running file, so it reads that file's names.
     let variables = filled(variables, &caller);
     let own = |(name, _): &&(String, String)| !sets(&variables, name);
@@ -282,6 +287,7 @@ fn passed_to(request: ApiRequest, block: &ApiRequest, variables: &InPlace) -> Ap
     }
 }
 
+/// Whether `variables` has one called `name`.
 fn sets(variables: &InPlace, name: &str) -> bool {
     variables.iter().any(|(known, _)| known == name)
 }
@@ -332,7 +338,7 @@ fn reached(entries: &[Entry]) -> Vec<String> {
         .flat_map(|block| {
             let lines = run_lines(block).unwrap_or_default().into_iter();
             lines.filter_map(|line| match line.target {
-                Target::File(path) => Some(path_from(file_of(&block.id), &path)),
+                Target::File(path) => Some(path_from(&file_of(&block.id), &path)),
                 Target::Named(_) => None,
             })
         });
@@ -626,6 +632,23 @@ mod tests {
         let reach = in_reach(&first(&library, "x/a.http"), &look_up(&library));
         let ids: Vec<&str> = reach.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["x/a.http#0", "b.http#0", "b.http#1"]);
+    }
+
+    #[test]
+    fn a_file_is_one_file_however_its_path_was_given() {
+        for given in ["./x/a.http", "x\\a.http", "x/y/../a.http"] {
+            let a = run::requests(given, "import ./b.http\n\n### a\nGET /\n");
+            let b = "import a.http\n\n### b\nGET /\n";
+            let library = load(given, &a, |path| match path {
+                "x/b.http" => Ok(b.to_string()),
+                other => Err(format!("read {other}")),
+            });
+            assert_eq!(library.len(), 2, "{given}");
+            let reach = in_reach(&first(&library, "x/b.http"), &look_up(&library));
+            let ids: Vec<&str> = reach.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(ids, ["x/b.http#0", &format!("{given}#0")]);
+            assert_eq!(others(&library, given).len(), 1);
+        }
     }
 
     #[test]

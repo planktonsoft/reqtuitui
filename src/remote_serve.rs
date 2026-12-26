@@ -171,7 +171,7 @@ impl<E: Executor> Window<E> {
     async fn send(&self, options: &Options) -> Answer {
         let execute = |request: ApiRequest, env, jar, tap| {
             // The request's own file: a `run` line or an import may take it from another.
-            let file = self.within(Path::new(reuse::file_of(&request.id)));
+            let file = self.within(Path::new(&reuse::file_of(&request.id)));
             self.forwarded(file.as_deref(), request, env, jar, tap)
         };
         let mut out = vec![];
