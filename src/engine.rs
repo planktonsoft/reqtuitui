@@ -1684,6 +1684,7 @@ mod tests {
         let manager = HttpManager::new().unwrap();
         let req = ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: "1".to_string(),
             name: "Test".to_string(),
             url: format!("http://{}", addr),
@@ -2228,6 +2229,7 @@ mod tests {
     fn get_request(url: String) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: "1".to_string(),
             name: "Test".to_string(),
             url,

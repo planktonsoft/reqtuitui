@@ -20,7 +20,8 @@ use crate::handler;
 use crate::models::{ApiRequest, ApiResponse, Environment, HttpMethod};
 use crate::prerequest;
 use crate::request_paths;
-use crate::run::{self, Answer, Command, Options, Outcome, RequestRun};
+use crate::reuse::{self, Library};
+use crate::run::{self, Answer, Command, Entry, Options, Outcome, RequestRun};
 use crate::save_to;
 use crate::shell::{self, Execution};
 use crate::variables;
@@ -294,32 +295,34 @@ async fn run_files(
         let all: Vec<usize> = (0..planned.len()).collect();
         let file_runs = File {
             name: file,
+            library: library(file, &planned),
             planned,
             env,
         };
         runs.extend(
             state
-                .run_file(file_runs, &all, execute, &mut |done| print(out, done))
+                .run_file(file_runs, &all, execute, &mut |_, done| print(out, done))
                 .await?,
         );
     }
     Ok(runs)
 }
 
-/// One `.http` file to run: its name, its requests as [`run::requests`] reads them, and the
-/// environment.
+/// One `.http` file to run: its name, the requests to run it from ([`run::requests`]), the
+/// files it reuses requests of, and the environment.
 pub struct File<'a> {
     pub name: &'a str,
-    pub planned: Vec<(String, Result<ApiRequest, String>)>,
+    pub planned: Vec<Entry>,
+    pub library: Library,
     pub env: Option<&'a Environment>,
 }
 
-/// The requests of `file` that could be read.
-fn readable(file: &File<'_>) -> Vec<ApiRequest> {
-    file.planned
-        .iter()
-        .filter_map(|(_, r)| r.as_ref().ok().cloned())
-        .collect()
+/// The file `name`, whose requests are `planned`, with every file it reaches through
+/// `import` and `run` lines, read from the working directory.
+pub(crate) fn library(name: &str, planned: &[Entry]) -> Library {
+    reuse::load(name, planned, |path| {
+        fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))
+    })
 }
 
 /// Prints `done`'s lines and flushes, so a slow run shows each request as it finishes.
@@ -330,10 +333,10 @@ fn print(out: &mut impl Write, done: &RequestRun) -> io::Result<()> {
     out.flush()
 }
 
-/// What a request is sent with: its file's requests and their responses so far, and the
-/// environment.
+/// What a request is sent with: the files whose requests it may read and the responses so
+/// far, and the environment.
 struct Sent<'a> {
-    file_requests: &'a [ApiRequest],
+    library: &'a Library,
     responses: &'a mut HashMap<String, ApiResponse>,
     env: Option<&'a Environment>,
 }
@@ -348,14 +351,15 @@ pub struct State {
 
 impl State {
     /// Runs the requests of `file` at the indexes `chosen`, in that order, with `execute`,
-    /// handing each to `done` as it finishes. Request variables can read any request of the
-    /// file that has been sent.
+    /// handing each to `done` as it finishes, with its place in `chosen`: a `run` block
+    /// there gives one for each request it sends. Request variables can read any request of
+    /// the file, or of one it imports, that has been sent.
     pub async fn run_file(
         &mut self,
         file: File<'_>,
         chosen: &[usize],
         execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
-        done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
+        done: &mut impl FnMut(usize, &RequestRun) -> io::Result<()>,
     ) -> io::Result<Vec<RequestRun>> {
         let mut responses = HashMap::new();
         self.run_each(&file, chosen, &mut responses, execute, done)
@@ -374,12 +378,12 @@ impl State {
     ) -> io::Result<(Vec<RequestRun>, Result<Refill, String>)> {
         let mut responses = HashMap::new();
         let runs = self
-            .run_each(&file, before, &mut responses, execute, &mut |_| Ok(()))
+            .run_each(&file, before, &mut responses, execute, &mut |_, _| Ok(()))
             .await?;
         let refill = file.planned[target].1.clone().map(|request| Refill {
+            in_reach: reuse::in_reach(&request, &reuse::look_up(&file.library)),
             request,
             globals: self.globals.clone(),
-            file_requests: readable(&file),
             responses,
             env: file.env.cloned(),
         });
@@ -398,30 +402,30 @@ impl State {
         chosen: &[usize],
         responses: &mut HashMap<String, ApiResponse>,
         execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
-        done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
+        done: &mut impl FnMut(usize, &RequestRun) -> io::Result<()>,
     ) -> io::Result<Vec<RequestRun>> {
-        let readable = readable(file);
         let mut runs = vec![];
-        for &i in chosen {
-            let (name, request) = file.planned[i].clone();
-            let outcome = match request {
-                Err(why) => Outcome::Unreadable(why),
-                Ok(request) => {
-                    let sent = Sent {
-                        file_requests: &readable,
-                        responses,
-                        env: file.env,
-                    };
-                    self.outcome(request, sent, execute).await
-                }
-            };
-            let run = RequestRun {
-                file: file.name.to_string(),
-                name,
-                outcome,
-            };
-            done(&run)?;
-            runs.push(run);
+        for (at, &i) in chosen.iter().enumerate() {
+            for (name, request) in sent_by(&file.planned[i], &file.library) {
+                let outcome = match request {
+                    Err(why) => why,
+                    Ok(request) => {
+                        let sent = Sent {
+                            library: &file.library,
+                            responses,
+                            env: file.env,
+                        };
+                        self.outcome(request, sent, execute).await
+                    }
+                };
+                let run = RequestRun {
+                    file: file.name.to_string(),
+                    name,
+                    outcome,
+                };
+                done(at, &run)?;
+                runs.push(run);
+            }
         }
         Ok(runs)
     }
@@ -436,10 +440,12 @@ impl State {
         // The URL as written in the file: filled in, it can hold a token from the
         // environment or a capture, and CI logs are often public.
         let target = format!("{:?} {}", request.method, request.url);
-        let file_requests: Vec<&ApiRequest> = sent.file_requests.iter().collect();
+        let in_reach = reuse::in_reach(&request, &reuse::look_up(sent.library));
+        let in_reach: Vec<&ApiRequest> = in_reach.iter().collect();
         let responses = &*sent.responses;
+        let asking = request.clone();
         let response_of =
-            |name: &str| variables::latest_response(name, &file_requests, responses).cloned();
+            |name: &str| variables::latest_response(name, &asking, &in_reach, responses).cloned();
         let (ready, scripts) = match prepared(request, &self.globals, &response_of, sent.env).await
         {
             Ok(prepared) => prepared,
@@ -548,6 +554,24 @@ impl State {
     }
 }
 
+/// What the entry of a file sends, by name: its request; every request of a `run` block; or
+/// the outcome of one that can't be sent at all.
+fn sent_by(
+    (name, request): &Entry,
+    library: &Library,
+) -> Vec<(String, Result<ApiRequest, Outcome>)> {
+    match request {
+        Err(why) => vec![(name.clone(), Err(Outcome::Unreadable(why.clone())))],
+        Ok(block) if block.method == HttpMethod::RUN => {
+            reuse::steps(block, &reuse::look_up(library))
+                .into_iter()
+                .map(|step| (step.name, step.request.map_err(Outcome::NotSent)))
+                .collect()
+        }
+        Ok(request) => vec![(name.clone(), Ok(request.clone()))],
+    }
+}
+
 /// `request` ready for the engine to fill in its environment: its pre-request scripts run,
 /// then its `{{name}}`s filled from their request variables, `globals` (with their
 /// changes) and earlier responses (`response_of`), every name left one `env` fills; with
@@ -573,14 +597,14 @@ pub(crate) async fn prepared(
     Ok((ready, scripts))
 }
 
-/// A request not yet filled in, with what filling it in takes: its file's requests and
+/// A request not yet filled in, with what filling it in takes: the requests it may read and
 /// their responses so far, the globals and the environment. `load` fills it in afresh for
 /// each send, so its pre-request scripts run each time.
 #[derive(Debug, Clone)]
 pub struct Refill {
     request: ApiRequest,
     globals: BTreeMap<String, String>,
-    file_requests: Vec<ApiRequest>,
+    in_reach: Vec<ApiRequest>,
     responses: HashMap<String, ApiResponse>,
     env: Option<Environment>,
 }
@@ -594,9 +618,10 @@ impl Refill {
     /// The request filled in, as [`prepared`] fills it, or why it can't be sent. What its
     /// scripts do to the globals is dropped: nothing after it reads them.
     pub async fn ready(&self) -> Result<ApiRequest, String> {
-        let requests: Vec<&ApiRequest> = self.file_requests.iter().collect();
-        let response_of =
-            |name: &str| variables::latest_response(name, &requests, &self.responses).cloned();
+        let in_reach: Vec<&ApiRequest> = self.in_reach.iter().collect();
+        let response_of = |name: &str| {
+            variables::latest_response(name, &self.request, &in_reach, &self.responses).cloned()
+        };
         let env = self.env.as_ref();
         let (ready, _) = prepared(self.request.clone(), &self.globals, &response_of, env).await?;
         Ok(ready)
@@ -1415,5 +1440,51 @@ GET http://h/{{g}}
         assert_eq!(main(&args).await, ExitCode::from(1));
         let tap = fs::read_to_string(&report).unwrap();
         assert!(tap.contains("not ok 1 - "), "{tap}");
+    }
+
+    #[tokio::test]
+    async fn a_run_block_sends_each_request_and_a_failed_one_stops_none() {
+        let dir = std::env::temp_dir().join(format!("reqtuitui-run-block-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(
+            dir.join("lib/b.http"),
+            "@base = http://h\n\n### login\nPOST {{base}}/login\n",
+        )
+        .unwrap();
+        let text = "import ./lib/b.http\nimport ./gone.http\n\n### go\nrun #nope\nrun #login\nrun ./no.http\n\n### me\nGET http://h/me/{{login.response.body.$.token}}\n\n### lost\nGET http://h/{{nobody.response.body.*}}\n";
+        let sent = Sent::default();
+        let mut out = vec![];
+        let file = dir.join("a.http").display().to_string();
+        let files = [(file, text.to_string())];
+        let runs = run_files(&files, None, &fake(sent.clone()), &mut out)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let urls: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        assert_eq!(urls, ["http://h/login", "http://h/me/t-1"]);
+        let names: Vec<(&str, bool)> = runs.iter().map(|r| (r.name.as_str(), r.passed())).collect();
+        assert_eq!(
+            names,
+            [
+                ("go", false),
+                ("go > login", true),
+                ("go", false),
+                ("me", true),
+                ("lost", false)
+            ]
+        );
+        let printed = String::from_utf8(out).unwrap();
+        for part in [
+            "FAIL go: not sent: run #nope: no request of that name in ./lib/b.http; ./gone.http (read ",
+            "FAIL go: not sent: run ./no.http: read ",
+            "no request named 'nobody' in this file or in what it imports: ./lib/b.http, ./gone.http",
+        ] {
+            assert!(printed.contains(part), "{part} in {printed}");
+        }
     }
 }

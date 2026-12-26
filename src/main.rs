@@ -1,5 +1,6 @@
 mod app;
 mod auth;
+mod block_run;
 mod body_files;
 mod body_text;
 mod client_cert;
@@ -57,6 +58,7 @@ mod remote_serve;
 mod remote_socket;
 mod request_paths;
 mod response_viewer;
+mod reuse;
 mod run;
 mod run_cli;
 mod save_name;

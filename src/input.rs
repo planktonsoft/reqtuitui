@@ -18,6 +18,7 @@ use crate::app::{
     PendingDelete, Purpose, TreeSearch, UiMessage, Unlock, VisibleNode,
 };
 use crate::auth;
+use crate::block_run::BlockRun;
 use crate::body_files;
 use crate::client_cert::Passphrase;
 use crate::cookies::{CookieError, CookieJar};
@@ -41,6 +42,7 @@ use crate::query;
 use crate::remote::{self, Pane};
 use crate::request_paths;
 use crate::response_viewer::{FilterChange, ViewSwitch};
+use crate::reuse;
 use crate::save_name;
 use crate::save_response::{self, Event as SaveEvent, SaveForm, Stage};
 use crate::variables;
@@ -307,6 +309,11 @@ fn unlock_key(app: &mut App) -> Vec<Effect> {
 fn cancel_unlock(app: &mut App) -> Vec<Effect> {
     if let Some(unlock) = app.unlock.take() {
         app.pending_saves.remove(&unlock.request.id);
+        // The block that sent it stops: the requests after it would ask for the same key.
+        let id = &unlock.request.id;
+        if app.block_run.as_ref().is_some_and(|run| run.waits_for(id)) {
+            end_block(app);
+        }
         set_status(app, not_unlocked(&unlock.lock));
     }
     vec![]
@@ -1604,6 +1611,7 @@ fn new_request(app: &mut App) -> Vec<Effect> {
     let id = Uuid::new_v4().to_string();
     app.add_new_request(ApiRequest {
         in_place: Default::default(),
+        imports: vec![],
         id: id.clone(),
         name: "New Request".to_string(),
         url: "http://".to_string(),
@@ -1693,6 +1701,10 @@ fn next_body_type(body_type: &BodyType) -> BodyType {
     }
 }
 
+/// The status line when a method, body type or auth is asked of a `run` block.
+const ONLY_RUNS: &str =
+    "❗ A run block sends other files' requests: it has no method, body type or auth.";
+
 fn cycle_method(app: &mut App) -> Vec<Effect> {
     edit_selected(
         app,
@@ -1731,6 +1743,10 @@ fn edit_selected(
         return vec![];
     };
     let mut req = *req;
+    if req.method == HttpMethod::RUN {
+        set_status(app, ONLY_RUNS);
+        return vec![];
+    }
     let message = edit(&mut req);
     let Some(req) = editor_request(app, req, "❌ Not saved") else {
         return vec![];
@@ -1863,6 +1879,9 @@ fn open_auth_form(app: &mut App) {
         return set_status(app, "🔑 Select a request or folder to set its auth.");
     };
     let (target, current) = match node.node_type {
+        NodeType::Request(req) if req.method == HttpMethod::RUN => {
+            return set_status(app, ONLY_RUNS);
+        }
         NodeType::Request(_) => match parse_headers_from_ui(app.headers_input.lines()) {
             Ok(headers) => (
                 AuthTarget::Request,
@@ -2115,7 +2134,81 @@ fn send_selected(app: &mut App) -> Vec<Effect> {
 /// `{{variables}}` are resolved, so the engine adds them from the snapshot the shell sends.
 fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
     let req = editor_request(app, req, "❌ Not sent")?;
-    scripts_first(app, pending(app, req, Purpose::Send))
+    match req.method {
+        HttpMethod::RUN => send_block(app, &req),
+        _ => scripts_first(app, pending(app, req, Purpose::Send)),
+    }
+}
+
+/// Sends the first of the requests `block`, a `run` block, names; each goes out once the
+/// one before it is done. One block is sent at a time, so each knows its own responses.
+fn send_block(app: &mut App, block: &ApiRequest) -> Option<Effect> {
+    if app.block_run.is_some() {
+        set_status(
+            app,
+            "❗ A run block is still being sent: wait for it to finish.",
+        );
+        return None;
+    }
+    let files = |path: &str| variables::requests_at(&app.root_collection, path);
+    let steps = reuse::steps(block, &files);
+    app.block_run = Some(BlockRun::new(block, steps));
+    request_started(app, block.id.clone());
+    send_next(app)
+}
+
+/// Sends the next request of the block being sent that can be, or ends the block when none
+/// is left.
+fn send_next(app: &mut App) -> Option<Effect> {
+    while let Some(request) = app.block_run.as_mut()?.next() {
+        let sent = scripts_first(app, pending(app, request, Purpose::Send));
+        if sent.is_some() {
+            return sent;
+        }
+        let why = app.status_message.clone().unwrap_or_default();
+        app.block_run.as_mut()?.finish(Err(why));
+    }
+    end_block(app);
+    None
+}
+
+/// Forgets the block being sent, saying how it went.
+fn end_block(app: &mut App) {
+    if let Some(run) = app.block_run.take() {
+        app.loading_requests.remove(&run.block);
+        if app.active_request_id.as_ref() == Some(&run.block) {
+            app.is_loading = false;
+        }
+        set_status(app, run.summary());
+    }
+}
+
+/// Goes on with the block being sent if request `id`, now done with `result`, is the one
+/// it waits for.
+fn step_done(app: &mut App, id: &str, result: Result<(), String>) -> Option<Effect> {
+    let run = app.block_run.as_mut().filter(|run| run.waits_for(id))?;
+    run.finish(result);
+    send_next(app)
+}
+
+/// Shows request `id`'s response and what its scripts did as those of the block that sent
+/// it, if one waits for it.
+fn show_in_block(app: &mut App, id: &str) {
+    let Some(run) = app.block_run.as_ref().filter(|run| run.waits_for(id)) else {
+        return;
+    };
+    let block = run.block.clone();
+    if let Some(outcome) = app.handler_results.get(id).cloned() {
+        app.handler_results.insert(block.clone(), outcome);
+    } else {
+        app.handler_results.remove(&block);
+    }
+    if let Some(response) = app.responses.get(id).cloned() {
+        if app.active_request_id.as_ref() == Some(&block) {
+            app.active_response = Some(response.clone());
+        }
+        app.responses.insert(block, response);
+    }
 }
 
 /// `req` waiting to go out under the active environment, for `purpose`.
@@ -2136,9 +2229,11 @@ fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
         let names = crate::in_place::names(&app.globals, &pending.request.in_place, &none);
         return proceed(app, pending, &names);
     }
-    let requests = variables::file_requests(&app.root_collection, &pending.request.id);
-    let response_of =
-        |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
+    let requests = variables::in_reach(&app.root_collection, &pending.request);
+    let requests: Vec<&ApiRequest> = requests.iter().collect();
+    let response_of = |name: &str| {
+        variables::latest_response(name, &pending.request, &requests, &app.responses).cloned()
+    };
     let env = pending.env.as_ref();
     let names = crate::in_place::names(&app.globals, &pending.request.in_place, &BTreeMap::new());
     let substitute = |text: &str| prerequest::substitute(text, &names, &response_of, env);
@@ -2164,7 +2259,7 @@ fn pre_request_ran(
         Ok(outcome) => outcome,
         Err(why) => {
             set_status(app, format!("{} {why}", refused(pending.purpose)));
-            return vec![];
+            return not_sent(app, &pending, why).into_iter().collect();
         }
     };
     let names = outcome.names(&app.globals, &pending.request.in_place);
@@ -2174,9 +2269,20 @@ fn pre_request_ran(
         app.pre_request_logs
             .insert(pending.request.id.clone(), outcome.logs);
     }
-    save.into_iter()
-        .chain(proceed(app, pending, &names))
-        .collect()
+    let sent = proceed(app, pending.clone(), &names).or_else(|| {
+        let why = app.status_message.clone().unwrap_or_default();
+        not_sent(app, &pending, why)
+    });
+    save.into_iter().chain(sent).collect()
+}
+
+/// Goes on with the block being sent when `pending`, the request it waits for, was not
+/// sent. One copied as curl meanwhile is no step of the block.
+fn not_sent(app: &mut App, pending: &Pending, why: String) -> Option<Effect> {
+    match pending.purpose {
+        Purpose::Send => step_done(app, &pending.request.id, Err(why)),
+        Purpose::CopyFilled => None,
+    }
 }
 
 /// The start of the status line when a request is not sent or copied.
@@ -2225,15 +2331,18 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
 }
 
 /// `req` with `names` and request variables filled into its URL, header values and body,
-/// or why one can't be. Request variables name requests in `req`'s own file.
+/// or why one can't be. Request variables name requests in `req`'s own file, or in one it
+/// imports.
 fn with_variables(
     app: &App,
     req: ApiRequest,
     names: &BTreeMap<String, String>,
 ) -> Result<ApiRequest, String> {
-    let requests = variables::file_requests(&app.root_collection, &req.id);
+    let requests = variables::in_reach(&app.root_collection, &req);
+    let requests: Vec<&ApiRequest> = requests.iter().collect();
+    let asking = req.clone();
     let response_of =
-        |name: &str| variables::latest_response(name, &requests, &app.responses).cloned();
+        |name: &str| variables::latest_response(name, &asking, &requests, &app.responses).cloned();
     variables::fill_request(req, names, &response_of)
 }
 
@@ -2675,8 +2784,11 @@ fn handlers_ran(app: &mut App, id: String, outcome: HandlerOutcome) -> Vec<Effec
             _ => set_status(app, summary),
         }
     }
-    app.handler_results.insert(id, outcome);
-    save.into_iter().collect()
+    let passed = handler::passed(&outcome);
+    app.handler_results.insert(id.clone(), outcome);
+    show_in_block(app, &id);
+    let next = step_done(app, &id, passed);
+    save.into_iter().chain(next).collect()
 }
 
 fn request_started(app: &mut App, id: String) {
@@ -2705,23 +2817,36 @@ fn request_completed(
         .as_ref()
         .ok()
         .map(|response| answered(app, &id, response, save));
+    let failure = result.as_ref().err().cloned();
     if app.active_request_id.as_ref() == Some(&id) {
         show_result(app, result);
     }
     let Some(answered) = answered else {
-        return vec![];
+        let why = failure.unwrap_or_default();
+        return step_done(app, &id, Err(why)).into_iter().collect();
     };
+    show_in_block(app, &id);
     // After `show_result`, so "Request completed." cannot hide them; a cookie problem
     // goes over a directive note.
     if let Some(note) = answered.note {
         set_status(app, note);
     }
     let stored = report_cookies(app, answered.stored);
+    let handled = answered
+        .after
+        .iter()
+        .any(|effect| matches!(effect.io, Io::RunHandlers { .. }));
+    // With handlers to run, the block that sent it goes on once they have.
+    let next = match handled {
+        true => None,
+        false => step_done(app, &id, Ok(())),
+    };
     answered
         .recorded
         .into_iter()
         .chain(stored)
         .chain(answered.after)
+        .chain(next)
         .collect()
 }
 
@@ -2992,6 +3117,7 @@ mod tests {
     fn request(id: &str, name: &str, method: HttpMethod, body_type: BodyType) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: id.to_string(),
             name: name.to_string(),
             url: format!("http://h/{id}"),
@@ -4359,6 +4485,8 @@ mod tests {
             // Not run for its value: the match stops compiling when a variant is added.
             match m {
                 GET | POST | PUT | DELETE | PATCH | OPTIONS | HEAD | GRAPHQL | WEBSOCKET => {}
+                // Not in the cycle: a run block has no method to change.
+                RUN => {}
             }
         }
         all
@@ -6392,10 +6520,10 @@ mod tests {
     fn a_sent_request_saves_its_response_and_finds_its_handler_file_from_its_folder() {
         let mut app = app();
         let mut r1 = tree_request(&app, "r1");
-        r1.save_to = Some(crate::models::SaveTo {
+        r1.save_to = Some(Box::new(crate::models::SaveTo {
             path: "./out/{{who}}-{{env_name}}.json".into(),
             overwrite: false,
-        });
+        }));
         r1.response_handlers = vec![crate::models::Handler::File("./check.js".into())];
         app.update_request_in_tree(&r1);
         app.globals.insert("who".into(), "ann".into());
@@ -7187,5 +7315,192 @@ mod tests {
         let shown = format!("{:?}", app.unlock);
         assert!(!shown.contains("s3cret"), "{shown}");
         assert!(shown.contains("me.p12"), "{shown}");
+    }
+
+    /// The app over a workspace of `files`, with the request `id` selected.
+    fn app_over(files: &[(&str, &str)], id: &str) -> App<'static> {
+        let files = files
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let (root, _, errors) = crate::workspace::load("w", files);
+        assert!(errors.is_empty());
+        let mut app = App::new(root, vec![]);
+        select_by_id(&mut app, id);
+        app
+    }
+
+    fn send_selected(app: &mut App) -> Option<Effect> {
+        let request = selected_request(app).unwrap();
+        send_request(app, request)
+    }
+
+    fn select_by_id(app: &mut App, id: &str) {
+        let (file, _) = id.rsplit_once('#').unwrap();
+        app.expanded_folders.insert(file.into());
+        let at = app.get_visible_nodes().iter().position(|n| n.id == id);
+        app.selected_node_idx = at.unwrap();
+        app.sync_ui_to_selected_node();
+    }
+
+    /// The URL and id the only request `effects` sends goes out with.
+    fn goes_out(effects: Vec<Effect>) -> (String, String) {
+        let Io::SendRequest(request, _) = only(without_history(effects)).io else {
+            panic!("expected SendRequest");
+        };
+        (crate::sent_url::unmarked(&request.url), request.id.clone())
+    }
+
+    fn done(app: &mut App, id: &str, result: Result<ApiResponse, String>) -> Vec<Effect> {
+        on_ui_message(app, UiMessage::RequestStarted(id.into()));
+        on_ui_message(app, UiMessage::RequestCompleted(id.into(), result))
+    }
+
+    const LIB: &str = "@w = own\n\n### login\nPOST http://h/login\n\n### me\nGET http://h/{{w}}/{{u}}\n\n> {% client.test('t', () => {}) %}\n";
+
+    #[test]
+    fn a_run_block_sends_its_requests_one_by_one_and_shows_the_last() {
+        let a = "import ./b.http\n@u = ada\n\n### go\nrun #login\nrun #nope\nrun #me\nrun #login\n";
+        let mut app = app_over(&[("a.http", a), ("b.http", LIB)], "a.http#0");
+        let first = send_selected(&mut app).into_iter().collect();
+        assert_eq!(
+            goes_out(first),
+            ("http://h/login".into(), "b.http#0".into())
+        );
+        assert!(app.is_loading && app.loading_requests.contains("a.http#0"));
+
+        assert!(send_selected(&mut app).is_none(), "one block at a time");
+        assert!(status(&app).contains("still being sent"));
+
+        assert!(done(&mut app, "x#0", Err("other".into())).is_empty());
+        let next = done(&mut app, "b.http#0", Ok(response("one", &[])));
+        assert_eq!(
+            goes_out(next),
+            ("http://h/own/ada".into(), "b.http#1".into())
+        );
+        assert_eq!(app.active_response.as_ref().unwrap().body, "one");
+
+        let handled = without_history(done(&mut app, "b.http#1", Ok(response("two", &[]))));
+        assert!(matches!(only(handled).io, Io::RunHandlers { .. }));
+        assert_eq!(app.active_response.as_ref().unwrap().body, "two");
+        let failed = HandlerOutcome {
+            changes: vec![],
+            tests: vec![],
+            logs: vec![],
+            error: Some("boom".into()),
+        };
+        let last = on_ui_message(&mut app, UiMessage::HandlersRan("b.http#1".into(), failed));
+        assert_eq!(goes_out(last).1, "b.http#0");
+        assert!(app.handler_results.contains_key("a.http#0"));
+
+        assert!(without_history(done(&mut app, "b.http#0", Ok(response("end", &[])))).is_empty());
+        assert_eq!(app.active_response.as_ref().unwrap().body, "end");
+        assert!(
+            !app.handler_results.contains_key("a.http#0"),
+            "the last has no handler"
+        );
+        assert_eq!(app.responses["a.http#0"].body, "end");
+        assert_eq!(
+            status(&app),
+            "❌ 'go': 2 of 4 passed; go: run #nope: no request of that name in ./b.http"
+        );
+        assert!(app.block_run.is_none() && !app.is_loading && app.loading_requests.is_empty());
+    }
+
+    #[test]
+    fn a_request_of_a_block_that_fails_or_can_not_go_out_leaves_the_rest_to_go() {
+        let a = "### go\nrun ./b.http\n";
+        let b = "### one\nGET http://h/1\n\n### two\nGET http://h/{{gone.response.body.*}}\n\n### three\n< {% 1 %}\nGET http://h/3\n\n### four\n< {% 1 %}\nGET http://h/{{gone.response.body.*}}\n";
+        let mut app = app_over(&[("a.http", a), ("b.http", b)], "a.http#0");
+        send_selected(&mut app).unwrap();
+        // Looking elsewhere: the block goes on, and its entry shows it when chosen again.
+        select_by_id(&mut app, "b.http#1");
+        let scripted = done(&mut app, "b.http#0", Err("refused".into()));
+        let Io::RunPreRequest { pending, .. } = only(scripted).io else {
+            panic!("expected RunPreRequest");
+        };
+        assert_eq!(pending.request.id, "b.http#2");
+        let mut copied = pending.clone();
+        copied.purpose = Purpose::CopyFilled;
+        on_ui_message(
+            &mut app,
+            UiMessage::PreRequestRan(copied, Err("no copy".into())),
+        );
+        assert!(
+            app.block_run.as_ref().unwrap().waits_for("b.http#2"),
+            "a copy is no step"
+        );
+        let four = on_ui_message(
+            &mut app,
+            UiMessage::PreRequestRan(pending, Err("boom".into())),
+        );
+        let Io::RunPreRequest { pending, .. } = only(four).io else {
+            panic!("expected RunPreRequest");
+        };
+        let ran = Ok(prerequest::Outcome::none());
+        assert!(on_ui_message(&mut app, UiMessage::PreRequestRan(pending, ran)).is_empty());
+        assert_eq!(status(&app), "❌ 'go': 0 of 4 passed; go > one: refused");
+        assert!(app.block_run.is_none() && app.loading_requests.is_empty());
+    }
+
+    #[test]
+    fn a_passphrase_not_given_ends_the_block_that_needs_it_and_no_other() {
+        let a = "### go\nrun ./b.http\n";
+        let b = "### one\nGET http://h/1\n\n### two\nGET http://h/2\n";
+        for (held, ends) in [("b.http#0", true), ("b.http#1", false)] {
+            let mut app = app_over(&[("a.http", a), ("b.http", b)], "a.http#0");
+            send_selected(&mut app).unwrap();
+            app.unlock = Some(Unlock {
+                request: Box::new(tree_request(&app, held)),
+                lock: lock(false),
+                passphrase: Default::default(),
+                env: None,
+            });
+            assert!(cancel_unlock(&mut app).is_empty());
+            assert_eq!(app.block_run.is_none(), ends, "{held}");
+            assert_eq!(app.loading_requests.contains("a.http#0"), !ends);
+            assert!(
+                status(&app).starts_with("❌ Not sent: "),
+                "{}",
+                status(&app)
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_with_nothing_to_send_ends_at_once() {
+        let mut app = app_over(&[("a.http", "run ./gone.http\n")], "a.http#0");
+        assert!(send_selected(&mut app).is_none());
+        assert!(
+            status(&app).starts_with("❌ 'run ./gone.http': 0 of 1 passed; "),
+            "{}",
+            status(&app)
+        );
+        assert!(!app.is_loading);
+    }
+
+    #[test]
+    fn a_run_block_has_no_method_body_type_or_auth_to_change() {
+        let mut app = app_over(&[("a.http", "run ./gone.http\n")], "a.http#0");
+        let asks: [fn(&mut App); 3] = [
+            |app| assert!(cycle_method(app).is_empty()),
+            |app| assert!(cycle_body_type(app).is_empty()),
+            open_auth_form,
+        ];
+        for ask in asks {
+            app.status_message = None;
+            ask(&mut app);
+            assert_eq!(status(&app), ONLY_RUNS);
+        }
+        assert_eq!(app.set_folder_auth("a.http", Some("Bearer t")), 0);
+        // Nor does a block hide the auth the requests beside it share.
+        let mixed = "run ./gone.http\n\n### x\nGET /\nAuthorization: Bearer t\n";
+        let app = app_over(&[("a.http", mixed)], "a.http#0");
+        assert_eq!(app.folder_auth("a.http").as_deref(), Some("Bearer t"));
+        let block = tree_request(&app, "a.http#0");
+        assert_eq!(
+            (block.method, block.body.body_type),
+            (HttpMethod::RUN, BodyType::RawText)
+        );
     }
 }

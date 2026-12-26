@@ -15,8 +15,9 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::formatter::prettify_json;
-use crate::models::ApiRequest;
-use crate::run::{self, Outcome, RequestRun};
+use crate::models::{ApiRequest, HttpMethod};
+use crate::reuse;
+use crate::run::{self, Entry, Outcome, RequestRun};
 use crate::variables;
 
 // -----------------------------------------
@@ -152,28 +153,25 @@ pub struct Chosen {
     pub asked: bool,
 }
 
-/// The requests of `planned` (a file's requests, as [`run::requests`] reads them) to send,
-/// in file order: every one when `name` is `None`, else the first named `name` and the
-/// requests it reads a response from, and theirs. Why not, when no request has that name.
-pub fn chosen(
-    planned: &[(String, Result<ApiRequest, String>)],
-    name: Option<&str>,
-) -> Result<Vec<Chosen>, String> {
+/// The requests to send of `planned`: the `own` ones of the file, as [`run::requests`]
+/// reads them, then those of the files it reaches. With no `name`, every one of the file's
+/// own; else its first named `name` and the requests that reads a response from, and
+/// theirs: those of other files first, each after what it reads, then the file's own in
+/// file order. Why not, when the file has no request of that name.
+pub fn chosen(planned: &[Entry], own: usize, name: Option<&str>) -> Result<Vec<Chosen>, String> {
     let Some(name) = name else {
-        return Ok((0..planned.len())
+        return Ok((0..own)
             .map(|index| Chosen { index, asked: true })
             .collect());
     };
-    let asked = index_of(planned, name).ok_or_else(|| no_such_request(planned, name))?;
-    let mut needed = BTreeSet::from([asked]);
-    let mut pending = vec![asked];
-    while let Some(i) = pending.pop() {
-        let Ok(request) = &planned[i].1 else {
-            continue;
-        };
-        let found = read_from(request).filter_map(|name| index_of(planned, &name));
-        pending.extend(found.filter(|&i| needed.insert(i)));
-    }
+    let asked = planned[..own]
+        .iter()
+        .position(|(n, r)| n == name && r.is_ok())
+        .ok_or_else(|| no_such_request(&planned[..own], name))?;
+    let mut needed = vec![];
+    bring(planned, asked, &mut BTreeSet::new(), &mut needed);
+    // A stable sort: those of other files keep their order.
+    needed.sort_by_key(|&index| if index < own { index + 1 } else { 0 });
     Ok(needed
         .into_iter()
         .map(|index| Chosen {
@@ -183,13 +181,69 @@ pub fn chosen(
         .collect())
 }
 
-/// The first request named `name`, as request variables find it.
-fn index_of(planned: &[(String, Result<ApiRequest, String>)], name: &str) -> Option<usize> {
-    planned.iter().position(|(n, r)| n == name && r.is_ok())
+/// Adds the request at `index` to `needed` after every request it reads from, and those
+/// they read from; `seen` holds the ones already met, so two that read each other end.
+fn bring(planned: &[Entry], index: usize, seen: &mut BTreeSet<usize>, needed: &mut Vec<usize>) {
+    if !seen.insert(index) {
+        return;
+    }
+    for read in reads(planned, index) {
+        bring(planned, read, seen, needed);
+    }
+    needed.push(index);
+}
+
+/// The places of the requests whose responses the one at `index` reads. A `run` block reads
+/// what the requests it sends read, but for those it has sent itself by then.
+fn reads(planned: &[Entry], index: usize) -> Vec<usize> {
+    let request = match &planned[index].1 {
+        Err(_) => return vec![],
+        Ok(block) if block.method == HttpMethod::RUN => return block_reads(planned, block),
+        Ok(request) => request,
+    };
+    read_by_name(planned, request).collect()
+}
+
+fn block_reads(planned: &[Entry], block: &ApiRequest) -> Vec<usize> {
+    let files = |path: &str| {
+        let of_file = |(_, r): &&Entry| r.as_ref().is_ok_and(|r| reuse::file_of(&r.id) == path);
+        Ok(planned.iter().filter(of_file).cloned().collect())
+    };
+    let mut sent: BTreeSet<String> = BTreeSet::new();
+    let mut found = vec![];
+    for request in reuse::steps(block, &files)
+        .into_iter()
+        .flat_map(|s| s.request)
+    {
+        found.extend(read_by_name(planned, &request).filter(|&read| {
+            let id = planned[read].1.as_ref().map(|r| r.id.as_str());
+            id.is_ok_and(|id| !sent.contains(id))
+        }));
+        sent.insert(request.id);
+    }
+    found
+}
+
+/// The places of the requests `request` names in its `{{name.response...}}`s.
+fn read_by_name(planned: &[Entry], request: &ApiRequest) -> impl Iterator<Item = usize> {
+    read_from(request).filter_map(|name| read_by(planned, request, &name))
+}
+
+/// The request `name` means in `request`, as request variables find it: the first of its
+/// own file, else of the files it imports, in order.
+fn read_by(planned: &[Entry], request: &ApiRequest, name: &str) -> Option<usize> {
+    let own = reuse::file_of(&request.id).to_string();
+    std::iter::once(own)
+        .chain(reuse::imported_paths(request))
+        .find_map(|file| {
+            planned.iter().position(|(n, r)| {
+                n == name && r.as_ref().is_ok_and(|r| reuse::file_of(&r.id) == file)
+            })
+        })
 }
 
 /// Why `name` names no request, listing the names there are.
-fn no_such_request(planned: &[(String, Result<ApiRequest, String>)], name: &str) -> String {
+fn no_such_request(planned: &[Entry], name: &str) -> String {
     let names: Vec<&str> = planned
         .iter()
         .filter(|(_, r)| r.is_ok())
@@ -410,7 +464,7 @@ NOPE
     }
 
     fn picked(name: Option<&str>) -> Vec<(usize, bool)> {
-        chosen(&planned(), name)
+        chosen(&planned(), planned().len(), name)
             .unwrap()
             .into_iter()
             .map(|c| (c.index, c.asked))
@@ -444,11 +498,11 @@ NOPE
             .collect::<Vec<_>>()
             .join(", ");
         assert_eq!(
-            chosen(&planned(), Some("nope")),
+            chosen(&planned(), planned().len(), Some("nope")),
             Err(format!("no request named \"nope\" (found: {names})"))
         );
         assert_eq!(
-            chosen(&[], Some("x")),
+            chosen(&[], 0, Some("x")),
             Err("no request named \"x\" (found: none)".to_string())
         );
     }
@@ -460,7 +514,7 @@ NOPE
             "### a\nGET http://h/{{a.response.body.*}}/{{ghost.response.body.*}}\n",
         );
         assert_eq!(
-            chosen(&planned, Some("a")).unwrap(),
+            chosen(&planned, planned.len(), Some("a")).unwrap(),
             [Chosen {
                 index: 0,
                 asked: true
@@ -646,5 +700,57 @@ content-type: application/json
                 "tests": [],
             })
         );
+    }
+
+    /// The ids sent for `name` of `a.http`, in order, when `texts` are the files in reach.
+    fn ids_for(texts: &[(&str, &str)], name: &str) -> Vec<String> {
+        let own = run::requests(texts[0].0, texts[0].1);
+        let count = own.len();
+        let library = reuse::load(texts[0].0, &own, |path| {
+            let found = texts.iter().find(|(p, _)| *p == path);
+            found.map(|(_, t)| t.to_string()).ok_or("gone".to_string())
+        });
+        let planned = [own, reuse::others(&library, texts[0].0)].concat();
+        chosen(&planned, count, Some(name))
+            .unwrap()
+            .into_iter()
+            .map(|c| planned[c.index].1.clone().unwrap().id)
+            .collect()
+    }
+
+    const ME: &str = "import b.http\n\n### own\nGET /\n\n### me\nGET /{{login.response.body.*}}/{{own.response.body.*}}\n";
+
+    #[test]
+    fn an_imported_request_it_reads_goes_first_after_what_that_reads() {
+        let b = "### key\nGET /\n\n### login\nGET /{{key.response.body.*}}\n";
+        assert_eq!(
+            ids_for(&[("a.http", ME), ("b.http", b)], "me"),
+            ["b.http#0", "b.http#1", "a.http#0", "a.http#1"]
+        );
+        // Though the file's own, its first request included, is read before it.
+        let own_first = "import b.http\n\n### own\nGET /\n\n### me\nGET /{{own.response.body.*}}/{{login.response.body.*}}\n";
+        assert_eq!(
+            ids_for(&[("a.http", own_first), ("b.http", b)], "me"),
+            ["b.http#0", "b.http#1", "a.http#0", "a.http#1"]
+        );
+        // The file's own request of a name wins over an imported one.
+        let own = "import b.http\n\n### me\nGET /{{login.response.body.*}}\n\n### login\nGET /\n";
+        assert_eq!(
+            ids_for(&[("a.http", own), ("b.http", b)], "me"),
+            ["a.http#0", "a.http#1"]
+        );
+    }
+
+    #[test]
+    fn a_run_block_brings_what_its_requests_read_but_not_what_it_sends_itself() {
+        let b = "### login\nGET /\n\n### me\nGET /{{login.response.body.*}}\n";
+        let sent = |lines: &str| {
+            let a = format!("import b.http\n\n### go\n{lines}\n");
+            ids_for(&[("a.http", &a), ("b.http", b)], "go")
+        };
+        assert_eq!(sent("run #me"), ["b.http#0", "a.http#0"]);
+        assert_eq!(sent("run ./b.http"), ["a.http#0"]);
+        assert_eq!(sent("run #me\nrun #login"), ["b.http#0", "a.http#0"]);
+        assert_eq!(sent("run #nope"), ["a.http#0"]);
     }
 }

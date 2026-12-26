@@ -98,6 +98,7 @@ mod tests {
         let (body_type, content) = body.map_or((BodyType::None, None), |(t, c)| (t, Some(c)));
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: "r".into(),
             name: "r".into(),
             url: url.into(),

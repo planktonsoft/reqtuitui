@@ -188,11 +188,17 @@ fn default_file(format: Format) -> &'static str {
 // Requests
 // -----------------------------------------
 
+/// One request of a file: its name, and the request or why it can't be read.
+pub type Entry = (String, Result<ApiRequest, String>);
+
 /// The requests of `file`, whose text is `text`, in order: each as the app reads it, or why
 /// it can't be read. A request's id is its file and place, so names may repeat.
-pub fn requests(file: &str, text: &str) -> Vec<(String, Result<ApiRequest, String>)> {
+pub fn requests(file: &str, text: &str) -> Vec<Entry> {
     let file_text = http_file::parse(text);
+    let imports = file_text.imports();
     let in_place = file_text.in_place();
+    // As an `import` line would lead to it, so one file has one id however it is named.
+    let file = crate::reuse::normal(file);
     file_text
         .requests()
         .into_iter()
@@ -201,6 +207,7 @@ pub fn requests(file: &str, text: &str) -> Vec<(String, Result<ApiRequest, Strin
             Ok(request) => {
                 let request = ApiRequest {
                     in_place: in_place.clone(),
+                    imports: imports.clone(),
                     ..workspace::to_api(&request, format!("{file}#{i}"))
                 };
                 (request.name.clone(), Ok(request))

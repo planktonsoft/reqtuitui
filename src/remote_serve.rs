@@ -15,6 +15,7 @@ use crate::errors;
 use crate::models::{ApiRequest, Environment};
 use crate::remote::{self, Answer, Ask, Event, Located, Note, Pane, Reply};
 use crate::remote_socket;
+use crate::reuse;
 use crate::run;
 use crate::send::{self, Options};
 use crate::send_cli;
@@ -140,7 +141,8 @@ impl<E: Executor> Window<E> {
         let shown = file.display().to_string();
         let text = fs::read_to_string(file).map_err(|e| format!("read {shown}: {e}"))?;
         let planned = run::requests(&shown, &text);
-        let chosen = send::chosen(&planned, Some(name)).map_err(|e| format!("{shown}: {e}"))?;
+        let chosen = send::chosen(&planned, planned.len(), Some(name))
+            .map_err(|e| format!("{shown}: {e}"))?;
         let index = chosen
             .iter()
             .find(|c| c.asked)
@@ -167,8 +169,9 @@ impl<E: Executor> Window<E> {
     /// Sends as `reqtuitui send` does with `options`, telling the window of each request
     /// it has, and answers with what `send` prints and its exit status.
     async fn send(&self, options: &Options) -> Answer {
-        let file = self.within(&options.file);
         let execute = |request: ApiRequest, env, jar, tap| {
+            // The request's own file: a `run` line or an import may take it from another.
+            let file = self.within(Path::new(reuse::file_of(&request.id)));
             self.forwarded(file.as_deref(), request, env, jar, tap)
         };
         let mut out = vec![];
