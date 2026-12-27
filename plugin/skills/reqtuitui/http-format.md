@@ -217,4 +217,4 @@ Authorization: Bearer {{$auth.token("my-api")}}
 {"dev": {"token": "dev-token", "password": "the-password", "client_secret": "the-secret"}}
 ```
 
-To sign in as a user, set `"Grant Type": "Password"` and add `"Username"` and `"Password"` (a variable from the private file); `"Client Secret"` is then optional. Other grants fail the request. A token that runs out is renewed with its refresh token when the server gave one. JetBrains' `ijhttp` doesn't fill `{{$auth.token(...)}}`.
+To sign in as a user, set `"Grant Type": "Password"` and add `"Username"` and `"Password"` (a variable from the private file); `"Client Secret"` is then optional. With `"Authorization Code"` or `"Device Authorization"` the user signs in at a browser, which only the app asks for: `run`, `send` and `mcp` fail such a request, unless an app window is open for the project and the user has already signed in there. Then ask them to send it from the app once. A token that runs out is renewed with its refresh token when the server gave one. JetBrains' `ijhttp` doesn't fill `{{$auth.token(...)}}`.

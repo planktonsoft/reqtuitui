@@ -41,7 +41,7 @@ pub async fn main(args: &[String]) -> ExitCode {
 
 /// Sends what `options` asks for over the network, printing to stdout.
 async fn send_over_network(options: &Options) -> Result<u8, Box<dyn Error>> {
-    let execute = shell::http_executor(Arc::new(HttpManager::new()?));
+    let execute = shell::http_executor(Arc::new(HttpManager::new()?), None);
     start(options, &execute, &mut io::stdout().lock()).await
 }
 

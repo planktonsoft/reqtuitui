@@ -43,6 +43,8 @@ pub enum Context {
     ConfirmOverwrite,
     /// The passphrase of an environment's client certificate key.
     KeyPassphrase,
+    /// A sign-in at a browser that a request waits for.
+    SignIn,
     Help,
 }
 
@@ -79,6 +81,7 @@ const TITLES: &[(Context, &str)] = &[
     (Context::SaveResponse, "Save response"),
     (Context::ConfirmOverwrite, "Replace file?"),
     (Context::KeyPassphrase, "Key passphrase"),
+    (Context::SignIn, "Sign in"),
     (Context::Help, "Help"),
 ];
 
@@ -179,6 +182,9 @@ pub enum Action {
     KeepFile,
     UnlockKey,
     CancelUnlock,
+    SignIn,
+    CopySignInAddress,
+    CancelSignIn,
 }
 
 /// A key and the modifiers held with it. A letter's case is in its character, so Shift is
@@ -646,6 +652,19 @@ pub const BINDINGS: &[Binding] = &[
     ),
     row(C::KeyPassphrase, &[ESC], A::CancelUnlock, "Don't send"),
     row(
+        C::SignIn,
+        &[ENTER],
+        A::SignIn,
+        "Open the page in your browser; or use the address pasted",
+    ),
+    row(
+        C::SignIn,
+        &[ctrl('k')],
+        A::CopySignInAddress,
+        "Copy the page's address",
+    ),
+    row(C::SignIn, &[ESC], A::CancelSignIn, "Don't send"),
+    row(
         C::ConfirmOverwrite,
         &[ch('y'), ch('Y'), ENTER],
         A::Overwrite,
@@ -708,6 +727,7 @@ pub const TYPES_TEXT: &[Context] = &[
     Context::Auth,
     Context::SaveResponse,
     Context::KeyPassphrase,
+    Context::SignIn,
 ];
 
 /// Keys that always do what they do, whatever the user's settings, so no setting can leave

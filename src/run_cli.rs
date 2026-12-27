@@ -55,7 +55,7 @@ pub async fn main(args: &[String]) -> ExitCode {
 
 /// The exit status of running every request `options` names: 0 if all passed, else 1.
 async fn start(options: Options) -> Result<u8, Box<dyn Error>> {
-    let execute = shell::http_executor(Arc::new(HttpManager::new()?));
+    let execute = shell::http_executor(Arc::new(HttpManager::new()?), None);
     run_with(&options, &execute, &mut io::stdout().lock()).await
 }
 
@@ -709,7 +709,8 @@ mod tests {
              client.test(`line ${{line.n}}`, () => client.assert(line.n !== 2, 'two'));\n\
              if (line.n === 3) unsubscribe();\n}});\n%}}\n"
         );
-        let execute = shell::http_executor(Arc::new(crate::engine::HttpManager::new().unwrap()));
+        let execute =
+            shell::http_executor(Arc::new(crate::engine::HttpManager::new().unwrap()), None);
         let files = [("api.http".to_string(), text)];
         let started = std::time::Instant::now();
         let runs = within(run_files(&files, None, &execute, &mut vec![]))

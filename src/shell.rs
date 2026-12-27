@@ -27,7 +27,7 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::{Terminal, backend::Backend, layout::Position};
 use tokio::sync::mpsc;
 
-use crate::app::{App, CurrentScreen, Pending, UiMessage, WorkMessage};
+use crate::app::{App, CurrentScreen, LiveNews, Pending, UiMessage, WorkMessage};
 use crate::config;
 use crate::cookies::{CookieJar, unix_now};
 use crate::curl_export;
@@ -48,6 +48,7 @@ use crate::models::{
 use crate::mouse::{Gesture, Mouse};
 use crate::prerequest;
 use crate::save_response;
+use crate::sign_in_flow::Asker;
 use crate::storage::{StorageError, StorageManager};
 use crate::stream;
 use crate::ui;
@@ -401,6 +402,8 @@ pub struct Shell<'a> {
     pub history: &'a HistoryStore,
     pub worker: mpsc::Sender<WorkMessage>,
     pub copy: fn(String) -> Result<(), String>,
+    /// Opens a web page in the user's browser.
+    pub open: fn(&str) -> Result<(), String>,
     /// Edits `text` in the user's editor, with the terminal handed over to it, as a file
     /// ending in the given extension.
     pub edit: &'a dyn Fn(&str, &str) -> Result<String, String>,
@@ -507,7 +510,9 @@ impl Shell<'_> {
             | Io::RunHandlers { .. }
             | Io::RunPreRequest { .. } => self.work_io(app, io).await,
             Io::RecordHistory(..) | Io::LoadHistory(_) => Ok(self.history_io(io)),
-            Io::EditText { .. } | Io::CaptureMouse(_) => Ok(self.terminal_io(io)),
+            Io::EditText { .. } | Io::CaptureMouse(_) | Io::OpenBrowser(_) => {
+                Ok(self.terminal_io(io))
+            }
             Io::WriteFile { .. } | Io::SaveResponse { .. } => Ok(file_io(io)),
         }
     }
@@ -527,12 +532,13 @@ impl Shell<'_> {
         Ok(self.send(worker_message(app, io)).await?.map(Output::from))
     }
 
-    /// Performs an effect on the terminal: handing it to the user's editor, or taking or
-    /// letting go of the mouse.
+    /// Performs an effect on the terminal or the desktop around it: handing the terminal to
+    /// the user's editor, taking or letting go of the mouse, or opening a page.
     fn terminal_io(&self, io: Io) -> Result<Output, String> {
         match io {
             Io::EditText { text, extension } => (self.edit)(&text, extension).map(Output::Text),
             Io::CaptureMouse(on) => (self.capture_mouse)(on).map(Output::from),
+            Io::OpenBrowser(url) => (self.open)(&url).map(Output::from),
             other => unreachable!("not a terminal effect: {other:?}"),
         }
     }
@@ -844,31 +850,46 @@ fn failed<E: Error + 'static>(doing: &'static str) -> impl Fn(E) -> String {
 /// A future that runs one request.
 pub type Execution = Pin<Box<dyn Future<Output = Result<ApiResponse, String>> + Send>>;
 
-/// Runs requests with `http`, for [`run_worker`].
+/// Runs requests with `http`, for [`run_worker`]. A request that needs someone to sign in
+/// asks through `ui`, or fails when there is none.
 pub fn http_executor(
     http: Arc<HttpManager>,
+    ui: Option<mpsc::Sender<UiMessage>>,
 ) -> impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution + Clone + Send + Sync + 'static
 {
     move |req, env, jar, tap| {
         let http = Arc::clone(&http);
+        let asker = asker(&ui, &req);
         Box::pin(async move {
             // Drawn here, as each request goes out, so a load's every send and a run's
             // every request get values of their own.
             let (req, env) = dynamic::for_send(req, env, &mut dynamic::Live::now())?;
-            http.execute_tapped(req, env.as_ref(), &jar, tap)
-                .await
-                .map_err(|e| errors::chain(&e))
+            let sent = async {
+                let req = http.with_tokens(req, env.as_ref(), asker.as_ref()).await?;
+                http.execute_tapped(req, env.as_ref(), &jar, tap).await
+            };
+            sent.await.map_err(|e| errors::chain(&e))
         })
     }
+}
+
+/// Asks through `ui` for `req`, if there is anyone to ask.
+fn asker(ui: &Option<mpsc::Sender<UiMessage>>, req: &ApiRequest) -> Option<Asker> {
+    ui.as_ref().map(|ui| Asker {
+        ui: ui.clone(),
+        request: req.id.clone(),
+    })
 }
 
 /// What holding a socket open comes to: how it ended.
 pub type SocketRun = Pin<Box<dyn Future<Output = Ending> + Send>>;
 
 /// Holds sockets open with `http`, for [`run_worker`]: a failure to open or to go on is
-/// an ending that says why, as the command line says it.
+/// an ending that says why, as the command line says it. One that needs someone to sign in
+/// asks through `ui`, as [`http_executor`] does.
 pub fn http_sockets(
     http: Arc<HttpManager>,
+    ui: Option<mpsc::Sender<UiMessage>>,
 ) -> impl Fn(
     ApiRequest,
     Option<Environment>,
@@ -880,9 +901,12 @@ pub fn http_sockets(
 + 'static {
     move |req, env, commands, seen| {
         let http = Arc::clone(&http);
+        let asker = asker(&ui, &req);
         Box::pin(async move {
             let held = async {
                 let (req, env) = dynamic::for_send(req, env, &mut dynamic::Live::now())?;
+                let req = (http.with_tokens(req, env.as_ref(), asker.as_ref()).await)
+                    .map_err(|e| errors::chain(&e))?;
                 (http.live(req, env.as_ref(), commands, seen).await).map_err(|e| errors::chain(&e))
             };
             held.await.unwrap_or_else(Ending::Failed)
@@ -1052,10 +1076,10 @@ impl Streams {
                     feed.get_or_insert_with(|| watching(&handlers, globals.clone(), stop.clone()));
                 // Err: the handlers are done watching, which the reading hears of.
                 feed.send(Streamed::clone(&streamed)).ok();
-                let news = UiMessage::Stream {
+                let news = UiMessage::Live {
                     id: id.clone(),
                     serial,
-                    streamed,
+                    news: LiveNews::Stream(streamed),
                 };
                 // Err: the UI is gone; the reading ends with the app.
                 results.send(news).await.ok();
@@ -1136,10 +1160,10 @@ impl Seen {
         } = self;
         // Only the task's own sender may keep the news open, so the news ends with it.
         drop(sender);
-        let tell = |happened| UiMessage::Socket {
+        let tell = |happened| UiMessage::Live {
             id: id.clone(),
             serial,
-            happened,
+            news: LiveNews::Socket(happened),
         };
         let forward = async {
             while let Some(happened) = news.recv().await {
@@ -1416,6 +1440,13 @@ mod tests {
             err.starts_with(&format!("open {}: ", missing.display())),
             "names the operation and the file: {err}"
         );
+    }
+
+    fn open_ok(url: &str) -> Result<(), String> {
+        match url.starts_with("https://") {
+            true => Ok(()),
+            false => Err(format!("{url} is no page")),
+        }
     }
 
     fn copy_ok(_: String) -> Result<(), String> {
@@ -1705,6 +1736,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -1929,6 +1961,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -1958,6 +1991,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -1994,6 +2028,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -2042,6 +2077,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(copied, Ok(Output::Nothing));
+
+        let page = |url: &str| Io::OpenBrowser(url.to_string());
+        let opened = shell.perform(&app, page("https://idp")).await.unwrap();
+        assert_eq!(opened, Ok(Output::Nothing));
+        let refused = shell.perform(&app, page("no")).await.unwrap();
+        assert_eq!(refused, Err("no is no page".into()));
 
         let send = Io::SendRequest(Box::new(sample_request("s1")), None);
         assert_eq!(
@@ -2159,6 +2200,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_records,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -2224,6 +2266,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_fails,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -2251,6 +2294,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_fails,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -2284,6 +2328,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -2339,6 +2384,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            open: open_ok,
             edit: &no_edit,
             capture_mouse: &mouse_ok,
         };
@@ -2416,6 +2462,7 @@ mod tests {
             history: &history,
             worker,
             copy: copy_ok,
+            open: open_ok,
             edit: &edit,
             capture_mouse: &mouse_ok,
         };
@@ -2854,7 +2901,7 @@ mod tests {
         let url = crate::test_support::trickling("text/event-stream", pieces, endless).await;
         let (to_worker, requests) = mpsc::channel(8);
         let (results, mut from_worker) = mpsc::channel(64);
-        let execute = http_executor(Arc::new(HttpManager::new().unwrap()));
+        let execute = http_executor(Arc::new(HttpManager::new().unwrap()), None);
         let worker = tokio::spawn(run_worker(requests, results, execute, parrot));
         let mut request = sample_request("s");
         request.url = url;
@@ -2872,10 +2919,10 @@ mod tests {
         let completed = crate::test_support::within(async {
             while let Some(message) = from_worker.recv().await {
                 match message {
-                    UiMessage::Stream {
+                    UiMessage::Live {
                         id,
                         serial,
-                        streamed: Streamed::Line(line),
+                        news: LiveNews::Stream(Streamed::Line(line)),
                     } => {
                         lines.push(line.text);
                         if lines.len() == 2 {
@@ -2978,10 +3025,10 @@ mod tests {
 
         let mut news: HashMap<u64, Vec<Happened>> = HashMap::new();
         while let Some(message) = from_worker.recv().await {
-            let UiMessage::Socket {
+            let UiMessage::Live {
                 id,
                 serial,
-                happened,
+                news: LiveNews::Socket(happened),
             } = message
             else {
                 panic!("only sockets were opened");
@@ -3038,13 +3085,59 @@ mod tests {
                 UiMessage::HandlersRan(..)
                 | UiMessage::PreRequestRan(..)
                 | UiMessage::Agent(_)
-                | UiMessage::Socket { .. }
-                | UiMessage::Stream { .. } => panic!("only requests were sent"),
+                | UiMessage::SignIn(_)
+                | UiMessage::Live { .. } => panic!("only requests were sent"),
             }
         }
         assert_eq!(started, ["a", "b"]);
         assert_eq!(completed["a"], Ok("a".to_string()));
         assert_eq!(completed["b"], Err("refused".to_string()));
+    }
+
+    #[tokio::test]
+    async fn only_an_executor_with_a_ui_asks_for_a_sign_in() {
+        let config = serde_json::json!({
+            "Type": "OAuth2", "Grant Type": "Authorization Code", "Client ID": "app",
+            "Auth URL": "https://idp/auth", "Token URL": "https://idp/token",
+        });
+        let env = Environment {
+            client_certificate: None,
+            id: "dev".into(),
+            name: "dev".into(),
+            variables: vec![],
+            accept_invalid_certs: false,
+            auth: [("api".to_string(), config.as_object().unwrap().clone())].into(),
+        };
+        let mut request = sample_request("r1");
+        let header = "Bearer {{$auth.token(\"api\")}}".to_string();
+        request.headers.insert("Authorization".into(), header);
+        for (asks, why) in [
+            (true, "the sign-in was cancelled"),
+            (false, "send the request from the app to sign in"),
+        ] {
+            let http = Arc::new(HttpManager::new().unwrap());
+            let (ui, mut heard) = mpsc::channel(4);
+            let send = http_executor(http, asks.then_some(ui));
+            let sent = send(
+                request.clone(),
+                Some(env.clone()),
+                CookieJar::default(),
+                Tap::default(),
+            );
+            let sent = tokio::time::timeout(Duration::from_secs(10), async {
+                // Dropping the ask is what cancelling does.
+                let cancel = async {
+                    while heard.recv().await.is_some() {}
+                    std::future::pending::<()>().await
+                };
+                tokio::select! {
+                    sent = sent => sent,
+                    () = cancel => unreachable!("it never ends"),
+                }
+            });
+            let failed = sent.await.unwrap().unwrap_err();
+            assert!(failed.ends_with(why), "{failed}");
+        }
     }
 
     #[tokio::test]
@@ -3202,7 +3295,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_executor_reports_connection_errors() {
-        let execute = http_executor(Arc::new(HttpManager::new().unwrap()));
+        let execute = http_executor(Arc::new(HttpManager::new().unwrap()), None);
         let mut req = sample_request("x");
         req.url = "http://127.0.0.1:1/".into(); // nothing listens on port 1
         assert!(

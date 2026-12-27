@@ -273,7 +273,36 @@ That is the client-credentials grant, which identifies an app. To sign in as a u
 } } } } }
 ```
 
-The first request that uses `{{$auth.token("my-api")}}` fetches a token from the token URL; later ones reuse it until 30 seconds before it expires (`expires_in`), then get a new one: with the refresh token, if the server gave one, else (or if the server refuses it) as the first was fetched. Tokens, refresh tokens included, are kept in memory only and never written to disk, so the app fetches a fresh one after a restart, and `reqtuitui run` fetches once per run. The client id and secret are sent as a Basic header; `"Client Credentials": "in body"` sends them in the form instead, and a client without a secret sends its id there. The other grants JetBrains has need a browser and aren't supported; a request whose config is missing, incomplete or refused by the server fails with the reason.
+The first request that uses `{{$auth.token("my-api")}}` fetches a token from the token URL; later ones reuse it until 30 seconds before it expires (`expires_in`), then get a new one: with the refresh token, if the server gave one, else (or if the server refuses it) as the first was fetched. Tokens, refresh tokens included, are kept in memory only and never written to disk, so the app fetches a fresh one after a restart, and `reqtuitui run` fetches once per run. The client id and secret are sent as a Basic header; `"Client Credentials": "in body"` sends them in the form instead, and a client without a secret sends its id there. A request whose config is missing, incomplete or refused by the server fails with the reason.
+
+#### Signing in at a browser
+
+Two grants have you sign in on the server's own page. The first request that needs the token opens a popup with the page's address and waits; it goes out once you have signed in. **`Enter`** opens the page in your browser, **`Ctrl+K`** copies its address and **`Esc`** cancels, so the request isn't sent.
+
+**`"Grant Type": "Authorization Code"`** sends your browser to the config's `Redirect URL` afterwards:
+
+```json
+{ "dev": { "Security": { "Auth": { "my-login": {
+  "Type": "OAuth2",
+  "Grant Type": "Authorization Code",
+  "Auth URL": "https://idp.example.com/oauth/authorize",
+  "Token URL": "https://idp.example.com/oauth/token",
+  "Redirect URL": "http://localhost:12345/callback",
+  "Client ID": "my-app",
+  "PKCE": true
+} } } } }
+```
+
+- When the `Redirect URL` is a plain `http` address of this machine (`localhost`, `127.0.0.1` or `[::1]`), reqtuitui listens there while the popup is open and signs you in as soon as your browser arrives.
+- For any other address, or when your browser runs on another machine (over SSH), copy the address the browser ends on, paste it into the popup and press **`Enter`**. The page itself may show an error; only its address matters. JetBrains HTTP Client catches that address in a browser of its own, so its configs often name one that doesn't exist.
+- Only an address from this sign-in is taken; for any other the popup says what is wrong and keeps waiting.
+- `"PKCE": true` proves with a new SHA-256 key each time that the code is used by who asked for it. An object sets it up instead: `"Code Challenge Method"` (`"SHA-256"` or `"Plain"`) and `"Code Verifier"`.
+
+**`"Grant Type": "Device Authorization"`** shows a code to type on the server's page, on this or any other device. It takes a `Device Auth URL` and a `Token URL`; the popup closes once you have entered the code.
+
+`Client Secret` is optional for both. The token is reused and refreshed as any other, for as long as the app runs. `run`, `send`, `mcp`, `load` and `export oha` never ask: a request that needs such a sign-in fails there, saying so. What an agent sends through an open window doesn't ask either, but uses the token you signed in for.
+
+JetBrains' Implicit grant isn't supported, and `Use ID Token`, `Acquire Automatically`, `Custom Request Parameters` and `Custom Request Headers` have no effect.
 
 ### Query parameters
 
@@ -887,7 +916,7 @@ rename = ["f10"]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `message_line` (the WebSocket message line), `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `key_passphrase`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `message_line` (the WebSocket message line), `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `key_passphrase`, `sign_in`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 

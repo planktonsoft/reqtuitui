@@ -4,6 +4,7 @@ mod auth;
 mod block_run;
 mod body_files;
 mod body_text;
+mod browser;
 mod client_cert;
 mod config;
 mod cookies;
@@ -69,6 +70,8 @@ mod send;
 mod send_cli;
 mod sent_url;
 mod shell;
+mod sign_in;
+mod sign_in_flow;
 #[cfg(test)]
 mod skill_docs;
 mod storage;
@@ -174,9 +177,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (to_worker, worker_requests) = mpsc::channel::<WorkMessage>(100);
     let (worker_results, mut from_worker) = mpsc::channel::<UiMessage>(100);
-    let executor = shell::http_executor(Arc::clone(&http));
-    listen_for_agents(worker_results.clone(), executor.clone());
-    let sockets = shell::http_sockets(http);
+    // Only what the user sends may ask them to sign in; what an agent sends never does.
+    listen_for_agents(
+        worker_results.clone(),
+        shell::http_executor(Arc::clone(&http), None),
+    );
+    let ui = Some(worker_results.clone());
+    let executor = shell::http_executor(Arc::clone(&http), ui.clone());
+    let sockets = shell::http_sockets(http, ui);
     tokio::spawn(shell::run_worker(
         worker_requests,
         worker_results,
@@ -202,6 +210,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         history: &started.history,
         worker: to_worker,
         copy: copy_to_clipboard,
+        open: browser::open,
         edit: &edit,
         capture_mouse: &capture_mouse,
     };

@@ -19,6 +19,7 @@ use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, 
 use crate::oauth::{self, Next, Token, TokenRequest};
 use crate::parser::TemplateParser;
 use crate::sent_url;
+use crate::sign_in_flow::{self, Asker};
 use crate::stream;
 use crate::websocket;
 use crate::websocket_client;
@@ -35,6 +36,8 @@ pub struct HttpManager {
     parser: TemplateParser,
     /// OAuth2 access tokens by the config they were fetched for, kept until the app quits.
     tokens: tokio::sync::Mutex<HashMap<oauth::Config, Token>>,
+    /// Held while the user is asked to sign in, so they are asked one thing at a time.
+    sign_ins: tokio::sync::Mutex<()>,
     /// Where the files a body names (`< path`) are read from.
     files: Files,
 }
@@ -507,6 +510,7 @@ impl HttpManager {
             custom: Default::default(),
             parser: TemplateParser::new(),
             tokens: Default::default(),
+            sign_ins: Default::default(),
             files: Files::Disk,
         })
     }
@@ -598,15 +602,17 @@ impl HttpManager {
     }
 
     /// `req` with each `{{$auth.token("id")}}` filled with an access token for the config
-    /// `id` of `env`, fetched or reused.
+    /// `id` of `env`, fetched or reused. One that takes a user at a browser is asked for
+    /// through `asker`, or can't be had without one.
     pub async fn with_tokens(
         &self,
         req: ApiRequest,
         env: Option<&Environment>,
+        asker: Option<&Asker>,
     ) -> Result<ApiRequest, RequestError> {
         let mut tokens = HashMap::new();
         for id in oauth::token_ids(&req) {
-            let token = self.token_for(&id, env).await.map_err(|why| RequestError {
+            let token = (self.token_for(&id, env, asker).await).map_err(|why| RequestError {
                 stage: RequestStage::Token { id: id.clone() },
                 method: map_method(req.method.clone()),
                 url: self.sent_url(&req.url, env),
@@ -625,17 +631,46 @@ impl HttpManager {
     }
 
     /// The access token for the auth config `id` of `env`.
-    async fn token_for(&self, id: &str, env: Option<&Environment>) -> Result<String, String> {
+    async fn token_for(
+        &self,
+        id: &str,
+        env: Option<&Environment>,
+        asker: Option<&Asker>,
+    ) -> Result<String, String> {
         let env = env.ok_or("no environment is active, and auth configs live in one")?;
         let fill = |text: &str| self.parser.parse_string(text, Some(env));
         let config = oauth::config(&env.auth, id, &fill)?;
+        let asker = asker.filter(|_| config.grant.at_a_browser().is_some());
+        let Some(asker) = asker else {
+            return self.held_or_fetched(config, env).await;
+        };
+        // One sign-in at a time, held through it: another request that waits for the same
+        // one finds its token here, and one that waits for its own doesn't cover it.
+        let _turn = self.sign_ins.lock().await;
+        // Err: no token is held, or it won't renew, which signing in again mends.
+        if let Ok(token) = self.held_or_fetched(config.clone(), env).await {
+            return Ok(token);
+        }
+        let token = sign_in_flow::token(self, (id, &config), env, asker).await?;
+        let access_token = token.access_token.clone();
+        self.tokens.lock().await.insert(config, token);
+        Ok(access_token)
+    }
+
+    /// The access token held for `config` if it can still be sent, else a new one from the
+    /// server, which is held from then on.
+    async fn held_or_fetched(
+        &self,
+        config: oauth::Config,
+        env: &Environment,
+    ) -> Result<String, String> {
         let mut tokens = self.tokens.lock().await;
         let token = match oauth::next(tokens.get(&config), unix_now()) {
             Next::Use(token) => return Ok(token.access_token.clone()),
             Next::Refresh(refresh_token) => {
                 self.refreshed_token(&config, refresh_token, env).await?
             }
-            Next::Fetch => self.fetch_token(oauth::token_request(&config), env).await?,
+            Next::Fetch => (self.fetch_token(oauth::token_request(&config)?, env)).await?,
         };
         let access_token = token.access_token.clone();
         tokens.insert(config, token);
@@ -643,8 +678,8 @@ impl HttpManager {
     }
 
     /// A token of `config` renewed with `refresh_token`, or fetched as the first one was
-    /// when that fails: a refresh token runs out too, and only trying it tells. When both
-    /// fail, the reason has both.
+    /// when that fails. A refresh token runs out too; only trying it tells. When both fail,
+    /// the reason has both.
     async fn refreshed_token(
         &self,
         config: &oauth::Config,
@@ -652,17 +687,34 @@ impl HttpManager {
         env: &Environment,
     ) -> Result<Token, String> {
         let request = oauth::refresh_request(config, refresh_token);
-        match self.fetch_token(request, env).await {
-            Ok(token) => Ok(oauth::renewed(token, refresh_token)),
-            Err(refused) => self
-                .fetch_token(oauth::token_request(config), env)
-                .await
-                .map_err(|why| format!("{why} (after its refresh failed: {refused})")),
-        }
+        let refused = match self.fetch_token(request, env).await {
+            Ok(token) => return Ok(oauth::renewed(token, refresh_token)),
+            Err(refused) => refused,
+        };
+        let fetched = match oauth::token_request(config) {
+            Ok(request) => self.fetch_token(request, env).await,
+            Err(why) => Err(why),
+        };
+        fetched.map_err(|why| format!("{why} (after its refresh failed: {refused})"))
     }
 
     /// The token the server answers `request` with.
-    async fn fetch_token(&self, request: TokenRequest, env: &Environment) -> Result<Token, String> {
+    pub async fn fetch_token(
+        &self,
+        request: TokenRequest,
+        env: &Environment,
+    ) -> Result<Token, String> {
+        let (status, body) = self.post_form(&request, env).await?;
+        oauth::token(status, &body, unix_now())
+            .map_err(|why| format!("POST {}: {why}", request.url))
+    }
+
+    /// The status and body the server answers `request` with.
+    pub async fn post_form(
+        &self,
+        request: &TokenRequest,
+        env: &Environment,
+    ) -> Result<(u16, String), String> {
         let failed = |why: String| format!("POST {}: {why}", request.url);
         let headers = request.headers.iter().fold(
             self.client(Some(env)).post(&request.url),
@@ -674,11 +726,9 @@ impl HttpManager {
             .await
             .map_err(|e| failed(errors::chain(&e)))?;
         let status = response.status().as_u16();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| failed(errors::chain(&e)))?;
-        oauth::token(status, &body, unix_now()).map_err(failed)
+        let body = response.text().await;
+        body.map(|body| (status, body))
+            .map_err(|e| failed(errors::chain(&e)))
     }
 
     /// `builder` with `body`'s content, `{{variables}}` filled from `active_env`, unless its
@@ -810,7 +860,7 @@ impl HttpManager {
         req: ApiRequest,
         env: Option<&Environment>,
     ) -> Result<(websocket_client::Opening, String), RequestError> {
-        let req = self.with_tokens(req, env).await?;
+        let req = self.with_tokens(req, env, None).await?;
         let url = self.sent_url(&req.url, env);
         let opening = self.opening(req, env, &url);
         opening
@@ -859,7 +909,7 @@ impl HttpManager {
         tap: Tap,
     ) -> Result<ApiResponse, RequestError> {
         let start_time = Instant::now();
-        let req_data = self.with_tokens(req_data, active_env).await?;
+        let req_data = self.with_tokens(req_data, active_env, None).await?;
         let parsed_url = self.sent_url(&req_data.url, active_env);
         let directives = req_data.directives.clone();
         let method = map_method(req_data.method.clone());
