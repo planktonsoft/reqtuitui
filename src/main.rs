@@ -125,7 +125,7 @@ async fn main() -> ExitCode {
 /// `list` and `send` to a coding agent, `remote` lets one drive an open window, `list`
 /// lists the requests and environments for a person or agent choosing what to send,
 /// `import` imports a Postman collection or an OpenAPI description into ./http, `keys`
-/// checks which keys the terminal sends.
+/// checks which keys the terminal sends, `--version` prints which release this is.
 async fn subcommand(args: &[String]) -> Option<ExitCode> {
     let (first, rest) = args.split_first()?;
     match first.as_str() {
@@ -157,8 +157,18 @@ fn offline_subcommand(first: &str, rest: &[String]) -> Option<ExitCode> {
         "list" => Some(list_cli::main(rest)),
         "import" => Some(import_cli::main(rest, &places)),
         "keys" => Some(keys_cli::main(rest)),
+        "-V" | "--version" => Some(errors::exit_code(
+            print_version(&mut io::stdout()),
+            &mut io::stderr(),
+        )),
         _ => None,
     }
+}
+
+/// Prints the program's name and version to `out`, as Cargo and most commands do.
+fn print_version(out: &mut impl io::Write) -> Result<(), Box<dyn std::error::Error>> {
+    writeln!(out, "reqtuitui {}", env!("CARGO_PKG_VERSION"))
+        .map_err(|e| format!("write the version: {e}").into())
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -373,7 +383,25 @@ mod tests {
             subcommand(&words(&["keys", "--help"])).await,
             Some(ExitCode::SUCCESS)
         );
+        for flag in ["-V", "--version"] {
+            assert_eq!(subcommand(&words(&[flag])).await, Some(ExitCode::SUCCESS));
+        }
         assert_eq!(subcommand(&words(&[])).await, None);
         assert_eq!(subcommand(&words(&["runner"])).await, None);
+    }
+
+    #[test]
+    fn the_version_is_the_name_and_the_packages_version_on_one_line() {
+        let mut out = vec![];
+        print_version(&mut out).unwrap();
+        let expected = concat!("reqtuitui ", env!("CARGO_PKG_VERSION"), "\n");
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_written_is_an_error_naming_the_operation() {
+        let mut full: &mut [u8] = &mut [];
+        let error = print_version(&mut full).unwrap_err().to_string();
+        assert!(error.starts_with("write the version: "), "{error}");
     }
 }

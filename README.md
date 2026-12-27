@@ -57,6 +57,8 @@ Simply run the command in your terminal:
 reqtuitui
 ```
 
+`reqtuitui --version` (or `-V`) prints the version you have installed.
+
 ### Keyboard Shortcuts
 
 `reqtuitui` is heavily keyboard-driven. Here are the primary shortcuts to navigate and use the application efficiently.
