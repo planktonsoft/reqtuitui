@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `reqtuitui --version` (or `-V`) prints the version and exits. It used to start the app, which crashed where there is no terminal.
+- `reqtuitui --help` (or `-h`) lists the commands.
+
+### Changed
+- An unknown command, such as `reqtuitui snd`, is an error that lists the commands and exits 2. It used to start the app.
 
 ## [0.12.0] - 2026-12-27
 

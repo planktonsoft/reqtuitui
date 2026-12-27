@@ -1,3 +1,4 @@
+mod about;
 mod app;
 mod auth;
 mod block_run;
@@ -113,62 +114,47 @@ const TICK: Duration = Duration::from_millis(50);
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = subcommand(&args).await {
-        return code;
+    if let Some((first, rest)) = args.split_first() {
+        return command(first, rest).await;
     }
     errors::exit_code(run().await, &mut io::stderr())
 }
 
-/// The exit status of the command `args` name, if it is one that runs without the terminal
-/// UI: `run` sends requests for CI, `send` sends one and prints its response, `export`
-/// prints one as an oha command, `load` sends one at a fixed rate and reports, `mcp` serves
-/// `list` and `send` to a coding agent, `remote` lets one drive an open window, `list`
-/// lists the requests and environments for a person or agent choosing what to send,
-/// `import` imports a Postman collection or an OpenAPI description into ./http, `keys`
-/// checks which keys the terminal sends, `--version` prints which release this is.
-async fn subcommand(args: &[String]) -> Option<ExitCode> {
-    let (first, rest) = args.split_first()?;
-    match first.as_str() {
-        "run" => Some(run_cli::main(rest).await),
-        "send" => Some(send_cli::main(rest).await),
-        "export" => Some(export_cli::main(rest).await),
-        "load" => Some(load_cli::main(rest).await),
-        _ => agent_subcommand(first, rest).await,
+/// The exit status of the command `first` names, given the arguments `rest`. None of them
+/// opens the app; `about::COMMANDS` says what each does.
+async fn command(first: &str, rest: &[String]) -> ExitCode {
+    match first {
+        "run" => run_cli::main(rest).await,
+        "send" => send_cli::main(rest).await,
+        "export" => export_cli::main(rest).await,
+        "load" => load_cli::main(rest).await,
+        _ => agent_command(first, rest).await,
     }
 }
 
 /// The exit status of the command `first` names, if it is one for coding agents or one
-/// that sends nothing.
-async fn agent_subcommand(first: &str, rest: &[String]) -> Option<ExitCode> {
+/// that sends nothing; else of the answer to `first`.
+async fn agent_command(first: &str, rest: &[String]) -> ExitCode {
     match first {
-        "mcp" => Some(mcp_cli::main(rest).await),
-        "remote" => Some(remote_cli::main(rest).await),
-        _ => offline_subcommand(first, rest),
+        "mcp" => mcp_cli::main(rest).await,
+        "remote" => remote_cli::main(rest).await,
+        _ => offline_command(first, rest),
     }
 }
 
-/// The exit status of the command `first` names, if it is one that sends nothing.
-fn offline_subcommand(first: &str, rest: &[String]) -> Option<ExitCode> {
+/// The exit status of the command `first` names, if it is one that sends nothing; else of
+/// the answer to `first`.
+fn offline_command(first: &str, rest: &[String]) -> ExitCode {
     let places = import_cli::Places {
         root: Path::new(WORKSPACE_ROOT),
         db: Path::new(DB_PATH),
     };
     match first {
-        "list" => Some(list_cli::main(rest)),
-        "import" => Some(import_cli::main(rest, &places)),
-        "keys" => Some(keys_cli::main(rest)),
-        "-V" | "--version" => Some(errors::exit_code(
-            print_version(&mut io::stdout()),
-            &mut io::stderr(),
-        )),
-        _ => None,
+        "list" => list_cli::main(rest),
+        "import" => import_cli::main(rest, &places),
+        "keys" => keys_cli::main(rest),
+        _ => about::answer(first, &mut io::stdout(), &mut io::stderr()),
     }
-}
-
-/// Prints the program's name and version to `out`, as Cargo and most commands do.
-fn print_version(out: &mut impl io::Write) -> Result<(), Box<dyn std::error::Error>> {
-    writeln!(out, "reqtuitui {}", env!("CARGO_PKG_VERSION"))
-        .map_err(|e| format!("write the version: {e}").into())
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -336,72 +322,22 @@ fn copy_to_clipboard(text: String) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn words(args: &[&str]) -> Vec<String> {
-        args.iter().map(|a| a.to_string()).collect()
-    }
-
     #[test]
     fn list_reads_the_folder_the_app_keeps_requests_in() {
         assert_eq!(list::DEFAULT_PATH, WORKSPACE_ROOT);
     }
 
     #[tokio::test]
-    async fn run_send_and_import_are_commands_and_anything_else_starts_the_app() {
-        assert_eq!(
-            subcommand(&words(&["run", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["send", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["export", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["load", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["mcp", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["remote", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["list", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["import", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        assert_eq!(
-            subcommand(&words(&["keys", "--help"])).await,
-            Some(ExitCode::SUCCESS)
-        );
-        for flag in ["-V", "--version"] {
-            assert_eq!(subcommand(&words(&[flag])).await, Some(ExitCode::SUCCESS));
+    async fn every_command_in_the_help_is_one_and_anything_else_is_an_error() {
+        for (name, _) in about::COMMANDS {
+            let code = command(name, &["--help".to_string()]).await;
+            assert_eq!(code, ExitCode::SUCCESS, "{name}");
         }
-        assert_eq!(subcommand(&words(&[])).await, None);
-        assert_eq!(subcommand(&words(&["runner"])).await, None);
-    }
-
-    #[test]
-    fn the_version_is_the_name_and_the_packages_version_on_one_line() {
-        let mut out = vec![];
-        print_version(&mut out).unwrap();
-        let expected = concat!("reqtuitui ", env!("CARGO_PKG_VERSION"), "\n");
-        assert_eq!(String::from_utf8(out).unwrap(), expected);
-    }
-
-    #[test]
-    fn a_version_that_cannot_be_written_is_an_error_naming_the_operation() {
-        let mut full: &mut [u8] = &mut [];
-        let error = print_version(&mut full).unwrap_err().to_string();
-        assert!(error.starts_with("write the version: "), "{error}");
+        for flag in ["--help", "--version"] {
+            assert_eq!(command(flag, &[]).await, ExitCode::SUCCESS, "{flag}");
+        }
+        // An unknown command's own `--help` must not hide that there is no such command.
+        let help = ["--help".to_string()];
+        assert_eq!(command("runner", &help).await, ExitCode::from(2));
     }
 }

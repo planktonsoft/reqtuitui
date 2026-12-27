@@ -57,7 +57,7 @@ Simply run the command in your terminal:
 reqtuitui
 ```
 
-`reqtuitui --version` (or `-V`) prints the version you have installed.
+`reqtuitui --help` lists the commands that work without the app, such as `run` and `send`, and `reqtuitui <command> --help` says more about one. `reqtuitui --version` (or `-V`) prints the version you have installed.
 
 ### Keyboard Shortcuts
 
