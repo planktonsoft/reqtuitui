@@ -433,6 +433,7 @@ mod tests {
     fn request(id: &str) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: id.to_string(),
             name: format!("req {id}"),
             url: "http://x".to_string(),

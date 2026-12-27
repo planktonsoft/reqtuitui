@@ -20,7 +20,8 @@ use crate::errors;
 use crate::export::{self, Command};
 use crate::models::{ApiRequest, Environment};
 use crate::oha_export;
-use crate::run::{self, RequestRun};
+use crate::reuse::{self, Library};
+use crate::run::{self, Entry, RequestRun};
 use crate::run_cli::{self, EnvFiles, File, Refill, State};
 use crate::send::{self, Options};
 use crate::shell::{self, Execution};
@@ -143,7 +144,8 @@ async fn filled(refill: Result<Refill, String>) -> Result<ApiRequest, String> {
 /// from, its index, and the environment.
 pub(crate) struct Plan {
     pub(crate) name: String,
-    planned: Vec<(String, Result<ApiRequest, String>)>,
+    planned: Vec<Entry>,
+    library: Library,
     before: Vec<usize>,
     target: usize,
     pub(crate) env: Option<Environment>,
@@ -154,9 +156,12 @@ pub(crate) fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
     let name = options.file.display().to_string();
     let text =
         fs::read_to_string(&options.file).map_err(|e| run_cli::read_error(&options.file, e))?;
-    let planned = run::requests(&name, &text);
+    let mut planned = run::requests(&name, &text);
+    let own = planned.len();
+    let library = run_cli::library(&name, &planned);
+    planned.extend(reuse::others(&library, &name));
     let chosen =
-        send::chosen(&planned, options.name.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        send::chosen(&planned, own, options.name.as_deref()).map_err(|e| format!("{name}: {e}"))?;
     let (asked, before): (Vec<&send::Chosen>, Vec<_>) = chosen.iter().partition(|c| c.asked);
     // `send::chosen` marks the named request, so this fails only if that contract breaks.
     let target = asked
@@ -174,6 +179,7 @@ pub(crate) fn plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
         target,
         name,
         planned,
+        library,
         env,
     })
 }
@@ -189,6 +195,7 @@ pub(crate) async fn ready(
     let file = File {
         name: &plan.name,
         planned: plan.planned.clone(),
+        library: plan.library.clone(),
         env: plan.env.as_ref(),
     };
     let mut state = State::default();

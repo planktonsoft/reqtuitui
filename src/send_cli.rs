@@ -13,6 +13,7 @@ use crate::engine::HttpManager;
 use crate::engine::Tap;
 use crate::errors;
 use crate::models::{ApiRequest, Environment};
+use crate::reuse;
 use crate::run::{self, RequestRun};
 use crate::run_cli::{self, EnvFiles, File, State};
 use crate::send::{self, Chosen, Command, Options};
@@ -65,9 +66,12 @@ pub(crate) async fn start(
     let name = options.file.display().to_string();
     let text =
         fs::read_to_string(&options.file).map_err(|e| run_cli::read_error(&options.file, e))?;
-    let planned = run::requests(&name, &text);
+    let mut planned = run::requests(&name, &text);
+    let own = planned.len();
+    let library = run_cli::library(&name, &planned);
+    planned.extend(reuse::others(&library, &name));
     let chosen =
-        send::chosen(&planned, options.name.as_deref()).map_err(|e| format!("{name}: {e}"))?;
+        send::chosen(&planned, own, options.name.as_deref()).map_err(|e| format!("{name}: {e}"))?;
     let files = EnvFiles {
         shared: options.env_file.as_deref(),
         private: options.private_env_file.as_deref(),
@@ -78,6 +82,7 @@ pub(crate) async fn start(
     let file = File {
         name: &name,
         planned,
+        library,
         env: env.as_ref(),
     };
     let mut printer = Printer {
@@ -87,7 +92,9 @@ pub(crate) async fn start(
         out,
     };
     let runs = State::default()
-        .run_file(file, &indexes, execute, &mut |run| printer.print(run))
+        .run_file(file, &indexes, execute, &mut |at, run| {
+            printer.print(at, run)
+        })
         .await?;
     Ok(run::exit_code(&runs))
 }
@@ -101,9 +108,10 @@ struct Printer<'a, W> {
 }
 
 impl<W: Write> Printer<'_, W> {
-    /// Prints `run`, the next request sent, then flushes so it shows as it finishes.
-    fn print(&mut self, run: &RequestRun) -> io::Result<()> {
-        let asked = self.chosen[self.printed].asked;
+    /// Prints `run`, sent for the request at `at` of those chosen, then flushes so it shows
+    /// as it finishes.
+    fn print(&mut self, at: usize, run: &RequestRun) -> io::Result<()> {
+        let asked = self.chosen[at].asked;
         for line in send::output(run, asked, self.json, self.printed) {
             writeln!(self.out, "{line}")?;
         }
@@ -309,5 +317,24 @@ content-type: application/json
             main(&words(&["/no/such/file.http"])).await,
             ExitCode::from(CANNOT_SEND)
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_block_prints_each_of_its_requests_in_full_after_what_they_read() {
+        let dir = TempDir::new();
+        dir.put("b.http", API);
+        let text = "import b.http\n\n### go\nrun #me (@base=v2)\nrun #login\n";
+        let file = dir.put("a.http", text);
+        let (code, sent, out) = sent_with(&options(file, Some("go"), false)).await;
+        assert_eq!(code, Ok(0));
+        let urls = ["http://h/login", "http://h/me/t-1/v2", "http://h/login"];
+        assert_eq!(sent.len(), urls.len());
+        assert!(
+            sent.iter().zip(urls).all(|(s, url)| s.starts_with(url)),
+            "{sent:?}"
+        );
+        assert!(out.starts_with("  ok   login: "), "{out}");
+        assert!(out.contains("\n\nok go > me: "), "{out}");
+        assert!(out.contains("\n\nok go > login: "), "{out}");
     }
 }

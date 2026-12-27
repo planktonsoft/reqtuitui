@@ -10,7 +10,7 @@ ijhttp=$(realpath "$2")
 out=$(realpath -m "$3")
 here=$(cd "$(dirname "$0")" && pwd)
 port=8765
-fixtures=(pass fail)
+fixtures=(pass fail import import-fail)
 
 mkdir -p "$out"
 

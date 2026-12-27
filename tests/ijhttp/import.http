@@ -1,0 +1,34 @@
+import ./imported/accounts.http
+import imported/shadowed.http
+
+@where = caller
+@only = caller
+@spaced = none
+
+run #login
+
+### By name
+# A `# @name` beats the title. One `run` line per block: ijhttp drops any after the first,
+# where reqtuitui sends them all.
+run #tagged
+
+### A name with a space
+run #Two words
+
+### After a run
+# The handler of the request that was run set this.
+GET http://{{host}}/me?token={{token}}
+
+### Variables
+# A variable passed beats the imported file's own, which beats the running file's.
+run #variables (@where=passed, @spaced=two words)
+
+### Passed variables stay with their run
+run #variables
+
+### A whole file
+# Its own requests in order, its `run` lines included, and not its imports'.
+run ./imported/deep/whole.http
+
+### A whole file with variables
+run ./imported/deep/whole.http (@where=passed, @only=passed)

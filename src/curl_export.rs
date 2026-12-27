@@ -279,6 +279,7 @@ mod tests {
     fn request(method: HttpMethod, body_type: BodyType, body: Option<&str>) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: "r".into(),
             name: "R".into(),
             url: "https://example.com/a?b=1".into(),
@@ -729,6 +730,7 @@ mod tests {
                 }
                 ApiRequest {
                     in_place: Default::default(),
+                    imports: vec![],
                     id: "r".into(),
                     name: "R".into(),
                     url,

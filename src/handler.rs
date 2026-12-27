@@ -436,6 +436,14 @@ pub fn summary(outcome: &HandlerOutcome) -> Option<String> {
     }
 }
 
+/// Whether `outcome` passed: it ended with no error and no failed test. Else why not.
+pub fn passed(outcome: &HandlerOutcome) -> Result<(), String> {
+    match outcome.error.is_some() || outcome.failed() > 0 {
+        true => Err(summary(outcome).unwrap_or_default()),
+        false => Ok(()),
+    }
+}
+
 /// One row per test, then the error and the logs, for the response pane.
 pub fn report(outcome: &HandlerOutcome) -> Vec<String> {
     let tests = outcome.tests.iter().map(|t| match (t.passed, &t.message) {
@@ -922,5 +930,28 @@ mod tests {
         let error = in_a_test.error.unwrap();
         assert!(error.starts_with("RuntimeLimitError"), "{error}");
         assert!(in_a_test.tests.is_empty());
+    }
+
+    #[test]
+    fn an_outcome_passes_with_no_error_and_no_failed_test() {
+        let outcome = |error: Option<&str>, passed: bool| HandlerOutcome {
+            changes: vec![],
+            tests: vec![TestResult {
+                name: "t".into(),
+                passed,
+                message: None,
+            }],
+            logs: vec![],
+            error: error.map(str::to_string),
+        };
+        assert_eq!(super::passed(&outcome(None, true)), Ok(()));
+        assert_eq!(
+            super::passed(&outcome(None, false)),
+            Err("❌ 1 of 1 tests failed: t".into())
+        );
+        assert_eq!(
+            super::passed(&outcome(Some("boom"), true)),
+            Err("❌ Response handler failed: boom".into())
+        );
     }
 }

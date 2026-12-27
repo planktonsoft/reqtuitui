@@ -26,6 +26,9 @@ pub struct Directives {
     /// `@no-log`: the app keeps it out of history.
     #[serde(default)]
     pub no_log: bool,
+    /// `@name login`: what `run #login` calls it. The `###` title names it in the app.
+    #[serde(default)]
+    pub tag: Option<String>,
     /// The `# @` lines it doesn't act on, as written, to be noted.
     #[serde(default)]
     pub unused: Vec<String>,
@@ -145,6 +148,7 @@ mod tests {
         assert_eq!(
             read,
             Directives {
+                tag: None,
                 no_redirect: true,
                 no_cookie_jar: true,
                 timeout: Some(Duration::from_secs(120)),

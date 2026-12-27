@@ -19,6 +19,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **WebSocket:** the app holds a `WEBSOCKET` request's socket open in the Response pane, where you type messages as you go; `send`, `run` and `mcp` hold its conversation, sending its messages and printing the server's. See [WebSocket requests](#websocket-requests).
 - **Files and uploads:** Send a body from a file, or upload files as `multipart/form-data`. See [Bodies from files and uploads](#bodies-from-files-and-uploads).
 - **Chained requests:** Capture values from one response for the next, check responses with tests that show pass or fail, keep scripts in their own files, and save responses with `>>`. See [Chaining requests](#chaining-requests).
+- **Requests from other files:** `import ./login.http` and `run #login` reuse a request, such as a login, across files. See [Reusing requests from other files](#reusing-requests-from-other-files).
 - **Persistent Global Cookie Jar:** A central, state-saved store for cookies that automatically injects them into outgoing requests and extracts new cookies from server responses.
 
 ## Installation
@@ -461,7 +462,7 @@ curl \
 
 A request can use values from earlier responses, and check its own response, in two ways that JetBrains HTTP Client and VS Code REST Client also read.
 
-**Request variables** (REST Client) read the latest response of another request in the same `.http` file, by its name (the text after `###`):
+**Request variables** (REST Client) read the latest response of another request, by its name (the text after `###`):
 
 ```http
 ### login
@@ -472,6 +473,8 @@ GET {{host}}/me
 Authorization: Bearer {{login.response.body.$.token}}
 X-Trace: {{login.response.headers.X-Trace-Id}}
 ```
+
+The name is looked for in the request's own file, then in the files it [imports](#reusing-requests-from-other-files).
 
 `response.body.*` is the whole body, `response.body.$...` the first JSONPath match in a JSON body, and `response.headers.Name` a header, in any case. A value that can't be filled in (no such request, no response yet, no match) stops the send and the status line says which one and why.
 
@@ -543,6 +546,35 @@ The app keeps the globals scripts and handlers set, one set per project, as JetB
 - **`F8`** lists them as `name = value`, values in full. **`Up`** / **`Down`** (or **`k`** / **`j`**) move, **`d`** deletes the selected one, **`D`** deletes them all, and **`Esc`** closes; the status line says what was deleted.
 - Globals that can't be read at startup don't stop the app: it starts with none and the status line says why. A save that fails says so there too.
 - `run`, `send` and `mcp` never read or write them: each run starts with no globals, as `ijhttp` does, so a CI run doesn't depend on what the app left.
+
+### Reusing requests from other files
+
+A file can send the requests of other `.http` files, as in JetBrains HTTP Client. With a `login` request in `http/auth.http`:
+
+```http
+import ./auth.http
+
+### sign in
+run #login (@user=ada, @role=admin)
+
+### smoke
+run ./smoke.http
+
+### me
+GET {{host}}/me
+Authorization: Bearer {{login.response.body.$.token}}
+```
+
+- `import ./auth.http` lets the file name that file's requests. It goes at the top of the file; the path is taken from the file's own folder. Imports of the imported file don't carry over.
+- `run #login` sends the request of that name: its `# @name`, or its `###` title when it has none. The imported files are searched in order and the first with that name wins; the file's own requests are not searched.
+- `run ./smoke.http` sends every request of that file, in order, its own `run` lines included. It needs no `import`.
+- `(@user=ada, @role=admin)` passes variables for that `run` only. They win over the `@name = value` lines of the file run, which win over those of the running file. A value may use the running file's in-place variables, the globals and the environment. (`ijhttp` was seen sending a `{{name}}` in a passed value as written.)
+- A `{{login.response...}}` value looks in the request's own file first, then in the files it imports. `send` sends the imported request first, as it does one in the same file.
+- A `run` block is one entry in the sidebar. `F5` sends its requests one after the other, the Response pane shows the last answer, and the status line says how many passed (`✅ 'smoke': 3 of 3 passed`). A WebSocket or a stream among them holds up the next until it closes. The app finds only files inside `http/`.
+- `run`, `send` and `mcp` print each request it sends as `sign in > login`.
+- A name or file that can't be found fails that line, saying where it looked; the other requests are still sent, and `run` exits 1.
+- A block may hold several `run` lines, and all of them are sent. JetBrains' `ijhttp` sends only the first and drops the rest without a word, so give each its own `###` block in files meant for both. Anything else in the block (a request, a script, a handler), which `ijhttp` ignores too, is an error here.
+- The curl copies, `export` and `load` refuse a `run` block: name the request itself.
 
 ### Dynamic variables
 
@@ -627,7 +659,7 @@ api/login.http
 2 requests: 1 passed, 1 failed; 2 tests: 1 passed, 1 failed
 ```
 
-- Files run in the order given; a folder runs its `.http` files by path, skipping hidden folders. Globals set by `client.global.set` last the whole run, and request variables read the request's own file, as in the TUI. Each run starts with an empty cookie jar.
+- Files run in the order given; a folder runs its `.http` files by path, skipping hidden folders. Globals set by `client.global.set` last the whole run, and request variables read the request's own file and [those it imports](#reusing-requests-from-other-files), as in the TUI. Each run starts with an empty cookie jar.
 - A request passes when it was answered and its handlers ran without an error and with every test passing. A status such as 404 does not fail a request on its own: assert what you expect in a handler. A `{{name}}` that nothing fills in stops that request, where the TUI would send it as text.
 - `--env <name>` picks an environment from `http-client.env.json` and `http-client.private.env.json` next to the first file (or in the first folder), as JetBrains' `ijhttp` finds them. For a file inside `./http` with neither beside it, reqtuitui looks in the folders above it, up to `./http`, and reads both from the nearest folder that holds either one, so `send http/api/pets.http` finds the env files the app keeps in `http/`. `--env-file` and `--private-env-file` give other files.
 - `--report junit` writes `reports/report.xml` (one test case per request and per test), `--report tap` writes `reports/report.tap`; `--report-file <path>` writes elsewhere.
@@ -646,7 +678,7 @@ reqtuitui send api/users.http#me --env dev --json
 reqtuitui send api/users.http          # every request of the file
 ```
 
-The name after `#` is the request's `###` name. Before it, `send` sends only the requests it reads a response from (`{{login.response.body.$.token}}`), and theirs, in file order; nothing else in the file is sent. Those print one line each; the request you named prints its status, timing, headers, body (JSON indented) and test results. The request line shows the URL as written, `{{variables}}` and all, so secrets stay out of what you paste.
+The name after `#` is the request's `###` name. Before it, `send` sends only the requests it reads a response from (`{{login.response.body.$.token}}`), and theirs, those of imported files first and then its own file's in file order; nothing else is sent. Those print one line each; the request you named prints its status, timing, headers, body (JSON indented) and test results. The request line shows the URL as written, `{{variables}}` and all, so secrets stay out of what you paste.
 
 With `--json`, every request sent prints one JSON object on its own line, as it finishes:
 

@@ -371,6 +371,7 @@ fn api_request(
 ) -> ApiRequest {
     ApiRequest {
         in_place: Default::default(),
+        imports: vec![],
         id: Uuid::new_v4().to_string(),
         name: name.to_string(),
         url,

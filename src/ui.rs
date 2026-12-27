@@ -861,10 +861,11 @@ fn render_request_panel(f: &mut Frame, app: &mut App, req: &ApiRequest, name: &s
 
     let url_style = focus_style(app, Focus::UrlBar);
 
-    let url_title = format!(
-        " [{:?}] {} (Press 'e' to edit, Ctrl+Y to change method) ",
-        req.method, name
-    );
+    let keys = match req.method {
+        crate::models::HttpMethod::RUN => "Press 'e' to edit",
+        _ => "Press 'e' to edit, Ctrl+Y to change method",
+    };
+    let url_title = format!(" [{:?}] {name} ({keys}) ", req.method);
 
     // Top: Request URL Bar
     let url_block = Paragraph::new(app.url_input.value()).block(
@@ -1110,6 +1111,7 @@ mod tests {
     fn sample_app() -> App<'static> {
         let req = ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: "r1".to_string(),
             name: "List users".to_string(),
             url: "https://example.test/users".to_string(),
@@ -1179,6 +1181,21 @@ mod tests {
         assert!(!screen.contains("data: 0 "), "only the latest that fit");
         app.focus = Focus::Sidebar;
         assert!(!draw(&mut app).contains("(x: stop)"));
+    }
+
+    #[test]
+    fn the_method_key_shows_on_a_request_but_not_on_a_run_block() {
+        let mut app = sample_app();
+        assert!(draw(&mut app).contains("Ctrl+Y to change method"));
+        if let CollectionItem::Request(req) = &mut app.root_collection.items[0] {
+            req.method = HttpMethod::RUN;
+        }
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains("[RUN] List users (Press 'e' to edit)"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Ctrl+Y to change method"));
     }
 
     #[test]

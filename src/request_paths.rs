@@ -72,6 +72,7 @@ mod tests {
     fn every_file_a_request_names_is_found_from_its_folder() {
         let request = ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: "api/orders.http#1".into(),
             name: "order".into(),
             url: "http://h/{{x}}".into(),
@@ -86,10 +87,10 @@ mod tests {
                 Handler::File("./check.js".into()),
             ],
             pre_request: vec![Handler::File("sign.js".into())],
-            save_to: Some(SaveTo {
+            save_to: Some(Box::new(SaveTo {
                 path: "./out/{{id}}.json".into(),
                 overwrite: true,
-            }),
+            })),
             directives: Default::default(),
         };
         let got = rebase_request(request, "http");
@@ -105,10 +106,10 @@ mod tests {
         assert_eq!(got.pre_request, [Handler::File("http/api/sign.js".into())]);
         assert_eq!(
             got.save_to,
-            Some(SaveTo {
+            Some(Box::new(SaveTo {
                 path: "http/api/out/{{id}}.json".into(),
                 overwrite: true
-            })
+            }))
         );
         assert_eq!(got.url, "http://h/{{x}}");
     }

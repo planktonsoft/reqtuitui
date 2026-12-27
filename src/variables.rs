@@ -15,6 +15,7 @@ use serde_json::Value;
 use serde_json_path::JsonPath;
 
 use crate::models::{ApiRequest, ApiResponse, Collection, CollectionItem};
+use crate::run::Entry;
 
 /// A REST Client request variable: a value from the latest response of `request`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,42 @@ pub fn file_requests<'a>(tree: &'a Collection, id: &str) -> Vec<&'a ApiRequest> 
         .unwrap_or_default()
 }
 
+/// The requests of the file at `path` in the workspace: those with an id in it.
+pub fn requests_at(tree: &Collection, path: &str) -> Result<Vec<Entry>, String> {
+    let mut found = vec![];
+    collect_at(&tree.items, path, &mut found);
+    match found.is_empty() {
+        true => Err(format!(
+            "the app has no request of {path}: it reads only the files in http/"
+        )),
+        false => Ok(found),
+    }
+}
+
+/// Adds the requests of the file at `path` under `items` to `found`.
+fn collect_at(items: &[CollectionItem], path: &str, found: &mut Vec<Entry>) {
+    for item in items {
+        match item {
+            CollectionItem::Request(r) if crate::reuse::file_of(&r.id) == path => {
+                found.push((r.name.clone(), Ok(r.clone())));
+            }
+            CollectionItem::Request(_) => {}
+            CollectionItem::Folder(folder) => collect_at(&folder.items, path, found),
+        }
+    }
+}
+
+/// The requests a `{{name.response...}}` in `request` may read, the first of a name
+/// winning: its own file's, then those of the files it imports.
+pub fn in_reach(tree: &Collection, request: &ApiRequest) -> Vec<ApiRequest> {
+    let own = file_requests(tree, &request.id).into_iter().cloned();
+    let imported = crate::reuse::imported_paths(request)
+        .filter_map(|path| requests_at(tree, &path).ok())
+        .flatten()
+        .filter_map(|(_, request)| request.ok());
+    own.chain(imported).collect()
+}
+
 /// The items of the folder (or root) that directly holds request `id`.
 fn file_of<'a>(items: &'a [CollectionItem], id: &str) -> Option<&'a [CollectionItem]> {
     let here = items
@@ -122,17 +159,23 @@ fn requests_in(items: &[CollectionItem]) -> Vec<&ApiRequest> {
         .collect()
 }
 
-/// The latest response of the request named `name` among `requests`, the requests of the
-/// sending request's file, from `responses` (by request id).
+/// The latest response of the request named `name` among `requests`, those `asking`, the
+/// sending request, may read, from `responses` (by request id).
 pub fn latest_response<'a>(
     name: &str,
+    asking: &ApiRequest,
     requests: &[&ApiRequest],
     responses: &'a std::collections::HashMap<String, ApiResponse>,
 ) -> Result<&'a ApiResponse, String> {
-    let request = requests
-        .iter()
-        .find(|r| r.name == name)
-        .ok_or_else(|| format!("no request named '{name}' in this file"))?;
+    let request = requests.iter().find(|r| r.name == name).ok_or_else(|| {
+        match asking.imports.is_empty() {
+            true => format!("no request named '{name}' in this file"),
+            false => format!(
+                "no request named '{name}' in this file or in what it imports: {}",
+                asking.imports.join(", ")
+            ),
+        }
+    })?;
     responses
         .get(&request.id)
         .ok_or_else(|| format!("'{name}' has no response yet; send it first"))
@@ -351,6 +394,7 @@ mod tests {
     fn request(id: &str, name: &str) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: id.into(),
             name: name.into(),
             url: String::new(),
@@ -407,16 +451,28 @@ mod tests {
         let requests = [&a, &b];
         let responses = std::collections::HashMap::from([("1".to_string(), login())]);
         assert_eq!(
-            latest_response("login", &requests, &responses),
+            latest_response("login", &a, &requests, &responses),
             Ok(&login())
         );
         assert_eq!(
-            latest_response("list", &requests, &responses),
+            latest_response("list", &a, &requests, &responses),
             Err("'list' has no response yet; send it first".into())
         );
         assert_eq!(
-            latest_response("gone", &requests, &responses),
+            latest_response("gone", &a, &requests, &responses),
             Err("no request named 'gone' in this file".into())
+        );
+        let importing = ApiRequest {
+            imports: vec!["./x.http".into(), "y.http".into()],
+            ..a.clone()
+        };
+        assert_eq!(
+            latest_response("gone", &importing, &requests, &responses),
+            Err(
+                "no request named 'gone' in this file or in what it imports: \
+                 ./x.http, y.http"
+                    .into()
+            )
         );
     }
 }

@@ -215,6 +215,7 @@ mod tests {
     fn request(id: &str, name: &str) -> CollectionItem {
         CollectionItem::Request(ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: id.into(),
             name: name.into(),
             url: String::new(),

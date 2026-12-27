@@ -46,7 +46,7 @@ Env files are found next to the file sent (or in the folder run). Dynamic variab
 
 ## Chaining: request variables
 
-A request reads the latest response of another request in the same file by name:
+A request reads the latest response of another request by name, from its own file or one it imports (below):
 
 ```http http/session.http
 ### login
@@ -61,6 +61,25 @@ X-Trace: {{login.response.headers.X-Trace-Id}}
 - `{{login.response.body.*}}` is the whole body; `{{login.response.body.$.data[0].id}}` the first JSONPath match in a JSON body; `{{login.response.headers.Name}}` a header, in any case.
 - `send http/session.http#me` sends `login` first, then `me`. Give requests one-word names: a `.` in a name ends it here, and a space needs quoting on the command line.
 - JetBrains' `ijhttp` sends request variables as text. For files both tools run, capture with a handler instead (below).
+
+## Reusing requests: `import` and `run`
+
+```http http/smoke.http
+import ./session.http
+
+### sign in
+run #login (@user=ada, @role=admin)
+
+### all of it
+run ./session.http
+```
+
+- `import ./file.http` at the top of a file lets it name that file's requests, in `run #name` and in `{{name.response...}}` (its own file's requests win there). Paths start at the file's own folder. Imports don't carry over from the imported file.
+- `run #name` sends the request of that name (`# @name`, else the `###` title) from the imported files, the first that has it; never from the file itself. `run ./file.http` sends all of a file's requests in order and needs no `import`.
+- `(@name=value, ...)` passes variables to that `run`: they win over the run file's `@name = value` lines, which win over the running file's.
+- `send "http/smoke.http#sign in"` sends a `run` block like any request; each request it sends is reported as `block > request`. The curl copies, `export` and `load` refuse one: name the request in its own file.
+- What can't be found fails that line only, and `run` and `send` exit 1.
+- Put one `run` line in a `###` block, and nothing else but comments: `ijhttp` sends only the first, where reqtuitui sends them all; a request, script or handler beside it is an error.
 
 ## Response handlers
 

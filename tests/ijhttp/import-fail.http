@@ -1,0 +1,17 @@
+import ./imported/accounts.http
+import ./imported/gone.http
+
+### No such request
+run #nowhere
+
+### No such file
+run ./imported/gone.http
+
+### Its own requests are not searched
+run #own
+
+### own
+GET http://{{host}}/own
+
+### The rest is still sent
+run #tagged

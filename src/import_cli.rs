@@ -658,6 +658,7 @@ paths:
                     description: None,
                     items: vec![CollectionItem::Request(ApiRequest {
                         in_place: Default::default(),
+                        imports: vec![],
                         id: "1".into(),
                         name: "old".into(),
                         url: "http://old/".into(),

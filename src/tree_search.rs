@@ -87,6 +87,7 @@ mod tests {
     fn request(id: &str, method: HttpMethod, name: &str, url: &str) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: id.into(),
             name: name.into(),
             url: url.into(),

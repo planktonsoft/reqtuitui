@@ -67,6 +67,8 @@ pub enum RequestError {
     /// The `< {%` pre-request script opened on file line `line` (from 1) has no closing
     /// `%}`.
     UnclosedPreRequest { line: usize },
+    /// A line in a `run` block that is not a `run` line. JetBrains drops it without a word.
+    BesideRun(String),
 }
 
 impl fmt::Display for RequestError {
@@ -83,6 +85,10 @@ impl fmt::Display for RequestError {
             Self::UnclosedPreRequest { line } => write!(
                 f,
                 "the pre-request script '< {{%' on line {line} has no closing '%}}'"
+            ),
+            Self::BesideRun(line) => write!(
+                f,
+                "line {line:?} can't share a block with 'run': give it a '###' block of its own"
             ),
         }
     }
@@ -190,13 +196,26 @@ impl HttpFile {
     /// The file's in-place variables: what the `@name = value` lines outside its requests'
     /// bodies set, from the top down. JetBrains applies them to every request in the file.
     pub fn in_place(&self) -> crate::in_place::InPlace {
+        crate::in_place::set(vec![], self.heads().flat_map(str::lines))
+    }
+
+    /// The paths on the file's `import` lines, as written, in order.
+    pub fn imports(&self) -> Vec<String> {
+        self.heads()
+            .flat_map(str::lines)
+            .filter_map(|line| import_path(line.trim()))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The text above each block's request: all of a block that has none.
+    fn heads(&self) -> impl Iterator<Item = &str> {
         let texts = std::iter::once(&self.preamble).chain(self.blocks.iter().map(|b| &b.text));
-        let heads = texts.map(|text| match lead(text) {
+        texts.map(|text| match lead(text) {
             Lead::Request { line, .. } => &text[..line],
             Lead::Unclosed { at } => &text[..at],
             Lead::Nothing => text.as_str(),
-        });
-        crate::in_place::set(vec![], heads.flat_map(str::lines))
+        })
     }
 
     /// The file with request number `index` (as [`HttpFile::requests`] counts) replaced by
@@ -225,11 +244,14 @@ impl HttpFile {
                 // The preamble has no `###` line to carry a name, so the request moves to a
                 // block of its own, with its pre-request scripts; the variables and
                 // comments above them stay.
-                let block = rewritten(&self.preamble[start..], request);
+                let block = rewritten("", &self.preamble[start..], request);
                 file.preamble.truncate(start);
                 file.blocks.insert(0, block);
             }
-            Location::Block(i) => file.blocks[i] = rewritten(&self.blocks[i].text, request),
+            Location::Block(i) => {
+                let Block { separator, text } = &self.blocks[i];
+                file.blocks[i] = rewritten(separator_name(separator), text, request);
+            }
         }
         Ok(file)
     }
@@ -333,7 +355,11 @@ fn script_opening(line: &str) -> Option<&str> {
 /// A line that comes before a request line without being one: `<` lines are pre-request
 /// scripts, `>` lines response handlers.
 fn is_trivia(line: &str) -> bool {
-    line.is_empty() || is_comment(line) || is_variable(line) || line.starts_with(['<', '>'])
+    line.is_empty()
+        || is_comment(line)
+        || is_variable(line)
+        || import_path(line).is_some()
+        || line.starts_with(['<', '>'])
 }
 
 /// How many line breaks `text` holds: the lines it moves the next text down by.
@@ -353,7 +379,10 @@ fn render(request: &HttpRequest) -> Block {
         text.push_str(&format!("{name}: {value}\n"));
     }
     if let Some(body) = &request.body {
-        text.push('\n');
+        // A run block's body is more `run` lines, right under the first.
+        if request.method != HttpMethod::RUN {
+            text.push('\n');
+        }
         text.push_str(body);
         text.push('\n');
     }
@@ -368,14 +397,17 @@ fn render(request: &HttpRequest) -> Block {
 
 /// A block holding `request`, keeping from the old block's text the comment, directive and
 /// variable lines above its request line and the response handlers after it. An `@name`
-/// directive goes: the `###` line carries the name now, and would lose to it anyway.
-fn rewritten(old: &str, request: &HttpRequest) -> Block {
+/// directive goes when the old block had no `title` or the request has no name: the `###`
+/// line carries the name now.
+/// Beside a title it is what `run #name` calls the request, so it stays.
+fn rewritten(title: &str, old: &str, request: &HttpRequest) -> Block {
+    let tag_stays = !title.is_empty() && !request.name.trim().is_empty();
     let mut block = render(request);
     // A block whose pre-request script never closes keeps all its text: still broken.
     let start = request_line_start(old).unwrap_or(old.len());
     let leading: String = old[..start]
         .split_inclusive('\n')
-        .filter(|line| name_directive(line.trim()).is_none())
+        .filter(|line| tag_stays || name_directive(line.trim()).is_none())
         .collect();
     block.text = leading + &block.text + handlers(&old[start..]);
     block
@@ -398,8 +430,8 @@ fn method_name(method: &HttpMethod) -> &'static str {
     METHODS
         .iter()
         .find(|(_, m)| m == method)
-        .map(|(name, _)| *name)
-        .expect("every HttpMethod is in METHODS")
+        // The one method that is no request line's: `run` lines are read on their own.
+        .map_or(RUN, |(name, _)| *name)
 }
 
 /// The request in one block, `None` if the block has no request line.
@@ -430,6 +462,14 @@ fn read_request(
         .map(str::to_string);
     let mut lines = rest.lines().peekable();
     let request_line = lines.next().unwrap_or_default().trim();
+    if let Some(target) = run_target(request_line) {
+        let name = Some(separator_name.to_string())
+            .filter(|name| !name.is_empty())
+            .or(directive_name.clone())
+            // `###`-less run blocks are common, right under the imports.
+            .unwrap_or_else(|| request_line.to_string());
+        return Some(read_run(name, directive_name, target, above, lines));
+    }
     Some(
         parse_request_line(request_line).and_then(|(method, mut url)| {
             while let Some(next) =
@@ -448,7 +488,10 @@ fn read_request(
                 RequestError::UnclosedPreRequest { line }
             })?;
             let save_to = read_save(handlers(rest));
-            let directives = crate::directives::read(above.lines());
+            let directives = crate::directives::Directives {
+                tag: directive_name.clone(),
+                ..crate::directives::read(above.lines())
+            };
             let name = match separator_name {
                 "" => directive_name.unwrap_or_default(),
                 name => name.to_string(),
@@ -466,6 +509,66 @@ fn read_request(
             })
         }),
     )
+}
+
+/// The `run` block named `name` whose first line runs `target`, with `above` over it and
+/// `lines` after it. Only comments and more `run` lines may stand with it.
+fn read_run<'a>(
+    name: String,
+    tag: Option<String>,
+    target: &str,
+    above: &'a str,
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<HttpRequest, RequestError> {
+    let script = above
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(['<', '>']));
+    if let Some(line) = script {
+        return Err(RequestError::BesideRun(line.to_string()));
+    }
+    let more = lines
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !is_comment(line))
+        .map(|line| match run_target(line) {
+            Some(_) => Ok(line),
+            None => Err(RequestError::BesideRun(line.to_string())),
+        })
+        .collect::<Result<Vec<&str>, _>>()?;
+    Ok(HttpRequest {
+        name,
+        method: HttpMethod::RUN,
+        url: target.to_string(),
+        headers: vec![],
+        body: (!more.is_empty()).then(|| more.join("\n")),
+        response_handlers: vec![],
+        pre_request: vec![],
+        save_to: None,
+        directives: crate::directives::Directives {
+            tag,
+            ..Default::default()
+        },
+    })
+}
+
+/// The word a line that sends other files' requests starts with.
+const RUN: &str = "run";
+
+/// What a `run` line runs, `#login (@user=ada)` or `./login.http`; `None` for any other
+/// line.
+pub(crate) fn run_target(line: &str) -> Option<&str> {
+    after_word(line, RUN)
+}
+
+/// The path on an `import` line; `None` for any other line.
+fn import_path(line: &str) -> Option<&str> {
+    after_word(line, "import")
+}
+
+/// What follows `word` and a space on `line`, trimmed, if anything does.
+fn after_word<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(word)?;
+    (rest.starts_with([' ', '\t']) && !rest.trim().is_empty()).then(|| rest.trim())
 }
 
 fn is_comment(line: &str) -> bool {
@@ -1029,6 +1132,8 @@ Content-Type: application/json
             "> \\{% [a-z]{0,4} %\\}",
             "< \\{% [a-z]{0,4}( %\\})?",
             "%\\}",
+            "(run|import) (#[a-z]{1,3}|\\./[a-z]\\.http)",
+            "# @name [a-z]{1,3}",
             "[ \t]{0,2}[a-z{}?&=]{0,8}",
             ".{0,10}",
         ];
@@ -1234,5 +1339,110 @@ GET /2
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_run_block_reads_as_a_request_whose_url_is_what_it_runs() {
+        let src = "\
+import ./b.http
+import\tc d.http
+run  #one
+
+### two
+# note
+import e.http
+@a = 1
+run #two (@x=1)
+
+// between
+run ./f.http
+
+### three
+# @name last
+run #three
+### four
+GET /4
+
+import body.http
+";
+        let file = parse(src);
+        assert_eq!(file.imports(), ["./b.http", "c d.http", "e.http"]);
+        assert_eq!(file.in_place(), vars(&[("a", "1")]));
+        let run = |name: &str, url: &str, more: Option<&str>, tag: Option<&str>| HttpRequest {
+            name: name.into(),
+            method: HttpMethod::RUN,
+            body: more.map(str::to_string),
+            directives: crate::directives::Directives {
+                tag: tag.map(str::to_string),
+                ..Default::default()
+            },
+            ..get(url)
+        };
+        let got = requests(src);
+        assert_eq!(
+            got[..3],
+            [
+                run("run  #one", "#one", None, None),
+                run("two", "#two (@x=1)", Some("run ./f.http"), None),
+                run("three", "#three", None, Some("last")),
+            ]
+        );
+        assert_eq!(got[3].body.as_deref(), Some("import body.http"));
+    }
+
+    #[test]
+    fn a_line_beside_run_that_jetbrains_would_drop_is_an_error() {
+        for (src, line) in [
+            ("run #a\nGET /\n", "GET /"),
+            ("run #a\nAccept: x\n", "Accept: x"),
+            ("run #a\n\n> {% 1 %}\n", "> {% 1 %}"),
+            ("< {% 1 %}\nrun #a\n", "< {% 1 %}"),
+        ] {
+            let error = parse(src).requests().remove(0).unwrap_err();
+            assert_eq!(error, RequestError::BesideRun(line.into()), "{src:?}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "line {line:?} can't share a block with 'run': give it a '###' block of its own"
+                )
+            );
+        }
+        assert_eq!(run_target("run"), None);
+        assert_eq!(run_target("run "), None);
+        assert_eq!(run_target("running /x"), None);
+    }
+
+    #[test]
+    fn an_edited_run_block_keeps_its_file_as_a_run_file() {
+        let src = "import ./b.http\n\n### go\n# note\n@a = 1\nrun #one\n### next\nGET /\n";
+        let file = parse(src);
+        let mut request = file.requests()[0].clone().unwrap();
+        request.url = "#two (@a=2)".into();
+        request.body = Some("run ./c.http".into());
+        let after = file.with_request(0, &request).unwrap();
+        assert_eq!(
+            print(&after),
+            "import ./b.http\n\n### go\n# note\n@a = 1\nrun #two (@a=2)\nrun ./c.http\n\n### next\nGET /\n"
+        );
+        assert_eq!(after.requests()[0], Ok(request));
+        assert_eq!(after.imports(), file.imports());
+    }
+
+    #[test]
+    fn an_edit_keeps_a_name_tag_beside_a_title_and_moves_a_lone_one_to_the_title() {
+        let edited = |src: &str| {
+            let file = parse(src);
+            let request = file.requests()[0].clone().unwrap();
+            let changed = HttpRequest {
+                url: "/new".into(),
+                ..request
+            };
+            print(&file.with_request(0, &changed).unwrap())
+        };
+        assert_eq!(
+            edited("### Title\n# @name tag\nGET /\n"),
+            "### Title\n# @name tag\nGET /new\n\n"
+        );
+        assert_eq!(edited("###\n# @name tag\nGET /\n"), "### tag\nGET /new\n\n");
     }
 }

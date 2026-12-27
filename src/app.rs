@@ -5,7 +5,7 @@ use crate::cookies::CookieJar;
 use crate::handler::HandlerOutcome;
 use crate::history::HistoryEntry;
 use crate::models::{
-    ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler,
+    ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler, HttpMethod,
 };
 use crate::prerequest::{Outcome, Seen};
 use crate::response_viewer::ResponseViewer;
@@ -333,6 +333,8 @@ pub struct App<'a> {
     /// Where each request in flight saves its response (its `>>` line, filled in as it
     /// was sent), by request id.
     pub pending_saves: HashMap<String, crate::models::SaveTo>,
+    /// The `run` block being sent, one request at a time.
+    pub block_run: Option<crate::block_run::BlockRun>,
     /// Unix seconds, set by the shell before each key or worker message: the core reads no
     /// clock, so cookie expiry is decided from this value.
     pub clock: i64,
@@ -431,6 +433,7 @@ impl<'a> App<'a> {
             handler_results: HashMap::new(),
             pre_request_logs: HashMap::new(),
             pending_saves: HashMap::new(),
+            block_run: None,
 
             vim_emulation_active: false,
             vim: Vim::default(), // Starts in Normal mode when enabled
@@ -691,11 +694,13 @@ impl<'a> App<'a> {
     }
 }
 
-/// The requests in `items` and in every folder among them, in display order.
+/// The requests in `items` and in every folder among them, in display order, without `run`
+/// blocks: those have no auth of their own to share.
 fn requests_in(items: &[CollectionItem]) -> Vec<&ApiRequest> {
     items
         .iter()
         .flat_map(|item| match item {
+            CollectionItem::Request(r) if r.method == HttpMethod::RUN => vec![],
             CollectionItem::Request(r) => vec![r],
             CollectionItem::Folder(f) => requests_in(&f.items),
         })
@@ -708,6 +713,8 @@ fn set_auth_in(items: &mut [CollectionItem], value: Option<&str>) -> usize {
     items
         .iter_mut()
         .map(|item| match item {
+            // A run block sends other files' requests, with their own auth.
+            CollectionItem::Request(r) if r.method == HttpMethod::RUN => 0,
             CollectionItem::Request(r) => {
                 auth::set_header(&mut r.headers, value.map(str::to_string));
                 1
@@ -808,6 +815,7 @@ mod tests {
     fn sample_request(id: &str, name: &str) -> ApiRequest {
         ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: id.to_string(),
             name: name.to_string(),
             url: "https://example.com".to_string(),

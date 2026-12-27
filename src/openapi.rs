@@ -216,6 +216,7 @@ impl<'a> Reader<'a> {
         let url = with_query(base_url(path), query.into_iter().chain(auth_query));
         let request = ApiRequest {
             in_place: Default::default(),
+            imports: vec![],
             id: Uuid::new_v4().to_string(),
             name,
             url,
