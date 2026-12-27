@@ -10,6 +10,7 @@ use crate::app::{App, AuthTarget, Focus, NodeType};
 use crate::auth;
 use crate::history;
 use crate::models::{ApiRequest, Environment};
+use crate::sign_in::Prompt;
 use crate::theme::Theme;
 
 pub fn render(f: &mut Frame, app: &mut App) {
@@ -92,6 +93,10 @@ const POPUPS: &[Popup] = &[
     (
         |app| app.unlock.is_some(),
         |f, app| render_unlock_popup(f, app),
+    ),
+    (
+        |app| app.sign_in.is_some(),
+        |f, app| render_sign_in_popup(f, app),
     ),
     // Last, so it sits on top of the popup it was opened from.
     (|app| app.help.is_some(), |f, app| render_help(f, app)),
@@ -625,6 +630,76 @@ fn render_unlock_popup(f: &mut Frame, app: &App) {
         // the display width that `visual_cursor` counts.
         x: area.x + 1 + u16::try_from(unlock.passphrase.cursor()).unwrap_or(u16::MAX),
         y: area.y + 1,
+    });
+}
+
+/// How many rows `text` takes in `width` columns, broken anywhere.
+fn rows(text: &str, width: u16) -> usize {
+    text.chars().count().div_ceil(usize::from(width.max(1)))
+}
+
+/// Where to sign in, and what then. The popup is as wide as the screen with no borders at
+/// its sides, so the page's address can be selected whole in a terminal without a clipboard.
+fn render_sign_in_popup(f: &mut Frame, app: &App) {
+    let Some(open) = &app.sign_in else {
+        return;
+    };
+    let width = f.area().width;
+    let url = open.ask.prompt.url();
+    let after = match &open.ask.prompt {
+        Prompt::Page { after, .. } => after.clone(),
+        Prompt::Device { code, .. } => format!("Type this code there: {code}"),
+    };
+    let mut text = vec![
+        Line::from("Sign in on this page:"),
+        Line::from(url).style(app.theme.focused()),
+        Line::default(),
+        Line::from(after.as_str()),
+    ];
+    text.extend(
+        open.note
+            .iter()
+            .map(|note| Line::from(format!("Not yet: {note}.")).style(app.theme.status(true))),
+    );
+    let lines: usize = text
+        .iter()
+        .map(|line| rows(&line.to_string(), width).max(1))
+        .sum();
+    // The borders, the address line, and two rows to spare: words wrap sooner than `rows` says.
+    let height = u16::try_from(lines + 5).unwrap_or(u16::MAX);
+    let [area] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(f.area());
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .title(format!(" Sign in for {:?} ", open.ask.config))
+        .title_bottom(
+            Line::from(" Enter open the page, Ctrl+K copy its address, Esc don't send ")
+                .right_aligned(),
+        )
+        .borders(Borders::TOP.union(Borders::BOTTOM))
+        .border_style(app.theme.focused());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [words, field] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), words);
+    if matches!(open.ask.prompt, Prompt::Page { .. }) {
+        render_pasted(f, &open.pasted, field);
+    }
+}
+
+/// The address pasted so far after `Address: `, scrolled to keep the cursor in view.
+fn render_pasted(f: &mut Frame, pasted: &tui_input::Input, area: Rect) {
+    const LABEL: &str = "Address: ";
+    let [label, area] = Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(area);
+    f.render_widget(LABEL, label);
+    let scroll = pasted.visual_scroll(usize::from(area.width.saturating_sub(1)));
+    let scrolled = u16::try_from(scroll).unwrap_or(u16::MAX);
+    f.render_widget(Paragraph::new(pasted.value()).scroll((0, scrolled)), area);
+    let cursor = pasted.visual_cursor().saturating_sub(scroll);
+    f.set_cursor_position(Position {
+        x: area.x + u16::try_from(cursor).unwrap_or(u16::MAX),
+        y: area.y,
     });
 }
 
@@ -1675,6 +1750,84 @@ mod tests {
             screen.contains("Wrong passphrase for me.p12; try again"),
             "{screen}"
         );
+    }
+
+    fn signing_in(app: &mut App, prompt: Prompt, note: Option<&str>) {
+        let (pasted, _) = tokio::sync::mpsc::unbounded_channel();
+        app.sign_in = Some(crate::app::SignIn {
+            ask: crate::sign_in::Ask {
+                request: "r1".into(),
+                config: "my-login".into(),
+                prompt,
+                pasted,
+            },
+            pasted: tui_input::Input::default().with_value("https://x".into()),
+            note: note.map(str::to_string),
+        });
+    }
+
+    #[test]
+    fn the_sign_in_popup_shows_the_whole_address_and_a_line_to_paste_on() {
+        let mut app = sample_app();
+        // Longer than the 120 columns `draw` has, so it takes five rows.
+        let url = format!("https://idp/auth?state={}END", "s".repeat(500));
+        let after = "Then paste the address here.".to_string();
+        let page = Prompt::Page {
+            url: url.clone(),
+            after,
+        };
+        signing_in(&mut app, page, Some("that address has no code in it"));
+        let screen = draw(&mut app);
+        let (first, rest) = (&url[..120], &url[480..]);
+        for shown in [
+            "Sign in for \"my-login\" ───",
+            first,
+            rest,
+            "Then paste the address here.",
+            "Not yet: that address has no code in it.",
+            "Address: https://x",
+            "Enter open the page, Ctrl+K copy its address, Esc don't send",
+        ] {
+            assert!(screen.contains(shown), "{shown}: {screen}");
+        }
+        // Nine rows of text, the borders, the line to paste on and two to spare.
+        let row = |text: &str| screen.lines().position(|line| line.contains(text)).unwrap();
+        assert_eq!(row("Enter open the page") - row("Sign in for") + 1, 14);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert_eq!(terminal.get_cursor_position().unwrap().x, 18);
+    }
+
+    #[test]
+    fn a_long_address_pasted_scrolls_to_its_cursor() {
+        let mut app = sample_app();
+        let page = Prompt::Page {
+            url: "https://idp".into(),
+            after: String::new(),
+        };
+        signing_in(&mut app, page, None);
+        let long = format!("https://x/{}END", "c".repeat(300));
+        app.sign_in.as_mut().unwrap().pasted = tui_input::Input::default().with_value(long);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert_eq!(terminal.get_cursor_position().unwrap().x, 119);
+        let screen = draw(&mut app);
+        assert!(screen.contains("cccEND"), "{screen}");
+        assert!(!screen.contains("Not yet"), "{screen}");
+    }
+
+    #[test]
+    fn the_device_popup_shows_the_code_and_no_line_to_paste_on() {
+        let mut app = sample_app();
+        let device = Prompt::Device {
+            url: "https://idp/device".into(),
+            code: "AB-12".into(),
+        };
+        signing_in(&mut app, device, None);
+        let screen = draw(&mut app);
+        assert!(screen.contains("https://idp/device"), "{screen}");
+        assert!(screen.contains("Type this code there: AB-12"), "{screen}");
+        assert!(!screen.contains("Address:"), "{screen}");
     }
 
     #[test]

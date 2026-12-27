@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `reqtuitui --help` (or `-h`) lists the commands.
 - OAuth2 sign-in with a user name and password (#190): an auth config with `"Grant Type": "Password"`, `Username` and `Password`, as JetBrains HTTP Client reads it, fills `{{$auth.token("id")}}` in the app and every command. Its `Client Secret` is optional.
 - OAuth2 refresh tokens (#190): a token that has run out is renewed with the refresh token the server gave, and fetched afresh if the server refuses it. Refresh tokens are kept in memory only.
+- OAuth2 sign-in at a browser (#190): with `"Grant Type": "Authorization Code"` or `"Device Authorization"`, as JetBrains HTTP Client reads them, the app shows the page to sign in on and sends the request once you have. It listens at a `Redirect URL` on this machine; for any other, you paste the address your browser ends on. `run`, `send`, `mcp`, `load` and `export oha` never ask, and fail saying so.
 
 ### Changed
 - An unknown command, such as `reqtuitui snd`, is an error that lists the commands and exits 2. It used to start the app.

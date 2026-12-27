@@ -14,8 +14,8 @@ use tui_textarea::CursorMove;
 use uuid::Uuid;
 
 use crate::app::{
-    App, AuthForm, AuthTarget, CurrentScreen, Focus, HelpView, HistoryList, NodeType, Pending,
-    PendingDelete, Purpose, TreeSearch, UiMessage, Unlock, VisibleNode,
+    App, AuthForm, AuthTarget, CurrentScreen, Focus, HelpView, HistoryList, LiveNews, NodeType,
+    Pending, PendingDelete, Purpose, SignIn, TreeSearch, UiMessage, Unlock, VisibleNode,
 };
 use crate::auth;
 use crate::block_run::BlockRun;
@@ -45,6 +45,7 @@ use crate::response_viewer::{FilterChange, ViewSwitch};
 use crate::reuse;
 use crate::save_name;
 use crate::save_response::{self, Event as SaveEvent, SaveForm, Stage};
+use crate::sign_in::{News, Prompt};
 use crate::variables;
 use crate::vim::{self, apply_vim_style};
 
@@ -135,6 +136,8 @@ pub enum Io {
     /// Have the terminal report the mouse to the app (`true`), or keep it for selecting
     /// text (`false`).
     CaptureMouse(bool),
+    /// Open the web page at this address in the user's browser.
+    OpenBrowser(String),
     /// Save `bytes`, a response's body, where a request's `>>` line says; the result is
     /// [`Output::Text`] with the path written, which may be a new `-N` name.
     SaveResponse {
@@ -326,6 +329,67 @@ fn not_unlocked(lock: &crate::client_cert::Lock) -> String {
         lock.environment,
         lock.file_name()
     )
+}
+
+/// Shows what `news` says of the sign-in a request waits for.
+fn sign_in_news(app: &mut App, news: News) {
+    match news {
+        News::Asked(ask) => {
+            app.sign_in = Some(SignIn {
+                ask,
+                pasted: Input::default(),
+                note: None,
+            });
+        }
+        News::Note(why) => {
+            if let Some(open) = app.sign_in.as_mut() {
+                open.note = Some(why);
+            }
+        }
+        News::Done => app.sign_in = None,
+    }
+}
+
+/// Hands the address pasted to the sign-in that waits for it; with none, opens the page to
+/// sign in on.
+fn sign_in(app: &mut App) -> Vec<Effect> {
+    let Some(open) = app.sign_in.as_mut() else {
+        return vec![];
+    };
+    let pasted = std::mem::take(&mut open.pasted);
+    if pasted.value().trim().is_empty() {
+        let page = Io::OpenBrowser(open.ask.prompt.url().to_string());
+        return vec![Effect::report(
+            page,
+            "Opened the sign-in page in your browser.",
+            "❌ Browser",
+        )];
+    }
+    // Err: the sign-in is over, and the news that closes the popup is on its way.
+    open.ask.pasted.send(pasted.value().to_string()).ok();
+    vec![]
+}
+
+/// Copies the address of the page to sign in on.
+fn copy_sign_in_address(app: &mut App) -> Vec<Effect> {
+    let url = app.sign_in.as_ref().map(|open| open.ask.prompt.url());
+    let copy = url.map(|url| Io::CopyToClipboard(url.to_string()));
+    copy.map(|copy| Effect::report(copy, "Copied the sign-in address.", "❌ Clipboard"))
+        .into_iter()
+        .collect()
+}
+
+/// Calls the sign-in off, which fails the request that waits for it. The block that sent it
+/// stops: the requests after it would ask for the same one.
+fn cancel_sign_in(app: &mut App) -> Vec<Effect> {
+    if let Some(open) = app.sign_in.take() {
+        let waits = |run: &&mut BlockRun| run.waits_for(&open.ask.request);
+        if let Some(run) = app.block_run.as_mut().filter(waits) {
+            run.finish(Err("the sign-in was cancelled".into()));
+            end_block(app);
+        }
+    }
+    vec![]
 }
 
 fn warn_clipboard_once(app: &mut App, result: Result<Output, String>) {
@@ -538,6 +602,11 @@ const POPUPS: &[Popup] = &[
         Context::KeyPassphrase,
         Some(PasteInto::Line(TextLine::Passphrase)),
     ),
+    (
+        |app| app.sign_in.is_some(),
+        Context::SignIn,
+        Some(PasteInto::Line(TextLine::SignInAddress)),
+    ),
 ];
 
 /// Whether the save popup is open at `stage`.
@@ -738,6 +807,12 @@ const TYPING: &[(Context, KeyHandler)] = &[
         }
         vec![]
     }),
+    (Context::SignIn, |app, key| {
+        if let Some(field) = text_line(app, TextLine::SignInAddress) {
+            field.handle_event(&Event::Key(key));
+        }
+        vec![]
+    }),
 ];
 
 /// What each action of the keymap does.
@@ -769,6 +844,9 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
     (Action::OpenSaveResponse, open_save_response),
     (Action::UnlockKey, unlock_key),
     (Action::CancelUnlock, cancel_unlock),
+    (Action::SignIn, sign_in),
+    (Action::CopySignInAddress, copy_sign_in_address),
+    (Action::CancelSignIn, cancel_sign_in),
     (Action::WriteResponse, write_response),
     (Action::Overwrite, write_response),
     (Action::KeepFile, |app| move_save(app, SaveEvent::Keep)),
@@ -1143,6 +1221,8 @@ enum TextLine {
     TreeSearch,
     SavePath,
     Passphrase,
+    /// The address a sign-in ended on, pasted by the user.
+    SignInAddress,
 }
 
 /// Pastes `text` where typing would go, as one edit: an open popup's field, else the
@@ -1216,11 +1296,15 @@ fn passing_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_
     }
 }
 
-/// The field of the save or passphrase popup that `line` names, if that popup is open.
+/// The field of the save, passphrase or sign-in popup that `line` names, if that popup is
+/// open and has one.
 fn popup_line<'t>(app: &'t mut App<'_>, line: TextLine) -> Option<&'t mut tui_input::Input> {
     match line {
         TextLine::SavePath => app.save_form.as_mut().map(|form| &mut form.path),
         TextLine::Passphrase => app.unlock.as_mut().map(|unlock| &mut unlock.passphrase),
+        TextLine::SignInAddress => (app.sign_in.as_mut())
+            .filter(|open| matches!(open.ask.prompt, Prompt::Page { .. }))
+            .map(|open| &mut open.pasted),
         _ => None,
     }
 }
@@ -2513,21 +2597,30 @@ pub fn on_ui_message(app: &mut App, message: UiMessage) -> Vec<Effect> {
         UiMessage::HandlersRan(id, outcome) => handlers_ran(app, id, outcome),
         UiMessage::PreRequestRan(pending, outcome) => pre_request_ran(app, pending, outcome),
         UiMessage::Agent(event) => agent_event(app, event),
-        UiMessage::Socket {
-            id,
-            serial,
-            happened,
-        } => socket_news(app, id, serial, happened),
-        UiMessage::Stream {
-            id,
-            serial,
-            streamed,
-        } => {
-            let reading = crate::live_stream::heard(app.streams.remove(&id), serial, streamed);
-            app.streams.extend(reading.map(|reading| (id, reading)));
+        UiMessage::SignIn(news) => {
+            sign_in_news(app, news);
+            vec![]
+        }
+        UiMessage::Live { id, serial, news } => live_news(app, id, serial, news),
+    }
+}
+
+/// Applies `news` of request `id`'s send `serial`.
+fn live_news(app: &mut App, id: String, serial: u64, news: LiveNews) -> Vec<Effect> {
+    match news {
+        LiveNews::Socket(happened) => socket_news(app, id, serial, happened),
+        LiveNews::Stream(streamed) => {
+            stream_news(app, id, serial, streamed);
             vec![]
         }
     }
+}
+
+/// Adds what was `streamed` to request `id`'s response so far, if it is still its latest
+/// send.
+fn stream_news(app: &mut App, id: String, serial: u64, streamed: crate::engine::Streamed) {
+    let reading = crate::live_stream::heard(app.streams.remove(&id), serial, streamed);
+    app.streams.extend(reading.map(|reading| (id, reading)));
 }
 
 // --- WebSockets ---
@@ -6051,10 +6144,10 @@ mod tests {
     }
 
     fn stream_news(app: &mut App, serial: u64, streamed: crate::engine::Streamed) {
-        let message = UiMessage::Stream {
+        let message = UiMessage::Live {
             id: "r1".into(),
             serial,
-            streamed,
+            news: LiveNews::Stream(streamed),
         };
         assert!(on_ui_message(app, message).is_empty());
     }
@@ -6109,10 +6202,10 @@ mod tests {
     fn news(app: &mut App, serial: u64, happened: Happened) -> Vec<Effect> {
         on_ui_message(
             app,
-            UiMessage::Socket {
+            UiMessage::Live {
                 id: "r1".into(),
                 serial,
-                happened,
+                news: LiveNews::Socket(happened),
             },
         )
     }
@@ -7296,6 +7389,109 @@ mod tests {
             !matches!(app.current_screen, CurrentScreen::Exiting),
             "q doesn't quit"
         );
+    }
+
+    /// Has a sign-in ask the user of `app`, for request `r1`; what they paste comes on the
+    /// receiver.
+    fn asked_to_sign_in(
+        app: &mut App,
+        prompt: Prompt,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let (pasted, answers) = tokio::sync::mpsc::unbounded_channel();
+        let ask = crate::sign_in::Ask {
+            request: "r1".into(),
+            config: "api".into(),
+            prompt,
+            pasted,
+        };
+        assert!(on_ui_message(app, UiMessage::SignIn(News::Asked(ask))).is_empty());
+        answers
+    }
+
+    fn sign_in_page() -> Prompt {
+        Prompt::Page {
+            url: "https://idp/auth".into(),
+            after: "Then paste.".into(),
+        }
+    }
+
+    #[test]
+    fn enter_opens_the_sign_in_page_or_hands_over_the_address_pasted() {
+        let mut app = app();
+        let mut answers = asked_to_sign_in(&mut app, sign_in_page());
+        let opened = only(step(&mut app, key(KeyCode::Enter)));
+        assert!(matches!(&opened.io, Io::OpenBrowser(url) if url == "https://idp/auth"));
+        assert_report(
+            &opened,
+            "Opened the sign-in page in your browser.",
+            "❌ Browser",
+        );
+        assert!(answers.try_recv().is_err());
+
+        paste_text(&mut app, "https://x/?code=");
+        type_text(&mut app, "q");
+        assert!(step(&mut app, key(KeyCode::Enter)).is_empty());
+        assert_eq!(answers.try_recv().as_deref(), Ok("https://x/?code=q"));
+        on_ui_message(&mut app, UiMessage::SignIn(News::Note("no code".into())));
+        let open = app.sign_in.as_ref().unwrap();
+        assert_eq!(open.note.as_deref(), Some("no code"));
+        assert_eq!(open.pasted.value(), "", "ready for another");
+
+        let copied = only(step(&mut app, ctrl('k')));
+        assert!(matches!(&copied.io, Io::CopyToClipboard(url) if url == "https://idp/auth"));
+        assert_report(&copied, "Copied the sign-in address.", "❌ Clipboard");
+        on_ui_message(&mut app, UiMessage::SignIn(News::Done));
+        assert!(app.sign_in.is_none());
+    }
+
+    #[test]
+    fn a_device_code_popup_takes_no_text() {
+        let mut app = app();
+        let device = Prompt::Device {
+            url: "https://idp/d".into(),
+            code: "AB-1".into(),
+        };
+        let mut answers = asked_to_sign_in(&mut app, device);
+        type_text(&mut app, "q");
+        paste_text(&mut app, "x");
+        let opened = only(step(&mut app, key(KeyCode::Enter)));
+        assert!(matches!(&opened.io, Io::OpenBrowser(url) if url == "https://idp/d"));
+        assert!(answers.try_recv().is_err());
+        assert!(!matches!(app.current_screen, CurrentScreen::Exiting));
+    }
+
+    #[test]
+    fn esc_calls_the_sign_in_off_and_ends_the_block_that_waits_for_it() {
+        use tokio::sync::mpsc::error::TryRecvError;
+        let a = "### go\nrun ./b.http\n";
+        let b = "### one\nGET http://h/1\n\n### two\nGET http://h/2\n";
+        for (waiting, ends) in [("b.http#0", true), ("b.http#1", false)] {
+            let mut app = app_over(&[("a.http", a), ("b.http", b)], "a.http#0");
+            send_selected(&mut app).unwrap();
+            let mut answers = asked_to_sign_in(&mut app, sign_in_page());
+            app.sign_in.as_mut().unwrap().ask.request = waiting.into();
+            assert!(step(&mut app, key(KeyCode::Esc)).is_empty());
+            assert!(app.sign_in.is_none());
+            assert_eq!(answers.try_recv(), Err(TryRecvError::Disconnected));
+            assert_eq!(app.block_run.is_none(), ends, "{waiting}");
+            if ends {
+                assert_eq!(
+                    status(&app),
+                    "❌ 'go': 0 of 1 passed; go > one: the sign-in was cancelled"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sign_in_keys_and_news_without_a_popup_do_nothing() {
+        let mut app = app();
+        assert!(sign_in(&mut app).is_empty());
+        assert!(copy_sign_in_address(&mut app).is_empty());
+        assert!(cancel_sign_in(&mut app).is_empty());
+        on_ui_message(&mut app, UiMessage::SignIn(News::Note("late".into())));
+        assert!(app.sign_in.is_none());
+        assert_eq!(status(&app), "");
     }
 
     #[test]

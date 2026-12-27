@@ -52,11 +52,11 @@ pub async fn main(args: &[String]) -> ExitCode {
 /// Exports what `options` asks for, sending what it needs over the network.
 async fn export_over_network(options: &Options) -> Result<u8, Box<dyn Error>> {
     let http = Arc::new(HttpManager::new()?);
-    let execute = shell::http_executor(Arc::clone(&http));
+    let execute = shell::http_executor(Arc::clone(&http), None);
     let tokens = move |req: ApiRequest, env: Option<Environment>| -> Tokens {
         let http = Arc::clone(&http);
         Box::pin(async move {
-            http.with_tokens(req, env.as_ref())
+            http.with_tokens(req, env.as_ref(), None)
                 .await
                 .map_err(|e| errors::chain(&e))
         })

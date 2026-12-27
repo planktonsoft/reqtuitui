@@ -187,20 +187,24 @@ pub enum UiMessage {
     /// What `pending`'s pre-request scripts did, with its body's `<@` files read in; or
     /// why one of those files could not be read.
     PreRequestRan(Pending, Result<Outcome, String>),
+    /// News of a sign-in a request waits for.
+    SignIn(crate::sign_in::News),
     /// Something an agent did through the window.
     Agent(crate::remote::Event),
-    /// What happened on request `id`'s socket, opened by its send `serial`.
-    Socket {
+    /// News of request `id`'s send `serial`, while it is held open.
+    Live {
         id: String,
         serial: u64,
-        happened: crate::live_socket::Happened,
+        news: LiveNews,
     },
-    /// News of request `id`'s streamed response, from its send `serial`.
-    Stream {
-        id: String,
-        serial: u64,
-        streamed: crate::engine::Streamed,
-    },
+}
+
+/// What came of a send that is held open.
+pub enum LiveNews {
+    /// On its socket.
+    Socket(crate::live_socket::Happened),
+    /// In its streamed response.
+    Stream(crate::engine::Streamed),
 }
 
 /// The sidebar's request search: the query typed so far and the row selected before it
@@ -229,6 +233,14 @@ impl std::fmt::Debug for Unlock {
             .field("request", &self.request.id)
             .finish_non_exhaustive()
     }
+}
+
+/// The sign-in popup: what is asked, the address pasted so far, and why the last one
+/// wasn't it.
+pub struct SignIn {
+    pub ask: crate::sign_in::Ask,
+    pub pasted: Input,
+    pub note: Option<String>,
 }
 
 /// The help overlay for the place it was opened from, with its scroll offset.
@@ -325,6 +337,8 @@ pub struct App<'a> {
     pub globals_view: Option<crate::globals::GlobalsView>,
     /// The key passphrase popup, when a send waits for one.
     pub unlock: Option<Unlock>,
+    /// The sign-in popup, while a request waits for the user to sign in.
+    pub sign_in: Option<SignIn>,
     /// What each request's response handlers did on its latest response, by request id.
     pub handler_results: HashMap<String, HandlerOutcome>,
     /// What each request's pre-request scripts logged for the send in flight, by request
@@ -430,6 +444,7 @@ impl<'a> App<'a> {
             globals: BTreeMap::new(),
             globals_view: None,
             unlock: None,
+            sign_in: None,
             handler_results: HashMap::new(),
             pre_request_logs: HashMap::new(),
             pending_saves: HashMap::new(),

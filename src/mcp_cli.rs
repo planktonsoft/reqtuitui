@@ -61,7 +61,7 @@ fn exit_code(served: Result<(), Box<dyn Error>>) -> ExitCode {
 /// Serves the tools on stdin and stdout until the client leaves, sending through the window
 /// open in this directory when there is one, else over the network.
 async fn serve_stdio() -> Result<(), Box<dyn Error>> {
-    let execute = shell::http_executor(Arc::new(HttpManager::new()?));
+    let execute = shell::http_executor(Arc::new(HttpManager::new()?), None);
     // With no place to look for a window, every send goes over the network.
     let window = remote_cli::here().ok();
     let server = Server { execute, window };
