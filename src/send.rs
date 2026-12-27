@@ -155,7 +155,7 @@ pub struct Chosen {
 
 /// The requests to send of `planned`: the `own` ones of the file, as [`run::requests`]
 /// reads them, then those of the files it reaches. With no `name`, every one of the file's
-/// own; else its first named `name` and the requests that reads a response from, and
+/// own; else its first named `name` and the requests it reads a response from, and
 /// theirs: those of other files first, each after what it reads, then the file's own in
 /// file order. Why not, when the file has no request of that name.
 pub fn chosen(planned: &[Entry], own: usize, name: Option<&str>) -> Result<Vec<Chosen>, String> {

@@ -68,7 +68,7 @@ pub fn run_line(text: &str) -> Result<RunLine, String> {
     })
 }
 
-/// `text` as what it runs and the `@name=value` texts of its closing `(@name=value, ...)`.
+/// `text` parted before its closing `(@name=value, ...)`, which is cut into its variables.
 /// Brackets that don't start with `@` belong to the name: `run #login (v2)`. A comma parts
 /// two variables only when an `@` follows it, so a value may hold commas.
 fn split_passed(text: &str) -> (&str, Vec<&str>) {
