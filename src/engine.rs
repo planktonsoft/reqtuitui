@@ -16,7 +16,7 @@ use crate::cookies::{CookieJar, cookie_header, unix_now};
 use crate::directives::Directives;
 use crate::errors;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment, HttpMethod, RequestBody};
-use crate::oauth::{self, ClientCredentials, Token};
+use crate::oauth::{self, Next, Token, TokenRequest};
 use crate::parser::TemplateParser;
 use crate::sent_url;
 use crate::stream;
@@ -34,7 +34,7 @@ pub struct HttpManager {
     custom: std::sync::Mutex<HashMap<ClientSettings, Client>>,
     parser: TemplateParser,
     /// OAuth2 access tokens by the config they were fetched for, kept until the app quits.
-    tokens: tokio::sync::Mutex<HashMap<ClientCredentials, Token>>,
+    tokens: tokio::sync::Mutex<HashMap<oauth::Config, Token>>,
     /// Where the files a body names (`< path`) are read from.
     files: Files,
 }
@@ -630,23 +630,39 @@ impl HttpManager {
         let fill = |text: &str| self.parser.parse_string(text, Some(env));
         let config = oauth::config(&env.auth, id, &fill)?;
         let mut tokens = self.tokens.lock().await;
-        let now = unix_now();
-        if let Some(token) = tokens.get(&config).filter(|t| oauth::usable(t, now)) {
-            return Ok(token.access_token.clone());
-        }
-        let token = self.fetch_token(&config, env).await?;
+        let token = match oauth::next(tokens.get(&config), unix_now()) {
+            Next::Use(token) => return Ok(token.access_token.clone()),
+            Next::Refresh(refresh_token) => {
+                self.refreshed_token(&config, refresh_token, env).await?
+            }
+            Next::Fetch => self.fetch_token(oauth::token_request(&config), env).await?,
+        };
         let access_token = token.access_token.clone();
         tokens.insert(config, token);
         Ok(access_token)
     }
 
-    /// Asks `config`'s token URL for a new token.
-    async fn fetch_token(
+    /// A token of `config` renewed with `refresh_token`, or fetched as the first one was
+    /// when that fails: a refresh token runs out too, and only trying it tells. When both
+    /// fail, the reason has both.
+    async fn refreshed_token(
         &self,
-        config: &ClientCredentials,
+        config: &oauth::Config,
+        refresh_token: &str,
         env: &Environment,
     ) -> Result<Token, String> {
-        let request = oauth::token_request(config);
+        let request = oauth::refresh_request(config, refresh_token);
+        match self.fetch_token(request, env).await {
+            Ok(token) => Ok(oauth::renewed(token, refresh_token)),
+            Err(refused) => self
+                .fetch_token(oauth::token_request(config), env)
+                .await
+                .map_err(|why| format!("{why} (after its refresh failed: {refused})")),
+        }
+    }
+
+    /// The token the server answers `request` with.
+    async fn fetch_token(&self, request: TokenRequest, env: &Environment) -> Result<Token, String> {
         let failed = |why: String| format!("POST {}: {why}", request.url);
         let headers = request.headers.iter().fold(
             self.client(Some(env)).post(&request.url),
@@ -2802,16 +2818,28 @@ mod tests {
     /// A server for OAuth2 tests: `POST /token` answers `token_status` with
     /// `{"access_token":"tok-N","expires_in":expires_in}` (N counts fetches) and records
     /// each token request; any other path answers with the `Authorization` it was sent.
-    async fn token_server(
-        token_status: u16,
-        expires_in: i64,
-    ) -> (
-        std::net::SocketAddr,
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    ) {
+    async fn token_server(token_status: u16, expires_in: i64) -> (std::net::SocketAddr, Fetches) {
+        answering_tokens(move |_, count| match token_status {
+            200 => (
+                200,
+                format!(r#"{{"access_token":"tok-{count}","expires_in":{expires_in}}}"#),
+            ),
+            status => (status, r#"{"error":"invalid_client"}"#.to_string()),
+        })
+        .await
+    }
+
+    /// The token requests a server was sent, each as `<Authorization> | <form>`.
+    type Fetches = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// As [`token_server`], but `POST /token` answers what `answer` gives for the form sent
+    /// and the count of token requests so far.
+    async fn answering_tokens(
+        answer: impl Fn(&str, usize) -> (u16, String) + Send + 'static,
+    ) -> (std::net::SocketAddr, Fetches) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let fetches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fetches = Fetches::default();
         let seen = fetches.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
@@ -2827,14 +2855,7 @@ mod tests {
                     let mut fetches = seen.lock().unwrap();
                     let form = request.split("\r\n\r\n").nth(1).unwrap_or("");
                     fetches.push(format!("{} | {form}", header("authorization")));
-                    let body = match token_status {
-                        200 => format!(
-                            r#"{{"access_token":"tok-{}","expires_in":{expires_in}}}"#,
-                            fetches.len()
-                        ),
-                        _ => r#"{"error":"invalid_client"}"#.to_string(),
-                    };
-                    (token_status, body)
+                    answer(form, fetches.len())
                 } else {
                     (200, header("authorization"))
                 };
@@ -2943,6 +2964,92 @@ mod tests {
             assert_eq!(response.body, want);
         }
         assert_eq!(fetches.lock().unwrap().len(), 2);
+    }
+
+    /// [`oauth_env`] signing Ada in by password, as a client without a secret.
+    fn password_env(addr: std::net::SocketAddr) -> Environment {
+        let mut env = oauth_env(addr);
+        let config = env.auth.get_mut("api").unwrap();
+        config.remove("Client Secret");
+        for (key, value) in [
+            ("Grant Type", "Password"),
+            ("Username", "ada"),
+            ("Password", "{{secret}}"),
+        ] {
+            config.insert(key.into(), value.into());
+        }
+        env
+    }
+
+    const SIGN_IN: &str = " | grant_type=password&username=ada&password=s&client_id=app";
+    const REFRESH: &str = " | grant_type=refresh_token&refresh_token=r-1&client_id=app";
+
+    /// What `sends` requests under [`password_env`] each answer or fail with, when signing
+    /// in gives a token that has run out and the refresh token `r-1`, and `refresh` answers
+    /// a refresh; with the token requests made.
+    async fn signed_in(
+        sends: usize,
+        refresh: impl Fn(usize) -> (u16, String) + Send + 'static,
+    ) -> (Vec<Result<String, String>>, Vec<String>) {
+        let (addr, fetches) = answering_tokens(move |form, count| {
+            match form.starts_with("grant_type=password") {
+                true if count > 3 => (400, r#"{"error":"locked"}"#.to_string()),
+                true => (
+                    200,
+                    format!(
+                        r#"{{"access_token":"tok-{count}","expires_in":0,"refresh_token":"r-1"}}"#
+                    ),
+                ),
+                false => refresh(count),
+            }
+        })
+        .await;
+        let manager = HttpManager::new().unwrap();
+        let mut answers = vec![];
+        for _ in 0..sends {
+            let sent = with_token(format!("http://{addr}/api"));
+            let answer = manager
+                .execute(sent, Some(&password_env(addr)), &CookieJar::default())
+                .await;
+            answers.push(
+                answer
+                    .map(|response| response.body)
+                    .map_err(|e| crate::errors::chain(&e)),
+            );
+        }
+        let fetches = fetches.lock().unwrap().clone();
+        (answers, fetches)
+    }
+
+    fn bearer(count: usize) -> Result<String, String> {
+        Ok(format!("Bearer tok-{count}"))
+    }
+
+    #[tokio::test]
+    async fn a_token_that_ran_out_is_refreshed_without_the_password() {
+        let (answers, fetches) = signed_in(3, |count| {
+            let token = format!(r#"{{"access_token":"tok-{count}","expires_in":0}}"#);
+            (200, token)
+        })
+        .await;
+        assert_eq!(answers, [bearer(1), bearer(2), bearer(3)]);
+        // The refreshes gave no new refresh token, so the first one is used again.
+        assert_eq!(fetches, [SIGN_IN, REFRESH, REFRESH]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_the_server_refuses_signs_in_again_and_both_failing_says_both() {
+        let refuse = |_| (400, r#"{"error":"invalid_grant"}"#.to_string());
+        let (answers, fetches) = signed_in(3, refuse).await;
+        assert_eq!(fetches, [SIGN_IN, REFRESH, SIGN_IN, REFRESH, SIGN_IN]);
+        assert_eq!(answers[..2], [bearer(1), bearer(3)]);
+        let why = answers[2].as_ref().unwrap_err();
+        assert!(
+            why.contains(
+                "/token: the token endpoint answered 400: locked (after its refresh failed: POST "
+            ) && why.ends_with("answered 400: invalid_grant)"),
+            "{why}"
+        );
     }
 
     #[tokio::test]

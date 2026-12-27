@@ -54,7 +54,7 @@ impl Kind {
             Kind::None => "None",
             Kind::Bearer => "Bearer token",
             Kind::Basic => "Basic",
-            Kind::OAuth2 => "OAuth2 client credentials",
+            Kind::OAuth2 => "OAuth2",
         }
     }
 

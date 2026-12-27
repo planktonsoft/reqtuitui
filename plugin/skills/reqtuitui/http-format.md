@@ -216,3 +216,5 @@ Authorization: Bearer {{$auth.token("my-api")}}
 ```json http/http-client.private.env.json
 {"dev": {"token": "dev-token", "password": "the-password", "client_secret": "the-secret"}}
 ```
+
+To sign in as a user, set `"Grant Type": "Password"` and add `"Username"` and `"Password"` (a variable from the private file); `"Client Secret"` is then optional. Other grants fail the request. A token that runs out is renewed with its refresh token when the server gave one. JetBrains' `ijhttp` doesn't fill `{{$auth.token(...)}}`.
