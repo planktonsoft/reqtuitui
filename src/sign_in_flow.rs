@@ -540,6 +540,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_first_address_must_be_there_to_listen_at() {
+        // The second is kept for documentation (RFC 5737), so no machine has it.
+        let hosts = ["127.0.0.1", "192.0.2.1"].map(|host| host.parse().unwrap());
+        let listening = |hosts: Vec<std::net::IpAddr>| async move {
+            let path = "/cb".to_string();
+            let place = Place {
+                hosts,
+                port: 0,
+                path,
+            };
+            bound(&place).await.map(|listeners| listeners.len()).ok()
+        };
+        assert_eq!(listening(hosts.to_vec()).await, Some(1));
+        assert_eq!(listening(vec![hosts[1], hosts[0]]).await, None);
+        assert_eq!(listening(vec![hosts[0], hosts[0]]).await, Some(2));
+    }
+
+    #[tokio::test]
     async fn a_port_in_use_leaves_pasting() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = taken.local_addr().unwrap().port();
