@@ -42,6 +42,7 @@ pub fn answer(first: &str, out: &mut impl Write, err: &mut impl Write) -> ExitCo
     errors::exit_code(print(&text, out), err)
 }
 
+/// Writes `text` followed by a newline to `out`.
 fn print(text: &str, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     writeln!(out, "{text}").map_err(|e| format!("write to stdout: {e}").into())
 }

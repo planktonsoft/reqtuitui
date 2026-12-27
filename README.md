@@ -105,7 +105,7 @@ When the sidebar is focused:
 - **`/`**: Search the requests by method, name and URL. Each word you type keeps the requests that have its letters in order, ignoring case (`gusr` finds `GET /users`); the found requests show under their folders, opened, and the first is selected. **`Up`/`Down`** move, **`Enter`** goes to the selected request in the whole tree with its folders opened, and **`Esc`** brings back the tree and the row as they were.
 - **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
 - **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, and **`Esc`** closes it. See [Request history](#request-history).
-- **`a`**: Set the auth of the selected request, or of every request in the selected folder: none, a Bearer token, Basic (user and password) or OAuth2 client credentials. **`Up`/`Down`** move between the type and its fields, **`Left`/`Right`** change the type, **`Enter`** sets it, **`Esc`** cancels. See [Auth](#auth).
+- **`a`**: Set the auth of the selected request, or of every request in the selected folder: none, a Bearer token, Basic (user and password) or OAuth2. **`Up`/`Down`** move between the type and its fields, **`Left`/`Right`** change the type, **`Enter`** sets it, **`Esc`** cancels. See [Auth](#auth).
 - **`y`**: Copy the selected request to the clipboard as a `curl` command, with its `{{variables}}` as written and no cookies from the jar, so it holds nothing secret to paste into a chat or a bug report. **`Y`** copies it with globals, request variables and the active environment filled in and the jar's cookies added, so it sends what the app would, secrets included. See [Copying a request as curl](#copying-a-request-as-curl).
 - **`?`**: Show the sidebar's keys
 - **`q`**: Quit application
@@ -234,11 +234,11 @@ Environments saved by earlier versions in the local database are moved to these 
 
 ### Auth
 
-Auth is an `Authorization` header written the way JetBrains HTTP Client writes it, so the same files work in IntelliJ, `ijhttp` and `reqtuitui run`. Press **`a`** in the sidebar to set it without writing the header by hand:
+Auth is an `Authorization` header written the way JetBrains HTTP Client writes it, so the same files work in IntelliJ and `reqtuitui run`. (`ijhttp` sends Bearer and Basic too, but it has no OAuth2: it sends `{{$auth.token(...)}}` as written.) Press **`a`** in the sidebar to set it without writing the header by hand:
 
 - **Bearer:** `Authorization: Bearer {{token}}`.
 - **Basic:** `Authorization: Basic {{user}} {{password}}`. reqtuitui sends it base64-encoded, as JetBrains does; `Basic user:password` (REST Client's form) works too, and an already-encoded value is sent as it is.
-- **OAuth2 client credentials:** `Authorization: Bearer {{$auth.token("my-api")}}`, with the config `my-api` in the environment (below).
+- **OAuth2:** `Authorization: Bearer {{$auth.token("my-api")}}`, with the config `my-api` in the environment (below).
 - **On a folder:** the header is written into every request in the folder, nested ones included, and saved at once. A request you create in the folder later gets it too, while all the folder's requests share one. On a request, the line goes into the headers editor, and **`Ctrl + S`** saves it.
 
 Keep tokens and passwords in `http-client.private.env.json` and use them as `{{variables}}`, so they stay out of git.
@@ -260,7 +260,20 @@ An OAuth2 config lives under `Security.Auth` in an environment, as JetBrains rea
 { "dev": { "client_secret": "the-secret" } }
 ```
 
-The first request that uses `{{$auth.token("my-api")}}` fetches a token from the token URL; later ones reuse it until 30 seconds before it expires (`expires_in`), then fetch a new one. Tokens are kept in memory only and never written to disk, so the app fetches a fresh one after a restart, and `reqtuitui run` fetches once per run. The client id and secret are sent as a Basic header; `"Client Credentials": "in body"` sends them in the form instead. Only the client-credentials grant is supported; a request whose config is missing, incomplete or refused by the server fails with the reason.
+That is the client-credentials grant, which identifies an app. To sign in as a user, set `"Grant Type": "Password"` with a `Username` and `Password`; the `Client Secret` is then optional, for a client that has none:
+
+```json
+{ "dev": { "Security": { "Auth": { "my-login": {
+  "Type": "OAuth2",
+  "Grant Type": "Password",
+  "Token URL": "https://idp.example.com/oauth/token",
+  "Client ID": "my-app",
+  "Username": "ada",
+  "Password": "{{ada_password}}"
+} } } } }
+```
+
+The first request that uses `{{$auth.token("my-api")}}` fetches a token from the token URL; later ones reuse it until 30 seconds before it expires (`expires_in`), then get a new one: with the refresh token, if the server gave one, else (or if the server refuses it) as the first was fetched. Tokens, refresh tokens included, are kept in memory only and never written to disk, so the app fetches a fresh one after a restart, and `reqtuitui run` fetches once per run. The client id and secret are sent as a Basic header; `"Client Credentials": "in body"` sends them in the form instead, and a client without a secret sends its id there. The other grants JetBrains has need a browser and aren't supported; a request whose config is missing, incomplete or refused by the server fails with the reason.
 
 ### Query parameters
 

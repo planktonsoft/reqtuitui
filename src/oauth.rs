@@ -1,12 +1,13 @@
-//! OAuth 2.0 client credentials (RFC 6749 §4.4), configured as JetBrains does it: an auth
-//! config under `Security.Auth` in the env files, used in a request as
-//! `{{$auth.token("id")}}`.
+//! OAuth 2.0 tokens (RFC 6749), configured as JetBrains does it: an auth config under
+//! `Security.Auth` in the env files, used in a request as `{{$auth.token("id")}}`.
 //!
 //! The rule: a request that uses `{{$auth.token("id")}}` is sent with the access token of the
-//! active environment's config `id`. The token is fetched from the config's token URL with
-//! the client's id and secret, and reused for every request that names the same config
-//! until it is within [`EXPIRY_MARGIN`] of expiring; a token without `expires_in` is reused
-//! until the app quits. This module decides; the engine fetches and keeps the tokens.
+//! active environment's config `id`. The token is fetched from the config's token URL as
+//! its grant says, and reused for every request that names the same config until it is
+//! within [`EXPIRY_MARGIN`] of expiring; a token without `expires_in` is reused until the
+//! app quits. One that has run out is renewed with its refresh token, if it came with one,
+//! else (or when the server won't renew it) fetched as the first was. This module decides;
+//! the engine fetches and keeps the tokens.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -21,19 +22,31 @@ use crate::variables;
 /// A token this close to expiring is fetched again, so it can't expire on the way.
 pub const EXPIRY_MARGIN: i64 = 30;
 
-/// The only grant this app fetches tokens for; JetBrains spells it this way.
+/// The grants this app fetches tokens for, spelled as JetBrains does.
 const CLIENT_CREDENTIALS: &str = "Client Credentials";
+const PASSWORD: &str = "Password";
 
-/// A client-credentials config with the environment's variables filled in: everything a
-/// token depends on, so it also keys the token cache.
+/// An auth config with the environment's variables filled in: everything a token depends
+/// on, so it also keys the token cache.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ClientCredentials {
+pub struct Config {
     pub token_url: String,
     pub client_id: String,
-    pub client_secret: String,
+    /// None for a public client, which has no secret to keep.
+    pub client_secret: Option<String>,
     pub scope: Option<String>,
     /// Send the id and secret in the form body, not as a Basic `Authorization` header.
     pub in_body: bool,
+    pub grant: Grant,
+}
+
+/// Who a token is for, with what proves it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Grant {
+    /// The app itself (RFC 6749 §4.4).
+    ClientCredentials,
+    /// A user, by name and password (RFC 6749 §4.3).
+    Password { username: String, password: String },
 }
 
 /// An access token and the Unix time it expires at, if the server said.
@@ -41,6 +54,17 @@ pub struct ClientCredentials {
 pub struct Token {
     pub access_token: String,
     pub expires_at: Option<i64>,
+    /// What gets the next token without signing in again, if the server gave one.
+    pub refresh_token: Option<String>,
+}
+
+/// How to come by a token to send.
+#[derive(Debug, PartialEq)]
+pub enum Next<'a> {
+    Use(&'a Token),
+    /// Ask for the next one with this refresh token.
+    Refresh(&'a str),
+    Fetch,
 }
 
 /// The token request: a form POST to `url`.
@@ -62,42 +86,68 @@ pub fn token_id(placeholder: &str) -> Option<&str> {
         .strip_suffix('"')
 }
 
-/// The config `id` of `configs` as client credentials, with `fill` applied to each value
-/// (it fills the environment's `{{variables}}`); or why it can't be used.
+/// The config `id` of `configs`, with `fill` applied to each value (it fills the
+/// environment's `{{variables}}`); or why it can't be used.
 pub fn config(
     configs: &AuthConfigs,
     id: &str,
     fill: &dyn Fn(&str) -> String,
-) -> Result<ClientCredentials, String> {
+) -> Result<Config, String> {
     let config = configs.get(id).ok_or_else(|| {
         format!("no auth config {id:?} under Security.Auth in the active environment")
     })?;
     let field = |key: &str| text(config, key).map(|value| fill(&value));
-    let required = |key: &str| {
-        field(key)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| format!("auth config {id:?} has no {key:?}"))
-    };
-    let kind = field("Type").unwrap_or_default();
-    if !kind.eq_ignore_ascii_case("OAuth2") {
-        return Err(format!(
-            "auth config {id:?} has Type {kind:?}; only \"OAuth2\" is supported"
-        ));
-    }
-    let grant = field("Grant Type").unwrap_or_default();
-    if !grant.eq_ignore_ascii_case(CLIENT_CREDENTIALS) {
-        return Err(format!(
-            "auth config {id:?} has Grant Type {grant:?}; only {CLIENT_CREDENTIALS:?} is supported"
-        ));
-    }
-    Ok(ClientCredentials {
+    let given = |key: &str| field(key).filter(|value| !value.is_empty());
+    let required =
+        |key: &str| given(key).ok_or_else(|| format!("auth config {id:?} has no {key:?}"));
+    supported_type(id, &field("Type").unwrap_or_default())?;
+    let grant = grant(id, &field("Grant Type").unwrap_or_default(), &required)?;
+    Ok(Config {
         token_url: required("Token URL")?,
         client_id: required("Client ID")?,
-        client_secret: required("Client Secret")?,
-        scope: field("Scope").filter(|scope| !scope.is_empty()),
+        client_secret: client_secret(&grant, required("Client Secret"))?,
+        scope: given("Scope"),
         in_body: field("Client Credentials")
             .is_some_and(|place| place.eq_ignore_ascii_case("in body")),
+        grant,
     })
+}
+
+/// Fails unless `kind`, the type of the config `id`, is the one this app reads.
+fn supported_type(id: &str, kind: &str) -> Result<(), String> {
+    match kind.eq_ignore_ascii_case("OAuth2") {
+        true => Ok(()),
+        false => Err(format!(
+            "auth config {id:?} has Type {kind:?}; only \"OAuth2\" is supported"
+        )),
+    }
+}
+
+/// The grant called `name` of the config `id`, with the fields only it has from `required`.
+fn grant(
+    id: &str,
+    name: &str,
+    required: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<Grant, String> {
+    match name {
+        name if name.eq_ignore_ascii_case(CLIENT_CREDENTIALS) => Ok(Grant::ClientCredentials),
+        name if name.eq_ignore_ascii_case(PASSWORD) => Ok(Grant::Password {
+            username: required("Username")?,
+            password: required("Password")?,
+        }),
+        name => Err(format!(
+            "auth config {id:?} has Grant Type {name:?}; only {CLIENT_CREDENTIALS:?} and {PASSWORD:?} are supported"
+        )),
+    }
+}
+
+/// The client secret for `grant`, `given` in the config or missing for the reason there.
+/// Only client credentials must have one: it is all that proves who asks.
+fn client_secret(grant: &Grant, given: Result<String, String>) -> Result<Option<String>, String> {
+    match grant {
+        Grant::ClientCredentials => given.map(Some),
+        Grant::Password { .. } => Ok(given.ok()),
+    }
 }
 
 /// A config value as text: strings as they are, numbers printed.
@@ -109,10 +159,34 @@ fn text(config: &Map<String, Value>, key: &str) -> Option<String> {
     }
 }
 
-/// The request that fetches a token for `config`.
-pub fn token_request(config: &ClientCredentials) -> TokenRequest {
-    let mut form = vec![("grant_type", "client_credentials")];
+/// The request that fetches a token for `config` as its grant says.
+pub fn token_request(config: &Config) -> TokenRequest {
+    let mut form = match &config.grant {
+        Grant::ClientCredentials => vec![("grant_type", "client_credentials")],
+        Grant::Password { username, password } => vec![
+            ("grant_type", "password"),
+            ("username", username),
+            ("password", password),
+        ],
+    };
     form.extend(config.scope.as_deref().map(|scope| ("scope", scope)));
+    posted(config, form)
+}
+
+/// The request that renews a token of `config` with `refresh_token` (RFC 6749 §6). It names
+/// no scope, which asks for the one first granted.
+pub fn refresh_request(config: &Config, refresh_token: &str) -> TokenRequest {
+    posted(
+        config,
+        vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+        ],
+    )
+}
+
+/// `form` as a POST to `config`'s token URL that says which client asks.
+fn posted<'a>(config: &'a Config, mut form: Vec<(&'a str, &'a str)>) -> TokenRequest {
     let mut headers = vec![
         (
             "Content-Type".to_string(),
@@ -120,20 +194,17 @@ pub fn token_request(config: &ClientCredentials) -> TokenRequest {
         ),
         ("Accept".to_string(), "application/json".to_string()),
     ];
-    match config.in_body {
-        true => form.extend([
-            ("client_id", config.client_id.as_str()),
-            ("client_secret", config.client_secret.as_str()),
-        ]),
+    match config.client_secret.as_deref() {
         // RFC 6749 §2.3.1: the id and secret are form-encoded before Basic encoding.
-        false => {
-            let pair = format!(
-                "{}:{}",
-                form_encode(&config.client_id),
-                form_encode(&config.client_secret)
-            );
+        Some(secret) if !config.in_body => {
+            let pair = format!("{}:{}", form_encode(&config.client_id), form_encode(secret));
             let basic = base64::engine::general_purpose::STANDARD.encode(pair);
             headers.push(("Authorization".to_string(), format!("Basic {basic}")));
+        }
+        // A client without a secret names itself in the body (RFC 6749 §3.2.1).
+        secret => {
+            form.push(("client_id", &config.client_id));
+            form.extend(secret.map(|secret| ("client_secret", secret)));
         }
     }
     let body = form
@@ -187,11 +258,37 @@ pub fn token(status: u16, body: &str, now: i64) -> Result<Token, String> {
     Ok(Token {
         access_token: access_token.to_string(),
         expires_at: expires_in.map(|seconds| now.saturating_add(seconds)),
+        refresh_token: field("refresh_token")
+            .filter(|token| !token.is_empty())
+            .map(str::to_string),
     })
 }
 
+/// How to come by a token to send at Unix time `now`, given the one `held`.
+pub fn next(held: Option<&Token>, now: i64) -> Next<'_> {
+    match held {
+        Some(token) if usable(token, now) => Next::Use(token),
+        Some(Token {
+            refresh_token: Some(refresh_token),
+            ..
+        }) => Next::Refresh(refresh_token),
+        _ => Next::Fetch,
+    }
+}
+
+/// `token`, got with `refresh_token`, as it is kept: a server that sends no new refresh
+/// token means the old one to be used again (RFC 6749 §6).
+pub fn renewed(token: Token, refresh_token: &str) -> Token {
+    Token {
+        refresh_token: token
+            .refresh_token
+            .or_else(|| Some(refresh_token.to_string())),
+        ..token
+    }
+}
+
 /// Whether `token` can still be sent at Unix time `now`.
-pub fn usable(token: &Token, now: i64) -> bool {
+fn usable(token: &Token, now: i64) -> bool {
     token
         .expires_at
         .is_none_or(|expires_at| now < expires_at.saturating_sub(EXPIRY_MARGIN))
@@ -284,14 +381,38 @@ mod tests {
             .replace("{{secret}}", "s3:c&r")
     }
 
-    fn credentials(in_body: bool) -> ClientCredentials {
-        ClientCredentials {
+    fn credentials(in_body: bool) -> Config {
+        Config {
             token_url: "https://idp/token".into(),
             client_id: "my app".into(),
-            client_secret: "s3:c&r".into(),
+            client_secret: Some("s3:c&r".into()),
             scope: Some("read write".into()),
             in_body,
+            grant: Grant::ClientCredentials,
         }
+    }
+
+    /// The credentials as Ada's, by password.
+    fn ada() -> Config {
+        Config {
+            grant: Grant::Password {
+                username: "ada".into(),
+                password: "p&w d".into(),
+            },
+            ..credentials(false)
+        }
+    }
+
+    fn a_token(expires_at: Option<i64>, refresh_token: Option<&str>) -> Token {
+        Token {
+            access_token: "t".into(),
+            expires_at,
+            refresh_token: refresh_token.map(str::to_string),
+        }
+    }
+
+    fn with_basic(request: &TokenRequest) -> bool {
+        request.headers.iter().any(|(n, _)| n == "Authorization")
     }
 
     #[test]
@@ -320,7 +441,7 @@ mod tests {
         in_body["Scope"] = json!("");
         in_body["Type"] = json!("oauth2");
         in_body["Grant Type"] = json!("client credentials");
-        let want = ClientCredentials {
+        let want = Config {
             scope: None,
             ..credentials(true)
         };
@@ -374,7 +495,7 @@ mod tests {
             (
                 with("Grant Type", json!("Authorization Code")),
                 "api",
-                r#"auth config "api" has Grant Type "Authorization Code"; only "Client Credentials" is supported"#,
+                r#"auth config "api" has Grant Type "Authorization Code"; only "Client Credentials" and "Password" are supported"#,
             ),
         ];
         for (configs, id, why) in cases {
@@ -402,7 +523,7 @@ mod tests {
             "application/x-www-form-urlencoded".into()
         )));
 
-        let body = token_request(&ClientCredentials {
+        let body = token_request(&Config {
             scope: None,
             ..credentials(true)
         });
@@ -414,12 +535,84 @@ mod tests {
     }
 
     #[test]
+    fn a_password_config_needs_the_user_and_password_but_no_client_secret() {
+        let mut config = full();
+        config["Grant Type"] = json!("password");
+        config["Username"] = json!("ada");
+        config["Password"] = json!("p&w d");
+        let read = |config: &Value| super::config(&configs(config.clone()), "api", &fill);
+        assert_eq!(read(&config), Ok(ada()));
+        let mut public = config.clone();
+        public["Client Secret"] = json!("");
+        assert_eq!(read(&public).unwrap().client_secret, None);
+        for key in ["Username", "Password"] {
+            let mut missing = config.clone();
+            missing[key] = json!("");
+            let why = format!("auth config \"api\" has no {key:?}");
+            assert_eq!(read(&missing), Err(why));
+        }
+    }
+
+    #[test]
+    fn the_password_request_sends_the_user_and_says_which_client_asks() {
+        let basic = token_request(&ada());
+        let user = "grant_type=password&username=ada&password=p%26w+d&scope=read+write";
+        assert_eq!(basic.body, user);
+        assert!(with_basic(&basic));
+        let in_body = token_request(&Config {
+            in_body: true,
+            ..ada()
+        });
+        let client = "client_id=my+app&client_secret=s3%3Ac%26r";
+        assert_eq!(in_body.body, format!("{user}&{client}"));
+        assert!(!with_basic(&in_body));
+        for in_body in [false, true] {
+            let public = token_request(&Config {
+                client_secret: None,
+                in_body,
+                ..ada()
+            });
+            assert_eq!(public.body, format!("{user}&client_id=my+app"));
+            assert!(!with_basic(&public));
+        }
+    }
+
+    #[test]
+    fn the_refresh_request_sends_the_refresh_token_and_client_but_not_the_password() {
+        let request = refresh_request(&ada(), "r/1");
+        assert_eq!(request.url, "https://idp/token");
+        assert_eq!(request.body, "grant_type=refresh_token&refresh_token=r%2F1");
+        assert!(with_basic(&request));
+    }
+
+    #[test]
+    fn a_token_is_used_then_refreshed_then_fetched() {
+        let good = a_token(Some(1000), Some("r"));
+        assert_eq!(next(Some(&good), 0), Next::Use(&good));
+        assert_eq!(next(Some(&good), 1000), Next::Refresh("r"));
+        assert_eq!(next(Some(&a_token(Some(1000), None)), 1000), Next::Fetch);
+        assert_eq!(next(None, 0), Next::Fetch);
+    }
+
+    #[test]
+    fn a_refresh_token_is_kept_until_the_server_sends_another() {
+        let refresh = |sent| renewed(a_token(None, sent), "old").refresh_token.unwrap();
+        assert_eq!(refresh(None), "old");
+        assert_eq!(refresh(Some("new")), "new");
+        let read = |body| token(200, body, 0).unwrap().refresh_token;
+        let sent = read(r#"{"access_token":"t","refresh_token":"r"}"#);
+        assert_eq!(sent.as_deref(), Some("r"));
+        assert_eq!(read(r#"{"access_token":"t","refresh_token":""}"#), None);
+    }
+
+    #[test]
     fn a_token_response_gives_the_token_and_when_it_expires() {
         assert_eq!(
             token(200, r#"{"access_token":"t","expires_in":3600}"#, 100),
             Ok(Token {
                 access_token: "t".into(),
-                expires_at: Some(3700)
+                expires_at: Some(3700),
+                refresh_token: None,
             })
         );
         assert_eq!(
@@ -474,18 +667,11 @@ mod tests {
 
     #[test]
     fn a_token_is_used_until_the_margin_before_it_expires() {
-        let expiring = |at| Token {
-            access_token: "t".into(),
-            expires_at: Some(at),
-        };
+        let expiring = |at| a_token(Some(at), None);
         assert!(usable(&expiring(1000), 1000 - EXPIRY_MARGIN - 1));
         assert!(!usable(&expiring(1000), 1000 - EXPIRY_MARGIN));
         assert!(!usable(&expiring(1000), 2000));
-        let forever = Token {
-            access_token: "t".into(),
-            expires_at: None,
-        };
-        assert!(usable(&forever, i64::MAX));
+        assert!(usable(&a_token(None, None), i64::MAX));
     }
 
     #[test]

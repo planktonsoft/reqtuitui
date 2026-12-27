@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `reqtuitui --version` (or `-V`) prints the version and exits. It used to start the app, which crashed where there is no terminal.
 - `reqtuitui --help` (or `-h`) lists the commands.
+- OAuth2 sign-in with a user name and password (#190): an auth config with `"Grant Type": "Password"`, `Username` and `Password`, as JetBrains HTTP Client reads it, fills `{{$auth.token("id")}}` in the app and every command. Its `Client Secret` is optional.
+- OAuth2 refresh tokens (#190): a token that has run out is renewed with the refresh token the server gave, and fetched afresh if the server refuses it. Refresh tokens are kept in memory only.
 
 ### Changed
 - An unknown command, such as `reqtuitui snd`, is an error that lists the commands and exits 2. It used to start the app.
