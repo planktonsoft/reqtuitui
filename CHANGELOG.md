@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-27
+
 ### Added
 - `reqtuitui --version` (or `-V`) prints the version and exits. It used to start the app, which crashed where there is no terminal.
 - `reqtuitui --help` (or `-h`) lists the commands.
