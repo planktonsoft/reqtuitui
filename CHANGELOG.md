@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-27
+
 ### Added
 - Requests from other files (#185), as JetBrains HTTP Client reuses them: `import ./auth.http` lets a file name that file's requests, `run #login` sends one and `run ./smoke.http` sends all of them, with `(@user=ada)` passing variables that win over the run file's own. `{{login.response...}}` also looks in imported files, and `send` sends the imported request first. In the app a `run` block is one entry: `F5` sends its requests in order, the Response pane shows the last and the status line says how many passed; `run`, `send` and `mcp` report each as `block > request`. A name or file that can't be found fails that line, naming where it looked, and the rest still go out. Unlike ijhttp, every `run` line of a block is sent rather than the first alone, and a request, script or handler beside one is an error rather than ignored.
+
+### Fixed
+- Editing a request that has both a `###` title and a `# @name` line keeps the `# @name` (#185); saving dropped it.
 
 ## [0.11.0] - 2026-12-26
 
