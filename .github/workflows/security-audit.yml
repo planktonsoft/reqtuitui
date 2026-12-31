@@ -18,6 +18,9 @@ on:
 permissions:
   checks: write
   contents: read
+  # The scheduled run opens an issue for each advisory no issue or PR title names yet, and
+  # fails without this.
+  issues: write
 
 jobs:
   security_audit:
