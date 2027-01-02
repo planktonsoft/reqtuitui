@@ -470,8 +470,8 @@ impl State {
         Ok(runs)
     }
 
-    /// Fills in `request` for its send `at` (from 0), sends it, and runs its handlers: how
-    /// many sends its lists make, if it uses any, and what came of this one.
+    /// What came of send `at` (from 0) of `request`, its handlers' results included, beside
+    /// how many sends its lists make (`None` when it uses none).
     async fn outcome(
         &mut self,
         request: ApiRequest,

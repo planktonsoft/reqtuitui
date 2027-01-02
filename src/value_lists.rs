@@ -144,6 +144,7 @@ fn follow(path: &str, value: &Value) -> Result<Found, String> {
     }
 }
 
+/// What a name that holds `value` stands for: an array is a list, whatever its length.
 fn one_or_each(value: &Value) -> Found {
     match value {
         Value::Array(items) => Found::Each(items.clone()),
@@ -174,7 +175,9 @@ pub fn taken(found: Found, at: usize) -> Result<Value, String> {
 }
 
 /// How many times `request` goes out with `names`: once per value of the lists it uses,
-/// `None` when it uses none; or why its lists can't go out.
+/// `None` when it uses none; or why its lists can't go out. Lists used together pair up by
+/// position, so they must be the same length; an empty list is refused rather than read as
+/// "send nothing", and a list of one value is still a list.
 pub fn sends(request: &ApiRequest, names: &Variables) -> Result<Option<usize>, String> {
     let mut lists: Vec<(&str, usize)> = vec![];
     for inner in variables::texts(request).flat_map(variables::placeholders) {
@@ -206,6 +209,7 @@ fn list(inner: &str, names: &Variables) -> Result<Option<Vec<Value>>, String> {
     }
 }
 
+/// Why `lists`, each with its number of values, can't go out together.
 fn unequal(lists: &[(&str, usize)]) -> String {
     let each: Vec<String> = lists
         .iter()
@@ -217,6 +221,7 @@ fn unequal(lists: &[(&str, usize)]) -> String {
     )
 }
 
+/// `values` in words: "1 value", "3 values".
 fn counted(values: usize) -> String {
     match values {
         1 => "1 value".into(),
