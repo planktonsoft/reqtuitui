@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::auth;
+use crate::compare::{Comparison, Hidden};
 use crate::cookies::CookieJar;
 use crate::handler::{HandlerOutcome, Scope};
-use crate::history::HistoryEntry;
+use crate::history::{HistoryEntry, HistoryKey};
 use crate::models::{
     ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler, HttpMethod,
 };
@@ -24,8 +25,8 @@ pub enum NodeType {
 /// A request's past responses, shown in the history popup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryList {
-    /// The request's name, for the popup's title.
-    pub title: String,
+    /// The request they are of.
+    pub key: HistoryKey,
     /// Newest first; never empty.
     pub entries: Vec<HistoryEntry>,
     pub selected: usize,
@@ -306,6 +307,10 @@ pub struct App<'a> {
 
     /// The history popup: a request's past responses, newest first.
     pub history_list: Option<HistoryList>,
+    /// Two of those responses side by side, over the history popup.
+    pub comparison: Option<Comparison>,
+    /// The fields hidden from each request's comparisons, until the app quits.
+    pub hidden_fields: HashMap<HistoryKey, Hidden>,
 
     /// The auth popup, when open.
     pub auth_form: Option<AuthForm>,
@@ -418,6 +423,8 @@ impl<'a> App<'a> {
             tree_search: None,
             keymap: crate::keymap::Keymap::default(),
             history_list: None,
+            comparison: None,
+            hidden_fields: HashMap::new(),
             auth_form: None,
             theme: crate::theme::Theme::default(),
             new_env_popup_open: false,

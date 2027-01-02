@@ -18,7 +18,7 @@ pub const BODY_LIMIT: usize = 1 << 20;
 
 /// Where a request's history is filed: the names of the folders above it, from the top,
 /// and its own name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HistoryKey {
     pub folders: Vec<String>,
     pub name: String,

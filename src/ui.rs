@@ -8,6 +8,7 @@ use ratatui::{
 
 use crate::app::{App, AuthTarget, Focus, NodeType};
 use crate::auth;
+use crate::compare::{self, Change};
 use crate::history;
 use crate::models::{ApiRequest, Environment};
 use crate::sign_in::Prompt;
@@ -69,6 +70,10 @@ const POPUPS: &[Popup] = &[
     (
         |app| app.history_list.is_some(),
         |f, app| render_history_popup(f, app),
+    ),
+    (
+        |app| app.comparison.is_some(),
+        |f, app| render_comparison_popup(f, app),
     ),
     (
         |app| app.globals_view.is_some(),
@@ -290,8 +295,8 @@ fn render_history_popup(f: &mut Frame, app: &App) {
         .map(|entry| ListItem::new(history::row(entry)))
         .collect();
     let title = format!(
-        " History of '{}' ({} kept; Enter show, Esc close) ",
-        list.title,
+        " History of '{}' ({} kept; Enter show, d compare, Esc close) ",
+        list.key.name,
         list.entries.len()
     );
     let widget = List::new(rows)
@@ -299,6 +304,57 @@ fn render_history_popup(f: &mut Frame, app: &App) {
         .highlight_style(app.theme.focused().add_modifier(Modifier::REVERSED));
     let mut state = ListState::default().with_selected(Some(list.selected));
     f.render_stateful_widget(widget, area, &mut state);
+}
+
+/// What changed between two past responses, over most of the screen: each change's place,
+/// then what was there and what is there now.
+fn render_comparison_popup(f: &mut Frame, app: &App) {
+    let (Some(list), Some(comparison)) = (&app.history_list, &app.comparison) else {
+        return;
+    };
+    let area = centered_rect(90, 80, f.area());
+    f.render_widget(Clear, area);
+    let hidden = app.hidden_fields.get(&list.key).map_or(0, |h| h.len());
+    let block = Block::default()
+        .title(format!(" {} ", comparison.title(&list.key.name, hidden)))
+        .title_bottom(" x hide field, X show hidden, Esc back ")
+        .borders(Borders::ALL);
+    let inner = block.inner(area);
+    // Only the changes that can be in view are drawn: a large body can have thousands. Each
+    // takes two lines or more, so the selected one and the `rows` before it are enough.
+    let (rows, selected) = (usize::from(inner.height), comparison.selected);
+    let before = selected.min(rows);
+    let changes = comparison
+        .changes
+        .iter()
+        .skip(selected - before)
+        .take(rows + 1);
+    let items = changes.map(|change| change_item(change, inner.width.into(), &app.theme));
+    let widget = List::new(items)
+        .block(block)
+        .highlight_style(app.theme.focused().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(Some(before));
+    f.render_stateful_widget(widget, area, &mut state);
+}
+
+/// `change` in lines of `width` columns: its place, `- ` what was there, `+ ` what is now.
+fn change_item(change: &Change, width: usize, theme: &Theme) -> ListItem<'static> {
+    let room = width.saturating_sub(4);
+    let (old, new) = match (&change.old, &change.new) {
+        (Some(old), Some(new)) => {
+            let (old, new) = compare::excerpts(old, new, room);
+            (Some(old), Some(new))
+        }
+        (old, new) => {
+            let whole = |text: &String| compare::excerpt(text, 0, room);
+            (old.as_ref().map(whole), new.as_ref().map(whole))
+        }
+    };
+    let old = old.map(|text| Line::styled(format!("  - {text}"), theme.fg(theme.danger)));
+    let new = new.map(|text| Line::styled(format!("  + {text}"), theme.fg(theme.json_string)));
+    let place = Line::from(change.place.clone());
+    let lines: Vec<Line> = [Some(place), old, new].into_iter().flatten().collect();
+    ListItem::new(lines)
 }
 
 /// The globals the scripts set, as `name = value`, with the selected one highlighted.
@@ -1678,6 +1734,90 @@ mod tests {
         );
     }
 
+    fn comparing(app: &mut App, old: &str, new: &str) {
+        let key = crate::history::HistoryKey {
+            folders: vec![],
+            name: "me".into(),
+        };
+        let entry = |body: &str, at| {
+            let response = crate::test_support::response(200, body);
+            crate::history::entry(HttpMethod::GET, &response, at)
+        };
+        let (old, new) = (entry(old, 0), entry(new, 86_400));
+        app.comparison = Some(compare::Comparison::new(
+            old.clone(),
+            new.clone(),
+            &Default::default(),
+        ));
+        app.history_list = Some(crate::app::HistoryList {
+            key,
+            entries: vec![new, old],
+            selected: 1,
+        });
+    }
+
+    #[test]
+    fn the_comparison_popup_shows_each_change_over_the_history() {
+        let mut app = sample_app();
+        comparing(
+            &mut app,
+            r#"{"a": 1, "b": "was"}"#,
+            r#"{"a": 2, "c": "is"}"#,
+        );
+        let screen = draw(&mut app);
+        for shown in [
+            "3 changes · 'me' from 1970-01-01 00:00:00Z to 1970-01-02 00:00:00Z",
+            "$.a",
+            "  - 1 ",
+            "  + 2 ",
+            "$.b",
+            "  - \"was\"",
+            "$.c",
+            "  + \"is\"",
+            "x hide field, X show hidden, Esc back",
+        ] {
+            assert!(screen.contains(shown), "{shown}: {screen}");
+        }
+        let key = app.history_list.as_ref().unwrap().key.clone();
+        app.hidden_fields.insert(key, ["$.z".into()].into());
+        let screen = draw(&mut app);
+        assert!(screen.contains("3 changes, 1 field hidden"), "{screen}");
+    }
+
+    #[test]
+    fn the_selected_change_is_in_view_however_many_there_are() {
+        let mut app = sample_app();
+        let list = |n: usize| serde_json::to_string(&vec![n; 500]).unwrap();
+        comparing(&mut app, &list(1), &list(2));
+        for selected in [0, 7, 250, 499] {
+            app.comparison.as_mut().unwrap().selected = selected;
+            let screen = draw(&mut app);
+            assert!(screen.contains(&format!("$[{selected}]")), "{screen}");
+        }
+        app.comparison.as_mut().unwrap().selected = 0;
+        let screen = draw(&mut app);
+        assert!(screen.contains("$[1]"), "the next ones show too: {screen}");
+    }
+
+    #[test]
+    fn a_change_is_cut_to_the_popup_with_its_difference_in_view() {
+        let theme = sample_app().theme;
+        let change = Change {
+            place: "$.a".into(),
+            field: None,
+            old: Some(format!("{}old", "x".repeat(90))),
+            new: Some(format!("{}new", "x".repeat(90))),
+        };
+        let item = change_item(&change, 34, &theme);
+        assert_eq!((item.width(), item.height()), (18, 3));
+        let added = Change {
+            old: None,
+            ..change
+        };
+        let item = change_item(&added, 34, &theme);
+        assert_eq!((item.width(), item.height()), (34, 2));
+    }
+
     fn unlocking(app: &mut App, typed: &str, wrong: bool) {
         let mut passphrase = tui_input::Input::default();
         passphrase = passphrase.with_value(typed.into());
@@ -1835,7 +1975,10 @@ mod tests {
         let setters: [fn(&mut App); 10] = [
             |a| {
                 a.history_list = Some(crate::app::HistoryList {
-                    title: "List users".into(),
+                    key: crate::history::HistoryKey {
+                        folders: vec![],
+                        name: "List users".into(),
+                    },
                     entries: vec![crate::history::entry(
                         HttpMethod::GET,
                         &ApiResponse {
