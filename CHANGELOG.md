@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Comparing two responses of a request (#203): in its history (`h`), `d` shows what changed between the selected response and the newest in the request sent, the status, the body and the headers. JSON is compared by field and the items of a list are lined up by the ones that stayed equal; any other body is compared by line. `x` hides a field that is new every time, such as a timestamp, from that request's comparisons until you quit.
+
 ## [0.14.0] - 2027-01-02
 
 ### Added

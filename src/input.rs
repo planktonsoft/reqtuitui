@@ -21,6 +21,7 @@ use crate::auth;
 use crate::block_run::BlockRun;
 use crate::body_files;
 use crate::client_cert::Passphrase;
+use crate::compare::{self, Comparison, Hidden};
 use crate::cookies::{CookieError, CookieJar};
 use crate::curl_export;
 use crate::errors;
@@ -183,9 +184,9 @@ pub enum Then {
     },
     /// On success add the saved environment to the list and make it active.
     AddEnvironment(Environment),
-    /// Open the history popup on what [`Io::LoadHistory`] read, for the request named
+    /// Open the history popup on what [`Io::LoadHistory`] read, for the request filed
     /// `title`.
-    ShowHistory { title: String },
+    ShowHistory { key: HistoryKey },
     /// Put the text [`Io::EditText`] read back into the text box; on failure keep the text
     /// it had and say why.
     ReplaceText(TextBox),
@@ -244,7 +245,7 @@ fn take_result(app: &mut App, then: Then, result: Result<Output, String>) {
     match then {
         Then::SelectCreated { id, ok, failed } => select_created(app, &id, ok, failed, result),
         Then::AddEnvironment(env) => add_environment(app, env, result.map(drop)),
-        Then::ShowHistory { title } => show_history(app, title, result),
+        Then::ShowHistory { key } => show_history(app, key, result),
         Then::ReplaceText(text_box) => replace_text(app, text_box, result),
         Then::SentUnlessLocked(request, env) => sent_unless_locked(app, request, env, result),
         _ => {}
@@ -424,17 +425,17 @@ fn replace_text(app: &mut App, text_box: TextBox, result: Result<Output, String>
 }
 
 /// Opens the history popup on `entries`, newest first, or says there are none.
-fn show_history(app: &mut App, title: String, result: Result<Output, String>) {
+fn show_history(app: &mut App, key: HistoryKey, result: Result<Output, String>) {
     match result {
         Err(e) => set_status(app, format!("❌ History not read: {e}")),
         Ok(Output::History(entries)) if !entries.is_empty() => {
             app.history_list = Some(HistoryList {
-                title,
+                key,
                 entries,
                 selected: 0,
             })
         }
-        Ok(_) => set_status(app, format!("📜 No history for '{title}' yet.")),
+        Ok(_) => set_status(app, format!("📜 No history for '{}' yet.", key.name)),
     }
 }
 
@@ -576,6 +577,8 @@ const POPUPS: &[Popup] = &[
         Context::MessageLine,
         Some(PasteInto::Line(TextLine::Message)),
     ),
+    // Before the history, which stays open under it.
+    (|app| app.comparison.is_some(), Context::Comparison, None),
     (|app| app.history_list.is_some(), Context::History, None),
     (|app| app.globals_view.is_some(), Context::Globals, None),
     (
@@ -1005,6 +1008,28 @@ const ACTIONS: &[(Action, ActionHandler)] = &[
         show_past_response(app);
         vec![]
     }),
+    (Action::CompareResponses, |app| {
+        compare_responses(app);
+        vec![]
+    }),
+    (Action::ComparisonDown, |app| move_in_comparison(app, 1)),
+    (Action::ComparisonUp, |app| move_in_comparison(app, -1)),
+    (Action::ComparisonPageDown, |app| {
+        move_in_comparison(app, 10)
+    }),
+    (Action::ComparisonPageUp, |app| move_in_comparison(app, -10)),
+    (Action::HideField, |app| {
+        hide_field(app);
+        vec![]
+    }),
+    (Action::ShowHiddenFields, |app| {
+        show_hidden_fields(app);
+        vec![]
+    }),
+    (Action::CloseComparison, |app| {
+        app.comparison = None;
+        vec![]
+    }),
     (Action::CloseHistory, |app| {
         app.history_list = None;
         vec![]
@@ -1068,6 +1093,56 @@ fn move_in_history(app: &mut App, rows: isize) -> Vec<Effect> {
         list.selected = list.selected.saturating_add_signed(rows).min(last);
     }
     vec![]
+}
+
+/// Opens the comparison of the response selected in the history popup with the newest one,
+/// or, for the newest, with the one before it.
+fn compare_responses(app: &mut App) {
+    let Some(list) = &app.history_list else {
+        return;
+    };
+    let Some((older, newer)) = compare::pair(list.selected, list.entries.len()) else {
+        return set_status(app, "📜 Nothing to compare with: one response is kept.");
+    };
+    let entry = |at: usize| list.entries[at].clone();
+    let hidden = app.hidden_fields.get(&list.key).cloned();
+    let comparison = Comparison::new(entry(older), entry(newer), &hidden.unwrap_or_default());
+    app.comparison = Some(comparison);
+}
+
+/// Moves the comparison popup's cursor by `rows`.
+fn move_in_comparison(app: &mut App, rows: isize) -> Vec<Effect> {
+    if let Some(comparison) = app.comparison.as_mut() {
+        comparison.move_by(rows);
+    }
+    vec![]
+}
+
+/// Hides the selected change's field from the request's comparisons, this one included.
+fn hide_field(app: &mut App) {
+    let (Some(list), Some(comparison)) = (&app.history_list, app.comparison.as_mut()) else {
+        return;
+    };
+    let Some(change) = comparison.changes.get(comparison.selected) else {
+        return;
+    };
+    let Some(field) = change.field.clone() else {
+        return set_status(app, "A line of text can't be hidden, only a field.");
+    };
+    let hidden = app.hidden_fields.entry(list.key.clone()).or_default();
+    hidden.insert(field.clone());
+    comparison.hide(hidden);
+    set_status(app, format!("🙈 {field} is hidden. X shows hidden fields."));
+}
+
+/// Shows the request's hidden fields again.
+fn show_hidden_fields(app: &mut App) {
+    let (Some(list), Some(comparison)) = (&app.history_list, app.comparison.as_mut()) else {
+        return;
+    };
+    app.hidden_fields.remove(&list.key);
+    comparison.hide(&Hidden::new());
+    set_status(app, "Every field is compared again.");
 }
 
 /// Opens the globals popup, or says there are none to show.
@@ -2095,14 +2170,14 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
 /// Reads the selected request's history, to open it in the history popup.
 fn open_history(app: &mut App) -> Vec<Effect> {
     let found = selected_request(app)
-        .and_then(|req| history::find(&app.root_collection, &req.id).map(|(key, _)| (key, req)));
-    let Some((key, req)) = found else {
+        .and_then(|req| history::find(&app.root_collection, &req.id).map(|(key, _)| key));
+    let Some(key) = found else {
         set_status(app, "📜 History is kept per request: select one.");
         return vec![];
     };
     vec![Effect::new(
-        Io::LoadHistory(key),
-        Then::ShowHistory { title: req.name },
+        Io::LoadHistory(key.clone()),
+        Then::ShowHistory { key },
     )]
 }
 
@@ -2120,7 +2195,10 @@ fn show_past_response(app: &mut App) {
         app.handler_results.remove(id);
     }
     let when = history::utc(entry.received_at);
-    set_status(app, format!("📜 '{}' as answered at {when}.", list.title));
+    set_status(
+        app,
+        format!("📜 '{}' as answered at {when}.", list.key.name),
+    );
 }
 
 /// Opens the sidebar's search, remembering the selected row to come back to.
@@ -5805,6 +5883,13 @@ mod tests {
         assert_eq!(status(&app), "❌ History not saved: disk full");
     }
 
+    fn history_key(name: &str) -> HistoryKey {
+        HistoryKey {
+            folders: vec![],
+            name: name.into(),
+        }
+    }
+
     fn past(body: &str, at: i64) -> HistoryEntry {
         history::entry(HttpMethod::GET, &response(body, &[]), at)
     }
@@ -5822,7 +5907,7 @@ mod tests {
         after(&mut app, effect.then, Ok(Output::History(entries.clone())));
         let list = app.history_list.as_ref().expect("the popup opens");
         assert_eq!(
-            (list.title.as_str(), &list.entries, list.selected),
+            (list.key.name.as_str(), &list.entries, list.selected),
             ("One", &entries, 0)
         );
     }
@@ -5831,7 +5916,7 @@ mod tests {
     fn history_that_is_empty_or_unreadable_says_so_and_folders_have_none() {
         let mut app = app();
         let then = || Then::ShowHistory {
-            title: "One".into(),
+            key: history_key("One"),
         };
         after(&mut app, then(), Ok(Output::History(vec![])));
         assert_eq!(status(&app), "📜 No history for 'One' yet.");
@@ -5849,7 +5934,7 @@ mod tests {
         let mut app = app();
         app.is_loading = true;
         app.history_list = Some(HistoryList {
-            title: "One".into(),
+            key: history_key("One"),
             entries: vec![past("new", 86_400), past("old", 0)],
             selected: 0,
         });
@@ -5870,7 +5955,7 @@ mod tests {
         );
 
         app.history_list = Some(HistoryList {
-            title: "One".into(),
+            key: history_key("One"),
             entries: vec![past("a", 0)],
             selected: 0,
         });
@@ -5878,6 +5963,115 @@ mod tests {
         step(&mut app, key(KeyCode::Up));
         step(&mut app, key(KeyCode::Esc));
         assert!(app.history_list.is_none());
+    }
+
+    /// An app whose history popup shows `bodies`, newest first, with `selected` chosen.
+    fn with_history(bodies: &[&str], selected: usize) -> App<'static> {
+        let mut app = app();
+        app.history_list = Some(HistoryList {
+            key: history_key("One"),
+            entries: (bodies.iter().zip((0..).step_by(60)))
+                .map(|(body, at)| past(body, 6000 - at))
+                .collect(),
+            selected,
+        });
+        app
+    }
+
+    fn changed_places(app: &App) -> Vec<String> {
+        let comparison = app.comparison.as_ref().expect("the comparison is open");
+        let places = comparison.changes.iter().map(|c| c.place.clone());
+        places.collect()
+    }
+
+    #[test]
+    fn d_compares_a_past_response_with_the_newest_and_the_newest_with_the_one_before() {
+        let bodies = [r#"{"a": 1}"#, r#"{"a": 1, "b": 1}"#, r#"{"a": 2}"#];
+        for (selected, want) in [(0, "$.b"), (1, "$.b"), (2, "$.a")] {
+            let mut app = with_history(&bodies, selected);
+            assert!(step(&mut app, ch('d')).is_empty());
+            assert_eq!(changed_places(&app), [want], "{selected}");
+            step(&mut app, key(KeyCode::Esc));
+            assert!(app.comparison.is_none(), "back to the history");
+            assert_eq!(app.history_list.as_ref().unwrap().selected, selected);
+        }
+        let mut app = with_history(&["{}"], 0);
+        step(&mut app, ch('d'));
+        assert!(app.comparison.is_none());
+        assert_eq!(
+            status(&app),
+            "📜 Nothing to compare with: one response is kept."
+        );
+    }
+
+    #[test]
+    fn the_comparison_moves_by_one_change_or_ten() {
+        let list = |n: usize| serde_json::to_string(&vec![n; 15]).unwrap();
+        let mut app = with_history(&[&list(1), &list(2)], 0);
+        step(&mut app, ch('d'));
+        let keys = [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 2),
+            (KeyCode::PageDown, 12),
+            (KeyCode::PageDown, 14),
+            (KeyCode::Char('k'), 13),
+            (KeyCode::PageUp, 3),
+            (KeyCode::Up, 2),
+            (KeyCode::PageUp, 0),
+        ];
+        for (code, want) in keys {
+            step(&mut app, key(code));
+            let selected = app.comparison.as_ref().unwrap().selected;
+            assert_eq!(selected, want, "after {code:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_field_stays_hidden_in_that_requests_comparisons_until_shown() {
+        let bodies = [
+            r#"{"id": 3, "a": 3}"#,
+            r#"{"id": 2, "a": 2}"#,
+            r#"{"id": 1, "a": 2}"#,
+        ];
+        let mut app = with_history(&bodies, 1);
+        step(&mut app, ch('d'));
+        assert_eq!(changed_places(&app), ["$.id", "$.a"]);
+        step(&mut app, ch('x'));
+        assert_eq!(changed_places(&app), ["$.a"]);
+        assert_eq!(status(&app), "🙈 $.id is hidden. X shows hidden fields.");
+
+        step(&mut app, key(KeyCode::Esc));
+        step(&mut app, ch('j'));
+        step(&mut app, ch('d'));
+        assert_eq!(changed_places(&app), ["$.a"], "the next comparison too");
+
+        app.history_list.as_mut().unwrap().key = history_key("Two");
+        step(&mut app, key(KeyCode::Esc));
+        step(&mut app, ch('d'));
+        assert_eq!(changed_places(&app), ["$.id", "$.a"], "another request");
+
+        app.history_list.as_mut().unwrap().key = history_key("One");
+        step(&mut app, ch('X'));
+        assert_eq!(changed_places(&app), ["$.id", "$.a"]);
+        assert!(app.hidden_fields.is_empty());
+        assert_eq!(status(&app), "Every field is compared again.");
+    }
+
+    #[test]
+    fn a_line_of_text_or_nothing_at_all_is_not_hidden() {
+        let mut app = with_history(&["new", "old"], 0);
+        step(&mut app, ch('d'));
+        step(&mut app, ch('x'));
+        assert_eq!(changed_places(&app), ["line 1"]);
+        assert_eq!(
+            status(&app),
+            "A line of text can't be hidden, only a field."
+        );
+
+        let mut app = with_history(&["same", "same"], 0);
+        step(&mut app, ch('d'));
+        step(&mut app, ch('x'));
+        assert!(changed_places(&app).is_empty() && app.hidden_fields.is_empty());
     }
 
     #[test]
@@ -6988,7 +7182,7 @@ mod tests {
         assert!(app.handler_results.is_empty(), "a new response is coming");
         ran(&mut app);
         app.history_list = Some(HistoryList {
-            title: "One".into(),
+            key: history_key("One"),
             entries: vec![past("old", 0)],
             selected: 0,
         });

@@ -89,6 +89,20 @@ pub fn agent_place(folder: &std::path::Path) -> std::path::PathBuf {
     return folder.join("p.sock");
 }
 
+/// A response with `status` and `body`, no headers, from `http://a`.
+pub(crate) fn response(status: u16, body: &str) -> crate::models::ApiResponse {
+    crate::models::ApiResponse {
+        status_code: status,
+        headers: vec![],
+        body: body.into(),
+        duration_ms: 5,
+        url: "http://a".into(),
+        raw: None,
+        messages: None,
+        stream: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

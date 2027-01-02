@@ -13,6 +13,7 @@ A beautiful and efficient Terminal UI (TUI) for making HTTP requests, built with
 - **Your own editor:** `F6` opens the params, headers or body in `$VISUAL` or `$EDITOR`. See [Editing in your own editor](#editing-in-your-own-editor).
 - **Requests as `.http` files:** Requests are plain-text `.http` files (the format JetBrains IDEs, VS Code REST Client and Neovim clients read) in an `http/` folder of the directory you start reqtuitui in, so you can commit, diff and review them. See [Requests on disk](#requests-on-disk).
 - **Agents in the loop:** A coding agent can send requests through your open window with `reqtuitui remote`, or with `reqtuitui mcp`'s tools, while you watch. See [Letting an agent drive the open window](#letting-an-agent-drive-the-open-window).
+- **What changed:** Compare a past response with the newest, JSON field by field. See [Comparing two responses](#comparing-two-responses).
 - **Smoke load:** `reqtuitui load` sends one request at a fixed rate and fails CI when its latency or error rate passes a bound. See [Smoke load in CI](#smoke-load-in-ci).
 - **Request directives:** `# @no-redirect`, `# @no-cookie-jar`, `# @timeout`, `# @connection-timeout` and `# @no-log` above a request change how it is sent. See [Request directives](#request-directives).
 - **GraphQL:** A `GRAPHQL` request holds a query and its variables as written, and goes out as the JSON `POST` a GraphQL server reads. See [GraphQL requests](#graphql-requests).
@@ -104,7 +105,7 @@ When the sidebar is focused:
 - **`e`**: Edit the URL of the selected request
 - **`/`**: Search the requests by method, name and URL. Each word you type keeps the requests that have its letters in order, ignoring case (`gusr` finds `GET /users`); the found requests show under their folders, opened, and the first is selected. **`Up`/`Down`** move, **`Enter`** goes to the selected request in the whole tree with its folders opened, and **`Esc`** brings back the tree and the row as they were.
 - **`Delete` / `Backspace`**: Delete the selected item, after a prompt that names it (and, for a folder, how many items are inside): **`y`** or **`Enter`** deletes, **`n`** or **`Esc`** keeps it. A delete is saved at once.
-- **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, and **`Esc`** closes it. See [Request history](#request-history).
+- **`h`**: Show the selected request's history: its past responses, newest first. In the list, **`Up` / `k`** and **`Down` / `j`** move, **`Enter`** shows that response in the response pane, **`d`** compares it with the newest, and **`Esc`** closes it. See [Request history](#request-history) and [Comparing two responses](#comparing-two-responses).
 - **`a`**: Set the auth of the selected request, or of every request in the selected folder: none, a Bearer token, Basic (user and password) or OAuth2. **`Up`/`Down`** move between the type and its fields, **`Left`/`Right`** change the type, **`Enter`** sets it, **`Esc`** cancels. See [Auth](#auth).
 - **`y`**: Copy the selected request to the clipboard as a `curl` command, with its `{{variables}}` as written and no cookies from the jar, so it holds nothing secret to paste into a chat or a bug report. **`Y`** copies it with globals, request variables and the active environment filled in and the jar's cookies added, so it sends what the app would, secrets included. See [Copying a request as curl](#copying-a-request-as-curl).
 - **`?`**: Show the sidebar's keys
@@ -484,6 +485,30 @@ Every response a request gets is kept, so you can look back at it after a restar
 - History is kept per request, by the request's name and the folders above it (which name its `.http` file). Renaming a request, or moving it to another folder, starts a fresh history.
 - The last 50 responses per request are kept. A body over 1 MiB is cut, and the list marks it.
 - History lives outside your project, so it is never committed: in `reqtuitui/history/` under your data directory (`~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows), one folder per project directory, readable by you only. A `project` file in each names the directory it belongs to.
+
+### Comparing two responses
+
+To see what a deploy or a code change did to an answer, open the request's history (**`h`**), move to an earlier response and press **`d`**. It is compared with the newest one; on the newest itself, `d` compares it with the one before.
+
+```text
+3 changes, 1 field hidden · 'me' from 2027-01-02 09:12:40Z to 2027-01-02 11:03:05Z
+status
+  - 200
+  + 500
+$.items[0]
+  + {"id":9,"name":"new"}
+header etag
+  - "a1"
+  + "b2"
+```
+
+- It compares the request sent (method and URL), the status, the body and the headers, and lists only what changed: `-` is what was there, `+` what is there now.
+- Two JSON bodies are compared by field, so the order of keys and the layout don't count. Each change shows its JSONPath, which the response pane's `/` filter reads too. Any other body is compared by line.
+- The items of a list are lined up by the ones that stayed equal, so one new item at the top shows as one added item.
+- **`x`** hides the selected field from this request's comparisons until you quit, in every item of its list (`$.items[*].updated_at`). Use it for times and IDs that are new in every response: a hidden field doesn't count when items are lined up either. If every item of a list has a new time, no two items are equal and they are compared by position, so hide the time first. The title says how many are hidden, and **`X`** shows them all again. A line of a text body can't be hidden.
+- **`Up` / `k`**, **`Down` / `j`**, **`PageUp`** and **`PageDown`** move, and **`Esc`** goes back to the history.
+- A long value is cut to the width of the popup, starting just before the difference. To read all of it, go back and open the response with **`Enter`**.
+- The history keeps the first 1 MiB of a body, so nothing after that is compared; the title says so.
 
 ### Copying a request as curl
 
@@ -947,7 +972,7 @@ rename = ["f10"]
 select_next = ["down", "alt+j"]          # j no longer moves down
 ```
 
-- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `message_line` (the WebSocket message line), `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `key_passphrase`, `sign_in`, `help`.
+- **Places:** `always` (everywhere), `panes` (every pane), `sidebar`, `url_bar`, `editor` (the params, headers and body editors), `response`, `filter_line`, `message_line` (the WebSocket message line), `tree_search` (the sidebar's search line), and the popups: `environments`, `new_environment`, `variables`, `cookie_jar`, `import`, `rename`, `history`, `comparison`, `globals`, `auth`, `confirm_delete`, `save_response`, `confirm_overwrite`, `key_passphrase`, `sign_in`, `help`.
 - **Actions** are named in snake case. A wrong name stops the app and lists the actions of that place, so a typo shows you the names.
 - **Keys** are one character (`"j"`, `"Y"`, `"?"`), a name (`enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `space`), or `f1` to `f24`, after any of `ctrl+`, `alt+` and `shift+`. Write a capital letter as itself (`"Y"`), not `shift+y`.
 
