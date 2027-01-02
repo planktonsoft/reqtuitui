@@ -5,9 +5,7 @@ name: ijhttp
 # sent and whether each passed.
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+    branches: [ "claude/zen-clarke-53hhgp-values-probe" ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,12 +21,6 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Rust Cache
-      uses: Swatinem/rust-cache@v2
-
     # ijhttp is a Java program; it checks the version and refuses older ones (it needs 25).
     - name: Set up Java
       uses: actions/setup-java@v6
@@ -42,15 +34,5 @@ jobs:
         unzip -q "$RUNNER_TEMP/ijhttp.zip" -d "$RUNNER_TEMP"
         "$RUNNER_TEMP/ijhttp/ijhttp" --version
 
-    - name: Build
-      run: cargo build --locked
-
-    - name: Compare
-      run: tests/ijhttp/run.sh target/debug/reqtuitui "$RUNNER_TEMP/ijhttp/ijhttp" out
-
-    - name: Upload reports and request logs
-      if: always()
-      uses: actions/upload-artifact@v7
-      with:
-        name: ijhttp-comparison
-        path: out
+    - name: Probe
+      run: probe/run.sh "$RUNNER_TEMP/ijhttp/ijhttp"

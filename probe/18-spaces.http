@@ -1,0 +1,5 @@
+### spaces
+< {%
+  request.variables.set("users", [{"name":"ada","role":"admin"},{"name":"bob","role":"viewer"}]);
+%}
+GET http://{{host}}/me?v={{ $.users..name }}&q={{$.users[?(@.role=='admin')].name}}

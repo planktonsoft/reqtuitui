@@ -1,0 +1,7 @@
+@l = [1, 2]
+@o = [{"n":1},{"n":2}]
+### path
+GET http://{{host}}/me?p=path&v={{$.l}}
+
+### objs
+GET http://{{host}}/me?p=objs&v={{$.o..n}}

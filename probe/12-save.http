@@ -1,0 +1,15 @@
+### save
+< {%
+  request.variables.set("t",[1,2]);
+%}
+GET http://{{host}}/me?v={{$.t}}
+
+>> ./saved/me.json
+
+### save over
+< {%
+  request.variables.set("t",[3,4]);
+%}
+GET http://{{host}}/me?v={{$.t}}
+
+>>! ./saved/over.json

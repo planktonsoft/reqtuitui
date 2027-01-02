@@ -1,0 +1,17 @@
+### list
+GET http://{{host}}/me?p=list&v={{$.names}}
+
+### objs
+GET http://{{host}}/me?p=objs&v={{$.people..n}}
+
+### objfield
+GET http://{{host}}/me?p=objfield&v={{$.boss.n}}
+
+### barefield
+GET http://{{host}}/me?p=barefield&v={{boss.n}}
+
+### barelist
+GET http://{{host}}/me?p=barelist&v={{names}}
+
+### bareidx
+GET http://{{host}}/me?p=bareidx&v={{names[0]}}

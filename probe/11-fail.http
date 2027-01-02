@@ -1,0 +1,13 @@
+### some fail
+< {%
+  request.variables.set("t",[1,2,3]);
+%}
+GET http://{{host}}/me?v={{$.t}}
+
+> {%
+  client.test("not two", () => { client.assert(response.body.path.indexOf("v=2") < 0, "was two"); });
+  client.global.set("last", response.body.path);
+%}
+
+### after
+GET http://{{host}}/me?last={{last}}

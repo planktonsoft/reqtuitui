@@ -1,0 +1,8 @@
+### empty
+< {%
+  request.variables.set("a",[]);
+%}
+GET http://{{host}}/me?a={{$.a}}
+
+### after
+GET http://{{host}}/me?after=1

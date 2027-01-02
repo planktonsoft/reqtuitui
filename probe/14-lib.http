@@ -1,0 +1,5 @@
+### looped
+< {%
+  request.variables.set("t",[1,2]);
+%}
+GET http://{{host}}/me?v={{$.t}}
