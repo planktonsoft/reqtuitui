@@ -1,5 +1,0 @@
-### bare dotted beats
-< {%
-  request.variables.set("a.b","dotted"); request.variables.set("a",{"b":"field"});
-%}
-GET http://{{host}}/me?v={{a.b}}

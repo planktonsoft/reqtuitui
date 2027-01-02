@@ -1,7 +1,0 @@
-@l = [1, 2]
-
-### a
-GET http://{{host}}/me?l={{$.l}}
-
-### b
-GET http://{{host}}/me?l={{l}}
