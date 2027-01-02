@@ -438,36 +438,47 @@ impl State {
         done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
     ) -> io::Result<Vec<RequestRun>> {
         let mut runs = vec![];
-        // The first send tells how many a list makes.
-        let mut sends = 1;
-        for at in 0.. {
-            let (of, outcome) = match &step.request {
-                Err(why) => (None, why.clone()),
-                Ok(request) => {
-                    let sent = Sent {
-                        library: &step.file.library,
-                        responses,
-                        env: step.file.env,
-                    };
-                    self.outcome(request.clone(), at, sent, execute).await
-                }
-            };
-            if at == 0 {
-                sends = of.unwrap_or(1);
-            }
+        let mut finished = |turn, outcome| {
             let run = RequestRun {
                 file: step.file.name.to_string(),
                 name: step.name.clone(),
-                turn: (of.is_some() || at > 0).then_some(Turn { at, of: sends }),
+                turn,
                 outcome,
             };
             done(&run)?;
             runs.push(run);
-            if at + 1 == sends {
-                break;
-            }
+            io::Result::Ok(())
+        };
+        // The first send tells how many a list makes.
+        let (sends, first) = self.send_at(&step, 0, responses, execute).await;
+        finished(sends.map(|of| Turn { at: 0, of }), first)?;
+        let of = sends.unwrap_or(1);
+        for at in 1..of {
+            let (_, outcome) = self.send_at(&step, at, responses, execute).await;
+            finished(Some(Turn { at, of }), outcome)?;
         }
         Ok(runs)
+    }
+
+    /// What came of send `at` (from 0) of `step`, beside how many sends its lists make
+    /// (`None` when it uses none, or can't be sent).
+    async fn send_at(
+        &mut self,
+        step: &Step<'_>,
+        at: usize,
+        responses: &mut HashMap<String, ApiResponse>,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
+    ) -> (Option<usize>, Outcome) {
+        let request = match &step.request {
+            Ok(request) => request.clone(),
+            Err(why) => return (None, why.clone()),
+        };
+        let sent = Sent {
+            library: &step.file.library,
+            responses,
+            env: step.file.env,
+        };
+        self.outcome(request, at, sent, execute).await
     }
 
     /// What came of send `at` (from 0) of `request`, its handlers' results included, beside
