@@ -36,6 +36,19 @@ pub struct Environment {
     /// once read. Read only: saving keeps the files' own `SSLConfiguration` keys.
     #[serde(default)]
     pub client_certificate: Option<crate::client_cert::ClientCertificate>,
+    /// The variables that hold a list or an object in the env files, by name (a private one
+    /// overrides the shared one). Read only, and not among `variables`: saving keeps them as
+    /// they were.
+    #[serde(default)]
+    pub structured: std::collections::BTreeMap<String, Structured>,
+}
+
+/// A list or an object an environment holds.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct Structured {
+    pub value: serde_json::Value,
+    /// It comes from the git-ignored private env file.
+    pub private: bool,
 }
 
 /// Each auth config's keys and values as written, by the config's id.

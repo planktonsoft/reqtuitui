@@ -1136,6 +1136,7 @@ mod tests {
         ]);
         let env = Environment {
             client_certificate: None,
+            structured: Default::default(),
             id: "e".into(),
             name: "e".into(),
             variables: vec![crate::models::EnvVariable {
@@ -1328,6 +1329,7 @@ mod tests {
     fn environment(accept_invalid_certs: bool) -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             id: "e".into(),
             name: "Dev".into(),
@@ -1702,11 +1704,12 @@ mod tests {
         let addr = echo_target().await;
         // A global filled in before the engine, as the app and `run` do, then the
         // environment, which the engine fills.
-        let globals = [("g".to_string(), "a=b&c d".to_string())].into();
+        let globals = [("g".to_string(), "a=b&c d".into())].into();
         let written = format!("http://{addr}/me/{{{{e}}}}?g={{{{g}}}}&e={{{{e}}}}&w=a+b");
-        let req =
-            crate::variables::fill_request(get_request(written), &globals, &|_| Err("none".into()))
-                .unwrap();
+        let req = crate::variables::fill_request(get_request(written), &globals, 0, &|_| {
+            Err("none".into())
+        })
+        .unwrap();
         let mut env = environment(false);
         env.variables = vec![EnvVariable {
             key: "e".into(),
@@ -2962,6 +2965,7 @@ mod tests {
         };
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             id: "dev".into(),
             name: "dev".into(),
             variables: vec![

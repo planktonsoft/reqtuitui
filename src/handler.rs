@@ -9,8 +9,11 @@
 //! once: applying each one's changes keeps both, where a whole map would undo the other's.
 //!
 //! Supported API, the subset that captures and asserts need:
-//! - `client.global.set(name, value)`, `get`, `isEmpty`, `clear`, `clearAll`; values are
-//!   kept as strings, as `{{name}}` substitutes them into text.
+//! - `client.global.set(name, value)`, `get`, `isEmpty`, `clear`, `clearAll`; a list or an
+//!   object keeps its structure (see [`crate::value_lists`]), any other value is kept as a
+//!   string. One changed after `get` is kept only once it is `set` again.
+//! - `request.iteration()` (from 0) and `request.templateValue(i)` when the request went out
+//!   once per value of a list, and `request.variables.get(name)`.
 //! - `client.test(name, fn)`: runs `fn`; it passes unless `fn` throws.
 //! - `client.assert(condition, message)`: throws `message` when `condition` is false.
 //! - `client.log(...)`.
@@ -18,14 +21,14 @@
 //!   `response.headers.valueOf(name)` / `valuesOf(name)`, `response.contentType.mimeType`
 //!   / `charset`.
 
-use std::collections::BTreeMap;
-
 use boa_engine::{Context, JsResult, Source};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::models::{ApiResponse, Handler};
 use crate::stream;
+use crate::value_lists::{Sent, Variables};
 use crate::websocket::Direction;
 
 /// The most times one loop may run: stops `while (true) {}` at once, as an error.
@@ -49,13 +52,13 @@ pub struct HandlerOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum GlobalChange {
-    Set { name: String, value: String },
+    Set { name: String, value: Value },
     Clear { name: String },
     ClearAll,
 }
 
 /// Makes `changes` to `globals`, in order.
-pub fn apply(globals: &mut BTreeMap<String, String>, changes: &[GlobalChange]) {
+pub fn apply(globals: &mut Variables, changes: &[GlobalChange]) {
     for change in changes {
         match change {
             GlobalChange::Set { name, value } => {
@@ -123,10 +126,14 @@ fn received(response: &ApiResponse) -> Option<Vec<&str>> {
 /// before it and reads back. Plain JavaScript, so the API lives in one place; pre-request
 /// scripts share it.
 pub(crate) const CLIENT: &str = r#"
+// Lists and objects keep their structure; any other value is kept as its text.
+const __kept = (value) =>
+  Array.isArray(value) || Object.prototype.toString.call(value) === "[object Object]"
+    ? value : String(value);
 const client = {
   global: {
     set(name, value) {
-      const [n, v] = [String(name), String(value)];
+      const [n, v] = [String(name), __kept(value)];
       __globals[n] = v;
       __out.changes.push({ op: "set", name: n, value: v });
     },
@@ -213,6 +220,23 @@ const response = (() => {
 })();
 "#;
 
+/// Defines `request`, what was sent, from `__sent`, which the runner puts before it.
+const REQUEST: &str = r#"
+const request = {
+  iteration() { return __sent.iteration; },
+  templateValue(index) {
+    const value = __sent.templates[index];
+    return value === undefined ? null : value;
+  },
+  variables: {
+    get(name) {
+      const value = __sent.variables[String(name)];
+      return value === undefined ? null : value;
+    },
+  },
+};
+"#;
+
 /// Gives `line` to each subscriber still subscribed; whether any still is.
 const FEED: &str = r#"
 const __subscribers = [];
@@ -224,24 +248,30 @@ function __feed(line) {
 }
 "#;
 
-/// The prelude a handler runs after: `client` with `globals`, and `response` from `data`.
-fn setup(globals: &BTreeMap<String, String>, data: &ResponseData) -> String {
+/// What handlers run with besides the response: the globals, as `client.global` holds them
+/// before the first runs, and what was sent.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Scope {
+    pub globals: Variables,
+    pub sent: Sent,
+}
+
+/// The prelude a handler runs after: `client` and `request` with `scope`, and `response`
+/// from `data`.
+fn setup(scope: &Scope, data: &ResponseData) -> String {
     // JSON is valid JavaScript, so the data goes in as literals.
     format!(
-        "const __globals = {};\nconst __response = {};\n\
+        "const __globals = {};\nconst __sent = {};\nconst __response = {};\n\
          const __out = {{ changes: [], tests: [], logs: [] }};\nconst __terminated = [];\n\
-         {FEED}{CLIENT}{RESPONSE}",
-        json(globals),
+         {FEED}{CLIENT}{REQUEST}{RESPONSE}",
+        json(&scope.globals),
+        json(&scope.sent),
         json(data),
     )
 }
 
-/// Runs `script` for `response`, with `globals` as `client.global` holds them before it.
-pub fn run(
-    script: &str,
-    response: &ApiResponse,
-    globals: &BTreeMap<String, String>,
-) -> HandlerOutcome {
+/// Runs `script` for `response`, with `scope`.
+pub fn run(script: &str, response: &ApiResponse, scope: &Scope) -> HandlerOutcome {
     let data = ResponseData {
         status: response.status_code,
         headers: &response.headers,
@@ -254,7 +284,7 @@ pub fn run(
         "{script}\nfor (const line of __response.lines || []) if (!__feed(line)) break;\n\
          for (const fn of __terminated) fn();"
     );
-    match evaluate::<HandlerOutcome>(&setup(globals, &data), &script, |_| Ok(())) {
+    match evaluate::<HandlerOutcome>(&setup(scope, &data), &script, |_| Ok(())) {
         Ok((outcome, error)) => HandlerOutcome { error, ..outcome },
         Err(e) => stopped(format!("handler {e}")),
     }
@@ -308,13 +338,9 @@ pub struct LineWatch {
 }
 
 impl LineWatch {
-    /// Runs `scripts` for the start of `response` (its status and headers), with `globals`;
+    /// Runs `scripts` for the start of `response` (its status and headers), with `scope`;
     /// none if it doesn't stream, or no script subscribed, as then nothing ends it early.
-    pub fn start(
-        scripts: &[String],
-        response: &ApiResponse,
-        globals: &BTreeMap<String, String>,
-    ) -> Option<Self> {
+    pub fn start(scripts: &[String], response: &ApiResponse, scope: &Scope) -> Option<Self> {
         let kind = stream::kind(response.content_type())?;
         let data = ResponseData {
             status: response.status_code,
@@ -325,7 +351,7 @@ impl LineWatch {
         };
         let mut context = engine();
         context
-            .eval(Source::from_bytes(&setup(globals, &data)))
+            .eval(Source::from_bytes(&setup(scope, &data)))
             .ok()?;
         for script in scripts {
             // Each in its own scope, as each runs alone once the stream has ended.
@@ -375,7 +401,7 @@ pub fn run_all(
     handlers: &[Handler],
     read: &dyn Fn(&str) -> Result<String, String>,
     response: &ApiResponse,
-    globals: &BTreeMap<String, String>,
+    scope: &Scope,
 ) -> HandlerOutcome {
     let mut all = HandlerOutcome {
         changes: vec![],
@@ -383,7 +409,7 @@ pub fn run_all(
         logs: vec![],
         error: None,
     };
-    let mut now = globals.clone();
+    let mut now = scope.clone();
     for handler in handlers {
         let next = match handler {
             Handler::Script(script) => run(script, response, &now),
@@ -392,7 +418,7 @@ pub fn run_all(
                 Err(why) => stopped(format!("handler file {path:?}: {why}")),
             },
         };
-        apply(&mut now, &next.changes);
+        apply(&mut now.globals, &next.changes);
         all.changes.extend(next.changes);
         all.tests.extend(next.tests);
         all.logs.extend(next.logs);
@@ -513,8 +539,15 @@ mod tests {
         response(200, "application/json; charset=utf-8", body)
     }
 
-    fn none() -> BTreeMap<String, String> {
-        BTreeMap::new()
+    fn scope(globals: &Variables) -> Scope {
+        Scope {
+            globals: globals.clone(),
+            ..Scope::default()
+        }
+    }
+
+    fn none() -> Scope {
+        Scope::default()
     }
 
     fn events(body: &str) -> ApiResponse {
@@ -536,7 +569,7 @@ mod tests {
         let out = run(script, &events(": hi\n\ndata: 1\nstop\nlater\n"), &none());
         assert_eq!(out.error, None);
         assert_eq!(
-            after(&none(), &out)["seen"],
+            after(&none().globals, &out)["seen"],
             "after-call|: hi||data: 1|stop"
         );
     }
@@ -557,7 +590,7 @@ mod tests {
         let out = run(script, &ndjson, &none());
         assert_eq!(out.error, None);
         assert_eq!((out.tests.len(), out.failed()), (3, 1));
-        assert_eq!(after(&none(), &out)["text"], "not json");
+        assert_eq!(after(&none().globals, &out)["text"], "not json");
     }
 
     #[test]
@@ -565,7 +598,7 @@ mod tests {
         let script = "client.global.set('has', String(typeof response.body.onEachLine));";
         let plain = response(200, "text/plain", "a\nb");
         assert_eq!(
-            after(&none(), &run(script, &plain, &none()))["has"],
+            after(&none().globals, &run(script, &plain, &none()))["has"],
             "undefined"
         );
     }
@@ -607,7 +640,7 @@ mod tests {
     }
 
     /// `before` with `out`'s changes made.
-    fn after(before: &BTreeMap<String, String>, out: &HandlerOutcome) -> BTreeMap<String, String> {
+    fn after(before: &Variables, out: &HandlerOutcome) -> Variables {
         let mut globals = before.clone();
         apply(&mut globals, &out.changes);
         globals
@@ -637,8 +670,8 @@ mod tests {
         let out = run(script, &conversation(&["a", "b"]), &none());
         assert_eq!(out.error, None);
         assert_eq!(
-            after(&none(), &out),
-            BTreeMap::from([("seen".into(), "a|b|end".into())])
+            after(&none().globals, &out),
+            Variables::from([("seen".into(), "a|b|end".into())])
         );
     }
 
@@ -661,8 +694,8 @@ mod tests {
         assert_eq!(out.error, None);
         assert_eq!(out.failed(), 0);
         assert_eq!(
-            after(&none(), &out),
-            BTreeMap::from([("seen".into(), "{\"n\":1}|{\"last\":true}".into())])
+            after(&none().globals, &out),
+            Variables::from([("seen".into(), "{\"n\":1}|{\"last\":true}".into())])
         );
     }
 
@@ -705,8 +738,8 @@ mod tests {
         );
         assert_eq!(out.error, None);
         assert_eq!(
-            after(&none(), &out),
-            BTreeMap::from([
+            after(&none().globals, &out),
+            Variables::from([
                 ("token".into(), "t-1".into()),
                 ("id".into(), "2".into()),
                 ("header".into(), "abc".into()),
@@ -716,30 +749,79 @@ mod tests {
 
     #[test]
     fn globals_set_before_are_kept_read_and_cleared() {
-        let before = BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
+        let before = Variables::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
         let script = r#"
             client.global.set("c", client.global.get("a") + "!");
             client.global.clear("b");
             client.log(client.global.get("missing"), client.global.isEmpty());
         "#;
-        let out = run(script, &json("{}"), &before);
+        let out = run(script, &json("{}"), &scope(&before));
         assert_eq!(
             after(&before, &out),
-            BTreeMap::from([("a".into(), "1".into()), ("c".into(), "1!".into())])
+            Variables::from([("a".into(), "1".into()), ("c".into(), "1!".into())])
         );
         assert_eq!(out.logs, ["null false"]);
         let cleared = run(
             "client.global.clearAll(); client.log(client.global.isEmpty())",
             &json("{}"),
-            &before,
+            &scope(&before),
         );
         assert!(after(&before, &cleared).is_empty());
         assert_eq!(
-            after(&BTreeMap::from([("new".into(), "x".into())]), &cleared),
-            none(),
+            after(&Variables::from([("new".into(), "x".into())]), &cleared),
+            Variables::new(),
             "clearAll also clears what others set meanwhile"
         );
         assert_eq!(cleared.logs, ["true"]);
+    }
+
+    #[test]
+    fn lists_and_objects_keep_their_structure_and_other_values_are_text() {
+        let script = r#"
+            const ids = [1];
+            client.global.set("ids", ids);
+            ids.push(2);
+            client.global.set("body", response.body);
+            client.global.set("n", 5);
+            client.global.set("none", null);
+            client.global.set("when", new Date(0));
+            client.log(client.global.get("ids").length, client.global.get("before")[0].a);
+        "#;
+        let before = Variables::from([("before".into(), serde_json::json!([{"a": "b"}]))]);
+        let out = run(script, &json(r#"{"id":1}"#), &scope(&before));
+        let set = after(&Variables::new(), &out);
+        assert_eq!(set["ids"], serde_json::json!([1, 2]));
+        assert_eq!(set["body"], serde_json::json!({"id": 1}));
+        assert_eq!(set["n"], "5");
+        assert_eq!(set["none"], "null");
+        assert!(set["when"].as_str().unwrap().contains("1970"), "{set:?}");
+        assert_eq!(out.logs, ["2 b"]);
+    }
+
+    #[test]
+    fn a_handler_reads_which_send_of_a_list_it_answers() {
+        let script = r#"client.log(JSON.stringify([
+            request.iteration(), request.templateValue(0), request.templateValue(1),
+            request.templateValue(9), request.variables.get("k"), request.variables.get("x"),
+        ]))"#;
+        let sent = Sent {
+            iteration: Some(1),
+            templates: vec![Value::Null, "bob".into()],
+            variables: Variables::from([("k".into(), serde_json::json!([7, 8]))]),
+        };
+        let scope = Scope {
+            sent,
+            ..Scope::default()
+        };
+        let handlers = [
+            Handler::Script(script.into()),
+            Handler::Script(script.into()),
+        ];
+        let out = run_all(&handlers, &|_| Err(String::new()), &json("{}"), &scope);
+        let want = r#"[1,null,"bob",null,[7,8],null]"#;
+        assert_eq!(out.logs, [want, want]);
+        let none = run(script, &json("{}"), &none());
+        assert_eq!(none.logs, ["[null,null,null,null,null,null]"]);
     }
 
     #[test]
@@ -807,8 +889,8 @@ mod tests {
         let error = out.error.clone().unwrap();
         assert!(error.contains("TypeError"), "{error}");
         assert_eq!(
-            after(&none(), &out),
-            BTreeMap::from([("early".into(), "yes".into())])
+            after(&none().globals, &out),
+            Variables::from([("early".into(), "yes".into())])
         );
         assert_eq!(out.tests.len(), 1);
 
@@ -834,8 +916,8 @@ mod tests {
         };
         let out = run_all(&handlers, &read, &json("{}"), &none());
         assert_eq!(
-            after(&none(), &out),
-            BTreeMap::from([
+            after(&none().globals, &out),
+            Variables::from([
                 ("a".into(), "1".into()),
                 ("b".into(), "12".into()),
                 ("c".into(), "123".into())

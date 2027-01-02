@@ -352,6 +352,7 @@ mod tests {
         all.extend(config.as_object().unwrap().clone());
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             id: "dev".into(),
             name: "dev".into(),
             variables: vec![],

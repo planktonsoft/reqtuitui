@@ -680,6 +680,7 @@ paths:
             storage
                 .save_environment(&Environment {
                     client_certificate: None,
+                    structured: Default::default(),
                     id: "e".into(),
                     name: "old".into(),
                     variables: vec![EnvVariable {

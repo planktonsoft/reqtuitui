@@ -17,6 +17,7 @@ use crate::in_place::{self, InPlace};
 use crate::models::{ApiRequest, HttpMethod};
 use crate::request_paths;
 use crate::run::{self, Entry};
+use crate::value_lists::{self, Variables};
 
 /// The requests of the file at a path (as [`path_from`] gives it), or why it can't be read.
 pub type Files<'a> = dyn Fn(&str) -> Result<Vec<Entry>, String> + Sync + 'a;
@@ -295,11 +296,13 @@ fn sets(variables: &InPlace, name: &str) -> bool {
 /// `variables` with the names in their values filled in from `known` and from the
 /// variables before them; a name neither sets is left for the globals and the environment.
 fn filled(variables: &InPlace, known: &InPlace) -> InPlace {
-    let known = known.iter().cloned().collect();
-    let values = in_place::names(&known, variables, &BTreeMap::new());
+    let known = known
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_str().into()));
+    let values = in_place::names(&known.collect(), variables, &Variables::new(), None);
     variables
         .iter()
-        .map(|(name, _)| (name.clone(), values[name].clone()))
+        .map(|(name, _)| (name.clone(), value_lists::text(&values[name])))
         .collect()
 }
 
@@ -570,7 +573,11 @@ mod tests {
         ]);
         let steps = steps(&first(&library, "a.http"), &look_up(&library));
         let request = steps[0].request.clone().unwrap();
-        in_place::names(&BTreeMap::new(), &request.in_place, &BTreeMap::new())
+        let none = Variables::new();
+        in_place::names(&none, &request.in_place, &none, None)
+            .iter()
+            .map(|(name, value)| (name.clone(), value_lists::text(value)))
+            .collect()
     }
 
     #[test]

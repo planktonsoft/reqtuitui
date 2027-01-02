@@ -420,6 +420,7 @@ mod tests {
         let dir = TempDir::new();
         let env = |private: bool| Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             id: "dev".into(),
             name: "dev".into(),

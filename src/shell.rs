@@ -36,7 +36,7 @@ use crate::engine::HttpManager;
 use crate::engine::{Streamed, Tap};
 use crate::env_file::{self, EnvFiles};
 use crate::errors;
-use crate::handler::{self, HandlerOutcome};
+use crate::handler::{self, HandlerOutcome, Scope};
 use crate::history_store::{self, HistoryStore};
 use crate::input::{self, Effect, Io, Output, UserInput};
 use crate::key_events;
@@ -52,6 +52,7 @@ use crate::sign_in_flow::Asker;
 use crate::storage::{StorageError, StorageManager};
 use crate::stream;
 use crate::ui;
+use crate::value_lists::Variables;
 use crate::workspace::{self, LoadError, Snapshot};
 use crate::workspace_dir::{self, SaveError, Workspace, WorkspaceIoError};
 
@@ -310,6 +311,7 @@ fn all_private(envs: Vec<Environment>) -> Vec<Environment> {
 fn local_dev() -> Environment {
     Environment {
         client_certificate: None,
+        structured: Default::default(),
         auth: Default::default(),
         accept_invalid_certs: false,
         id: "Local Dev".into(),
@@ -437,18 +439,19 @@ fn write_file(path: &Path, bytes: &[u8], replace: bool) -> Result<Output, String
 fn worker_message(app: &App<'_>, io: Io) -> WorkMessage {
     match io {
         Io::SendRequest(req, env) => {
-            WorkMessage::RunRequest(req, env, app.cookie_jar.clone(), app.globals.clone())
+            let scope = input::handler_scope(app, &req.id);
+            WorkMessage::RunRequest(req, env, app.cookie_jar.clone(), scope)
         }
         Io::RunHandlers {
             id,
             handlers,
             response,
-            globals,
+            scope,
         } => WorkMessage::RunHandlers {
             id,
             handlers,
             response,
-            globals,
+            scope,
         },
         Io::RunPreRequest {
             pending,
@@ -942,8 +945,8 @@ pub async fn run_worker<F, O>(
     let (mut sockets, mut streams) = (Sockets::default(), Streams::default());
     while let Some(message) = requests.recv().await {
         let ui_gone = match message {
-            WorkMessage::RunRequest(req, env, jar, globals) => {
-                let tap = streams.tap(&results, &req, globals);
+            WorkMessage::RunRequest(req, env, jar, scope) => {
+                let tap = streams.tap(&results, &req, scope);
                 run_request(&results, execute.clone(), *req, env, jar, tap).await
             }
             WorkMessage::StopStream { id, serial } => {
@@ -1022,10 +1025,10 @@ fn spawn_scripts(results: &mpsc::Sender<UiMessage>, message: WorkMessage) {
             id,
             handlers,
             response,
-            globals,
+            scope,
         } => {
             tokio::spawn(async move {
-                let outcome = run_handlers(handlers, *response, globals).await;
+                let outcome = run_handlers(handlers, *response, scope).await;
                 results.send(UiMessage::HandlersRan(id, outcome)).await.ok();
             });
         }
@@ -1053,14 +1056,9 @@ struct Streams {
 
 impl Streams {
     /// The tap for a new send of `req`: a stream it answers with is read until it ends,
-    /// you stop it, or its handlers, watching from `globals`, are done with it; its news
+    /// you stop it, or its handlers, watching with `scope`, are done with it; its news
     /// goes to the UI as it comes.
-    fn tap(
-        &mut self,
-        results: &mpsc::Sender<UiMessage>,
-        req: &ApiRequest,
-        globals: std::collections::BTreeMap<String, String>,
-    ) -> Tap {
+    fn tap(&mut self, results: &mpsc::Sender<UiMessage>, req: &ApiRequest, scope: Scope) -> Tap {
         self.sent += 1;
         let serial = self.sent;
         let (stop, stopped) = mpsc::unbounded_channel();
@@ -1073,7 +1071,7 @@ impl Streams {
             let mut feed = None;
             while let Some(streamed) = heard.recv().await {
                 let feed =
-                    feed.get_or_insert_with(|| watching(&handlers, globals.clone(), stop.clone()));
+                    feed.get_or_insert_with(|| watching(&handlers, scope.clone(), stop.clone()));
                 // Err: the handlers are done watching, which the reading hears of.
                 feed.send(Streamed::clone(&streamed)).ok();
                 let news = UiMessage::Live {
@@ -1181,7 +1179,7 @@ impl Seen {
 async fn read_then_run(
     mut pending: Pending,
     seen: prerequest::Seen,
-    globals: std::collections::BTreeMap<String, String>,
+    globals: Variables,
 ) -> (Pending, Result<prerequest::Outcome, String>) {
     let request = match inline_body_files(&pending.request) {
         Ok(request) => request,
@@ -1241,13 +1239,14 @@ pub fn inline_body_files(request: &ApiRequest) -> Result<ApiRequest, String> {
     Ok(request)
 }
 
-/// What `request`'s pre-request scripts did, run on a blocking thread as the engine is
+/// What `request`'s pre-request scripts did before its send `at` (from 0), run on a blocking thread as the engine is
 /// synchronous; nothing when it has none. They see `globals`, and the request filled in as
 /// far as `globals`, earlier responses (`response_of`) and `env` go. Past
 /// [`HANDLER_SECONDS`] they are reported as timed out, which stops the request.
 pub async fn run_pre_request(
     request: &ApiRequest,
-    globals: &std::collections::BTreeMap<String, String>,
+    at: usize,
+    globals: &Variables,
     response_of: &(dyn Fn(&str) -> Result<ApiResponse, String> + Sync),
     env: Option<&Environment>,
 ) -> prerequest::Outcome {
@@ -1255,9 +1254,9 @@ pub async fn run_pre_request(
         return prerequest::Outcome::none();
     }
     // `tryGetSubstituted` sees what the send fills ahead of the environment.
-    let names = crate::in_place::names(globals, &request.in_place, &Default::default());
-    let substitute = |text: &str| prerequest::substitute(text, &names, response_of, env);
-    let seen = prerequest::seen(request, &substitute, env);
+    let names = crate::in_place::names(globals, &request.in_place, &Default::default(), env);
+    let substitute = |text: &str| prerequest::substitute(text, &names, at, response_of, env);
+    let seen = prerequest::seen(request, &substitute, env, at);
     run_scripts(request.pre_request.clone(), seen, globals.clone()).await
 }
 
@@ -1266,7 +1265,7 @@ pub async fn run_pre_request(
 pub async fn run_scripts(
     scripts: Vec<crate::models::Handler>,
     seen: prerequest::Seen,
-    globals: std::collections::BTreeMap<String, String>,
+    globals: Variables,
 ) -> prerequest::Outcome {
     let work = tokio::task::spawn_blocking(move || {
         prerequest::run_all(&scripts, &read_script_file, &seen, &globals)
@@ -1290,10 +1289,10 @@ const HANDLER_SECONDS: u64 = 10;
 pub async fn run_handlers(
     handlers: Vec<crate::models::Handler>,
     response: ApiResponse,
-    globals: std::collections::BTreeMap<String, String>,
+    scope: Scope,
 ) -> HandlerOutcome {
     let work = tokio::task::spawn_blocking(move || {
-        handler::run_all(&handlers, &read_script_file, &response, &globals)
+        handler::run_all(&handlers, &read_script_file, &response, &scope)
     });
     match tokio::time::timeout(Duration::from_secs(HANDLER_SECONDS), work).await {
         Ok(Ok(outcome)) => outcome,
@@ -1302,28 +1301,24 @@ pub async fn run_handlers(
     }
 }
 
-/// A tap that reads a stream for at most `limit` and ends it once `handlers`, run from
-/// `globals` as they will be once it has ended, are done with it: every one that
+/// A tap that reads a stream for at most `limit` and ends it once `handlers`, run with
+/// `scope` as they will be once it has ended, are done with it: every one that
 /// subscribed with `onEachLine` has unsubscribed.
-pub fn watched(
-    handlers: &[crate::models::Handler],
-    globals: std::collections::BTreeMap<String, String>,
-    limit: Option<Duration>,
-) -> Tap {
+pub fn watched(handlers: &[crate::models::Handler], scope: Scope, limit: Option<Duration>) -> Tap {
     let (stop, stopped) = mpsc::unbounded_channel();
     Tap {
         limit,
-        news: Some(watching(handlers, globals, stop)),
+        news: Some(watching(handlers, scope, stop)),
         stop: Some(stopped),
     }
 }
 
-/// Where to send a stream's news for `handlers`, run from `globals`, to watch it: once
+/// Where to send a stream's news for `handlers`, run with `scope`, to watch it: once
 /// they are done with it they send on `stop`. They watch on a thread of their own, as the
 /// engine is synchronous; what they do there is thrown away.
 fn watching(
     handlers: &[crate::models::Handler],
-    globals: std::collections::BTreeMap<String, String>,
+    scope: Scope,
     stop: mpsc::UnboundedSender<stream::Ending>,
 ) -> mpsc::UnboundedSender<Streamed> {
     // A file that can't be read watches nothing here; running the handlers afterwards
@@ -1335,21 +1330,21 @@ fn watching(
         })
         .collect();
     let (news, heard) = mpsc::unbounded_channel();
-    tokio::task::spawn_blocking(move || watch(&scripts, &globals, heard, &stop));
+    tokio::task::spawn_blocking(move || watch(&scripts, &scope, heard, &stop));
     news
 }
 
 /// Feeds what `heard` hears to `scripts`, sending on `stop` once they are done with it.
 fn watch(
     scripts: &[String],
-    globals: &std::collections::BTreeMap<String, String>,
+    scope: &Scope,
     mut heard: mpsc::UnboundedReceiver<Streamed>,
     stop: &mpsc::UnboundedSender<stream::Ending>,
 ) {
     let Some(Streamed::Began(head)) = heard.blocking_recv() else {
         return;
     };
-    let Some(mut watch) = handler::LineWatch::start(scripts, &head, globals) else {
+    let Some(mut watch) = handler::LineWatch::start(scripts, &head, scope) else {
         return;
     };
     while let Some(Streamed::Line(line)) = heard.blocking_recv() {
@@ -1751,6 +1746,7 @@ mod tests {
     fn old_environment(name: &str, accept_invalid_certs: bool) -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             id: format!("uuid-{name}"),
             name: name.into(),
@@ -2170,13 +2166,16 @@ mod tests {
             id: "s1".into(),
             handlers: vec![crate::models::Handler::Script("1".into())],
             response: Box::new(response("s1")),
-            globals: BTreeMap::from([("a".into(), "1".into())]),
+            scope: Scope {
+                globals: BTreeMap::from([("a".into(), "1".into())]),
+                ..Scope::default()
+            },
         };
         assert_eq!(shell.perform(&app, run).await.unwrap(), Ok(Output::Nothing));
-        let Ok(WorkMessage::RunHandlers { id, globals, .. }) = requests.try_recv() else {
+        let Ok(WorkMessage::RunHandlers { id, scope, .. }) = requests.try_recv() else {
             panic!("handlers not sent");
         };
-        assert_eq!((id.as_str(), globals.len()), ("s1", 1));
+        assert_eq!((id.as_str(), scope.globals.len()), ("s1", 1));
     }
 
     thread_local! {
@@ -2211,6 +2210,7 @@ mod tests {
         request.headers = [("X-Id".into(), "{{id}}".into())].into();
         let env = crate::models::Environment {
             client_certificate: None,
+            structured: Default::default(),
             accept_invalid_certs: true,
             auth: Default::default(),
             id: "e".into(),
@@ -2885,8 +2885,8 @@ mod tests {
         let (results, _ui) = mpsc::channel(8);
         let mut streams = Streams::default();
         let request = sample_request("s");
-        let _first = streams.tap(&results, &request, BTreeMap::new());
-        let mut second = streams.tap(&results, &request, BTreeMap::new());
+        let _first = streams.tap(&results, &request, Scope::default());
+        let mut second = streams.tap(&results, &request, Scope::default());
         let mut stop = second.stop.take().unwrap();
         streams.stop("s", 1);
         assert!(stop.try_recv().is_err(), "the first send's stop");
@@ -3102,6 +3102,7 @@ mod tests {
         });
         let env = Environment {
             client_certificate: None,
+            structured: Default::default(),
             id: "dev".into(),
             name: "dev".into(),
             variables: vec![],
@@ -3152,7 +3153,7 @@ mod tests {
                     "client.global.set('body', response.body)".into(),
                 )],
                 response: Box::new(response("a")),
-                globals: BTreeMap::new(),
+                scope: Scope::default(),
             })
             .await
             .unwrap();
@@ -3180,11 +3181,14 @@ mod tests {
         request.pre_request = vec![crate::models::Handler::Script(
             "request.variables.set('v', request.url.getRaw())".into(),
         )];
-        let seen = prerequest::seen(&request, &|t| t.to_string(), None);
+        let seen = prerequest::seen(&request, &|t| t.to_string(), None, 0);
         let pending = crate::app::Pending {
-            request: Box::new(request),
+            request: Box::new(request.clone()),
             env: None,
             purpose: crate::app::Purpose::Send,
+            at: 0,
+            in_block: false,
+            written: Box::new(request),
         };
         to_worker
             .send(WorkMessage::PreRequest {
@@ -3212,12 +3216,15 @@ mod tests {
             let mut request = sample_request("a");
             request.body.content = Some(format!("a\n{body}\nz"));
             crate::app::Pending {
-                request: Box::new(request),
+                request: Box::new(request.clone()),
                 env: None,
                 purpose: crate::app::Purpose::Send,
+                at: 0,
+                in_block: false,
+                written: Box::new(request),
             }
         };
-        let seen = || prerequest::seen(&sample_request("a"), &|t| t.to_string(), None);
+        let seen = || prerequest::seen(&sample_request("a"), &|t| t.to_string(), None, 0);
         let (read, outcome) =
             read_then_run(pending(format!("<@ {path}")), seen(), BTreeMap::new()).await;
         assert_eq!(
@@ -3243,11 +3250,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_without_pre_request_scripts_runs_none() {
-        let seen = prerequest::seen(&sample_request("a"), &|t| t.to_string(), None);
+        let seen = prerequest::seen(&sample_request("a"), &|t| t.to_string(), None, 0);
         let none = run_scripts(vec![], seen, BTreeMap::new()).await;
         assert_eq!(none, prerequest::Outcome::none());
         let ran = run_pre_request(
             &sample_request("a"),
+            0,
             &BTreeMap::new(),
             &|_| Err(String::new()),
             None,
@@ -3264,8 +3272,8 @@ mod tests {
         request.pre_request = vec![crate::models::Handler::Script(
             "request.variables.set('seen', request.url.tryGetSubstituted())".into(),
         )];
-        let globals = BTreeMap::from([("who".to_string(), "global".to_string())]);
-        let ran = run_pre_request(&request, &globals, &|_| Err(String::new()), None).await;
+        let globals = BTreeMap::from([("who".to_string(), "global".into())]);
+        let ran = run_pre_request(&request, 0, &globals, &|_| Err(String::new()), None).await;
         assert_eq!(ran.variables["seen"], "http://file/global");
     }
 

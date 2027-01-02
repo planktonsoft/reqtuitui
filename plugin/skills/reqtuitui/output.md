@@ -31,6 +31,7 @@ One object per request sent, one per line, in the order sent. The requests sent 
 - `request` is the method and URL as written, `{{variables}}` unfilled, so it is safe to quote.
 - A request that wasn't answered has its `error` (why) and none of the fields from `request` on.
 - `body` is the body as text; parse it yourself when it is JSON.
+- A request sent once for each value of a list prints one object per send, each with `iteration` (from 0) and `iterations` (how many); no other request has them.
 - `saved_to` is the file a `>>` line saved the body to (it may be a new `-N` name), else `null`.
 - `directive_notes` has a note for each `# @` line above the request that reqtuitui doesn't act on (`directive not used: # @what`); the request was still sent. The text output prints each as `    note directive not used: ...`.
 - `graphql_errors` has the `message` of each entry in a `GRAPHQL` request's `errors` array (an entry without one is given as JSON); it is empty for any other request. The request still passes: decide yourself, or let a handler test fail it. The text output prints `    note GraphQL errors: <first message>` with `(and N more)`.

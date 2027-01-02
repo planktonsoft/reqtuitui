@@ -1989,6 +1989,7 @@ mod tests {
     fn environment(name: &str, accept_invalid_certs: bool) -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             id: format!("e-{name}"),
             name: name.to_string(),

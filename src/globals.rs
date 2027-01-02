@@ -4,7 +4,9 @@
 //! restarts; the popup lists them by name, and deletes one, or all, on request. `run`,
 //! `send` and `mcp` never see these: each run starts with none, as ijhttp's does.
 
-use std::collections::BTreeMap;
+use serde_json::Value;
+
+use crate::value_lists::Variables;
 
 /// The globals popup while it is open: the row with the cursor. The rows are the globals'
 /// names in order, so the popup keeps no copy of them.
@@ -14,11 +16,19 @@ pub struct GlobalsView {
 }
 
 /// The popup's rows: each global as `name = value`, by name.
-pub fn rows(globals: &BTreeMap<String, String>) -> Vec<String> {
+pub fn rows(globals: &Variables) -> Vec<String> {
     globals
         .iter()
-        .map(|(name, value)| format!("{name} = {value}"))
+        .map(|(name, value)| format!("{name} = {}", one_line(value)))
         .collect()
+}
+
+/// `value` on one line: text as it is, a list or object as compact JSON.
+fn one_line(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// `view` with the cursor moved by `rows`, staying on the `len` rows there are.
@@ -32,10 +42,7 @@ pub fn moved(view: GlobalsView, rows: isize, len: usize) -> GlobalsView {
 /// Removes the global on `view`'s row, giving its name, and the view with the cursor on
 /// the row that takes its place (the last row, once the last one goes). Nothing goes when
 /// there is no such row.
-pub fn delete(
-    globals: &mut BTreeMap<String, String>,
-    view: GlobalsView,
-) -> (Option<String>, GlobalsView) {
+pub fn delete(globals: &mut Variables, view: GlobalsView) -> (Option<String>, GlobalsView) {
     let name = globals.keys().nth(view.selected).cloned();
     if let Some(name) = &name {
         globals.remove(name);
@@ -57,18 +64,20 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn globals(names: &[&str]) -> BTreeMap<String, String> {
+    fn globals(names: &[&str]) -> Variables {
         names
             .iter()
-            .map(|n| (n.to_string(), format!("{n}-value")))
+            .map(|n| (n.to_string(), format!("{n}-value").into()))
             .collect()
     }
 
     #[test]
     fn rows_list_each_global_by_name() {
-        let set = BTreeMap::from([("token".into(), "t-1".into()), ("a".into(), "".into())]);
+        let set = Variables::from([("token".into(), "t-1".into()), ("a".into(), "".into())]);
         assert_eq!(rows(&set), ["a = ", "token = t-1"]);
-        assert!(rows(&BTreeMap::new()).is_empty());
+        let list = Variables::from([("ids".into(), serde_json::json!([1, {"a": "b"}]))]);
+        assert_eq!(rows(&list), ["ids = [1,{\"a\":\"b\"}]"]);
+        assert!(rows(&Variables::new()).is_empty());
     }
 
     #[test]
@@ -89,7 +98,7 @@ mod tests {
         let (gone, view) = delete(&mut set, GlobalsView { selected: 0 });
         assert_eq!((gone.as_deref(), view.selected), (Some("a"), 0));
         assert_eq!(set, globals(&["b"]));
-        let mut none = BTreeMap::new();
+        let mut none = Variables::new();
         assert_eq!(delete(&mut none, GlobalsView::default()).0, None);
     }
 
@@ -106,8 +115,8 @@ mod tests {
             names in prop::collection::btree_set("[a-z]{1,4}", 0..8),
             selected in 0usize..10,
         ) {
-            let before: BTreeMap<String, String> =
-                names.iter().map(|n| (n.clone(), n.clone())).collect();
+            let before: Variables =
+                names.iter().map(|n| (n.clone(), n.as_str().into())).collect();
             let mut after = before.clone();
             let (gone, view) = delete(&mut after, GlobalsView { selected });
             let expected = before.keys().nth(selected).cloned();

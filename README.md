@@ -199,6 +199,8 @@ Both map an environment's name to its variables. A variable in both files takes 
 { "dev": { "token": "your-token" } }
 ```
 
+An array or an object is a variable too (`{{$.users..name}}`, `{{boss.name}}`; see [Sending a request for each value of a list](#sending-a-request-for-each-value-of-a-list)); edit it in the file, as the app's environment list shows only plain values.
+
 Saving changes only the values you edited; keys reqtuitui doesn't use, such as `$shared`, stay. Turning certificate checks off (`c`) writes JetBrains' `"SSLConfiguration": { "verifyHostCertificate": false }`.
 
 #### Client certificates
@@ -537,7 +539,7 @@ POST {{host}}/login
 %}
 ```
 
-- `client.global.set(name, value)` keeps a value (in the app, [after a restart too](#keeping-globals)), and `{{name}}` then fills it into any request, ahead of the environment's variable of that name, but behind an [in-place variable](#in-place-variables). Also `get`, `isEmpty`, `clear`, `clearAll`.
+- `client.global.set(name, value)` keeps a value (in the app, [after a restart too](#keeping-globals)), and `{{name}}` then fills it into any request, ahead of the environment's variable of that name, but behind an [in-place variable](#in-place-variables). An array or an object [keeps its structure](#sending-a-request-for-each-value-of-a-list); any other value is kept as text. A value you change after `get` is kept only once you `set` it again. Also `get`, `isEmpty`, `clear`, `clearAll`.
 - `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. Each test shows ✅ or ❌ in the response pane, under the time line, and the status line sums them up.
 - `client.log(...)` lines show in the response pane too.
 - `response.status`, `response.body` (parsed when the response is JSON, else text), `response.headers.valueOf(name)` / `valuesOf(name)`, and `response.contentType.mimeType` / `charset`.
@@ -560,7 +562,7 @@ X-Timestamp: {{ts}}
 X-Signature: {{sig}}
 ```
 
-- `request.variables.set(name, value)` fills `{{name}}` in this request only, ahead of an in-place variable, a global or the environment's variable of that name. Also `get`.
+- `request.variables.set(name, value)` fills `{{name}}` in this request only, ahead of an in-place variable, a global or the environment's variable of that name. An array or an object keeps its structure, as above. Also `get`.
 - `request.environment.get(name)` reads the active environment; `client.global`, `client.assert` and `client.log` work as in handlers (`client.test` is for handlers only).
 - The request reads as written and as filled in so far: `request.method`, `request.url.getRaw()` / `tryGetSubstituted()`, `request.headers.all()` / `findByName(name)` (each with `name`, `getRawValue()`, `tryGetSubstitutedValue()`), and `request.body.getRaw()` / `tryGetSubstituted()` (`null` without a body). "Filled in so far" means globals, request variables and the environment, but not the script's own variables or dynamic variables.
 - `crypto.md5()`, `sha1()`, `sha256()`, `sha384()`, `sha512()`, and the same under `crypto.hmac` with `.withTextSecret(s)`, `.withHexSecret(s)` or `.withBase64Secret(s)`; add data with `updateWithText`, `updateWithHex` or `updateWithBase64`, then `digest().toHex()` or `.toBase64()` (`.toBase64(true)` for URL-safe).
@@ -619,6 +621,35 @@ Authorization: Bearer {{login.response.body.$.token}}
 - A name or file that can't be found fails that line, saying where it looked; the other requests are still sent, and `run` exits 1.
 - A block may hold several `run` lines, and all of them are sent. JetBrains' `ijhttp` sends only the first and drops the rest without a word, so give each its own `###` block in files meant for both. Anything else in the block (a request, a script, a handler), which `ijhttp` ignores too, is an error here.
 - The curl copies, `export` and `load` refuse a `run` block: name the request itself.
+
+### Sending a request for each value of a list
+
+A variable can hold a list, and a request that uses one goes out once per value, as in JetBrains HTTP Client:
+
+```http
+### create user
+< {%
+  request.variables.set("users", [
+    {"name": "ada", "role": "admin"},
+    {"name": "bob", "role": "viewer"}
+  ]);
+%}
+POST https://{{host}}/users
+Content-Type: application/json
+
+{"name": "{{$.users..name}}", "role": "{{$.users..role}}"}
+
+> {%
+  client.test("created " + request.templateValue(1), () => client.assert(response.status === 201));
+%}
+```
+
+- A list comes from `request.variables.set`, `client.global.set` (also in a handler, so one request can find the ids the next one uses), or an array in the [environment files](#environments-on-disk). Arrays and objects keep their structure; any other value is kept as text.
+- `{{ids}}` is the next value of a list. `{{users[0].name}}` and `{{boss.name}}` read one value, the same in every send. `{{$.users..name}}` is a JSONPath over all the variables: one that can match more than once (`..`, `*`, a slice or a filter) is a list, even when it matches once.
+- Lists used together go out in pairs, first with first. If they differ in length, one is empty or a path matches nothing, the request isn't sent at all and the reason names each list: `{{$.a}} has 2 values, {{$.b}} has 3 values`. (JetBrains' `ijhttp` sends the `{{$.a}}` as text there.)
+- Pre-request scripts run before each send, and `request.iteration()` says which it is, from 0. Handlers can read it too, with `request.templateValue(i)`, the value the `i`-th `{{...}}` took from its list (counted from 0 over the URL, the headers by name, then the body; `null` when it names no list), and `request.variables.get(name)`. A failed test or send doesn't stop the rest.
+- In the app, `F5` sends them one after the other: the Response pane shows the last answer, the status line says how many passed (`✅ 'create user': 2 of 2 passed`), and each answer is in the [history](#request-history). `run` and `send` print each as `create user (1 of 2)`; `send --json` and `mcp` add `iteration` and `iterations`.
+- [`load`](#smoke-load-in-ci) takes the values in turn, starting again after the last, so the rate stays the one you asked for. `Y` and `export oha` write the request for the first value and say so.
 
 ### Dynamic variables
 
@@ -733,7 +764,7 @@ With `--json`, every request sent prints one JSON object on its own line, as it 
  "body":"{\"id\":7}","cookie_notes":[],"logs":[],"saved_to":null}
 ```
 
-(shown wrapped). `saved_to` is where a `>>` line saved the body, else `null`. `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
+(shown wrapped). `saved_to` is where a `>>` line saved the body, else `null`. `asked` is false for a request sent only for its response; a request that wasn't answered has its `error` and no response fields. A later version only adds fields; a request sent [for each value of a list](#sending-a-request-for-each-value-of-a-list) prints one object per send, with `iteration` (from 0) and `iterations`. Results go to stdout and errors to stderr; `send` exits 0 when every request sent passed, 1 when one failed or a test did, and 2 when nothing could be sent (no such file, request or environment). Environments, globals and cookies work as in [`reqtuitui run`](#running-requests-in-ci); a value a handler sets with `client.global.set` is only there if the request that sets it is sent too, so name that one, or send the whole file.
 
 ### Listing requests and environments
 
@@ -753,7 +784,7 @@ environments in http
   prod: host
 ```
 
-Each request shows its name (what goes after `#` in `send`, `export` and `load`), method and URL as written, the requests it `reads` a response from, and the variables it `needs` an environment to set: every `{{name}}` in its URL, headers and body except request variables, built-ins like `{{$uuid}}`, and globals an inline handler in the same file sets with `client.global.set("name", ...)`. Environments show their variables' names, marked `(private)` when they come from `http-client.private.env.json`; values are never shown.
+Each request shows its name (what goes after `#` in `send`, `export` and `load`), method and URL as written, the requests it `reads` a response from, and the variables it `needs` an environment to set: every `{{name}}` (for `{{$.users..name}}`, `users`) in its URL, headers and body except request variables, built-ins like `{{$uuid}}`, and globals an inline handler in the same file sets with `client.global.set("name", ...)`. Environments show their variables' names, marked `(private)` when they come from `http-client.private.env.json`; values are never shown.
 
 With `--json`, the list is one object: `{"version":1,"files":[{"file":…,"requests":[{"name":…,"method":…,"url":…,"reads":[…],"needs":[…]}]}],"environments":[{"folder":…,"environments":[{"name":…,"variables":[{"name":…,"private":true}]}]}]}`. A request or env file that can't be read is listed with an `error` in its place. A later version only adds fields. `list` exits 0 when everything was read, 1 when a request or env file couldn't be, and 2 when a path doesn't exist.
 

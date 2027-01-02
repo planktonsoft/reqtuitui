@@ -761,6 +761,7 @@ fn server_url(server: &Value) -> String {
 fn environment(name: &str, base_url: &str, auth: Vec<EnvVariable>) -> Environment {
     Environment {
         client_certificate: None,
+        structured: Default::default(),
         id: name.to_string(),
         name: name.to_string(),
         variables: std::iter::once(variable("baseUrl", base_url, false))

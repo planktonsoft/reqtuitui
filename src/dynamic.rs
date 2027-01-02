@@ -770,6 +770,7 @@ mod tests {
 
         let env = Environment {
             client_certificate: None,
+            structured: Default::default(),
             id: "e".into(),
             name: "e".into(),
             variables: vec![crate::models::EnvVariable {

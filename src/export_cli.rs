@@ -25,6 +25,7 @@ use crate::run::{self, Entry, RequestRun};
 use crate::run_cli::{self, EnvFiles, File, Refill, State};
 use crate::send::{self, Options};
 use crate::shell::{self, Execution};
+use crate::value_lists::Turn;
 
 /// Exit status when nothing could be exported: bad arguments, an unreadable file, no such
 /// request, an unknown environment or variable. 1 means a request it reads from failed.
@@ -98,7 +99,7 @@ pub(crate) async fn start(
     let Some((ready, jar)) = ready(&plan, execute, err).await? else {
         return Ok(1);
     };
-    let ready = filled(ready).await;
+    let ready = filled(ready, err).await;
     // oha sends one request over and over, so the command carries one value of each, and
     // the pre-request scripts run once.
     let (filled, env) = ready
@@ -135,9 +136,22 @@ fn on_the_wire(
     crate::export::over_http(curl_export::filled(ready, env, jar, unix_now()))
 }
 
-/// The request `refill` fills in, or why there is none.
-async fn filled(refill: Result<Refill, String>) -> Result<ApiRequest, String> {
-    refill?.ready().await
+/// The request `refill` fills in, or why there is none. One that goes over a list takes its
+/// first value, which `err` is told.
+async fn filled(
+    refill: Result<Refill, String>,
+    err: &mut impl Write,
+) -> Result<ApiRequest, String> {
+    let (ready, sends) = refill?.ready(0).await?;
+    if let Some(of) = sends {
+        let turn = Turn { at: 0, of };
+        writeln!(
+            err,
+            "reqtuitui export: the command sends value {turn} of its list"
+        )
+        .map_err(|e| format!("write which value the command sends: {e}"))?;
+    }
+    Ok(ready)
 }
 
 /// What exporting a request takes: its file's name and requests, the requests it reads
@@ -390,6 +404,20 @@ GET http://h/x/{{broken.response.body.$.token}}
         assert_eq!(
             done.out,
             "oha -m GET -r 10 'https://h/q?v=a%3Db%26c+d&w=a%2Bb'\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_gives_the_command_its_first_value_and_a_note() {
+        let dir = TempDir::new();
+        let file = dir.put("l.http", "### each\nGET http://h/{{$.ids}}\n");
+        dir.put("http-client.env.json", r#"{"ci": {"ids": [7, 8, 9]}}"#);
+        let done = export(&options(file, "each", Some("ci")), false).await;
+        assert_eq!(done.code, Ok(0), "{}", done.err);
+        assert_eq!(done.out, "oha -m GET -r 10 http://h/7\n");
+        assert_eq!(
+            done.err,
+            "reqtuitui export: the command sends value 1 of 3 of its list\n"
         );
     }
 

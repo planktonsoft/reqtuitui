@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- One request sent for each value of a list (#200), as JetBrains HTTP Client does: `request.variables.set("users", [...])`, `client.global.set` or an array in an environment file holds the list, and `{{$.users..name}}` or `{{ids}}` takes its values in turn. In the app `F5` sends them one after the other, the Response pane shows the last answer and the status line says how many passed; `run`, `send` and `mcp` report each as `create user (1 of 2)`. Lists used together pair up by position, and if their lengths differ, one is empty or a path matches nothing, the request is refused before anything is sent, where `ijhttp` sends the `{{...}}` as text. `load` takes the values in turn; `Y` and `export oha` take the first and say so.
+- `{{boss.name}}`, `{{users[0].name}}` and `{{$.boss.name}}` read one value out of an object or a list (#200), from scripts, handlers and the environment files.
+- `request.iteration()` in pre-request scripts and handlers, and `request.templateValue(i)` and `request.variables.get(name)` in handlers (#200).
+
+### Changed
+- `client.global.set` and `request.variables.set` keep an array or an object as it is (#200). They used to turn it into text, such as `[object Object]`.
+
 ## [0.13.0] - 2026-12-27
 
 ### Added

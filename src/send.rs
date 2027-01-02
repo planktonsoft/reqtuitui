@@ -295,7 +295,7 @@ pub fn text(run: &RequestRun, asked: bool) -> Vec<String> {
     match (&run.outcome, asked) {
         (Outcome::Answered(answer), true) => {
             let head = [
-                format!("{} {}: {}", mark(run), run.name, answer.target),
+                format!("{} {}: {}", mark(run), run.title(), answer.target),
                 format!("{} ({} ms)", answer.status, answer.duration_ms),
             ];
             let headers = answer.headers.iter().map(|(n, v)| format!("{n}: {v}"));
@@ -347,6 +347,12 @@ pub fn json(run: &RequestRun, asked: bool) -> String {
             "message": t.message,
         })).collect::<Vec<Value>>(),
     });
+    // Version 1 adds these two, only for a request sent once per value of a list: which send
+    // this is, from 0 as in `request.iteration()`, and how many there are.
+    if let Some(turn) = run.turn {
+        object["iteration"] = json!(turn.at);
+        object["iterations"] = json!(turn.of);
+    }
     if let Outcome::Answered(answer) = &run.outcome {
         let response = json!({
             "request": answer.target,
@@ -528,6 +534,7 @@ NOPE
         RequestRun {
             file: "a.http".into(),
             name: "login".into(),
+            turn: None,
             outcome: Outcome::Answered(Box::new(Answer {
                 saved: None,
                 messages: None,
@@ -687,6 +694,7 @@ content-type: application/json
         let run = RequestRun {
             file: "a.http".into(),
             name: "down".into(),
+            turn: None,
             outcome: Outcome::Failed("send GET: refused".into()),
         };
         let value: Value = serde_json::from_str(&json(&run, false)).unwrap();
@@ -754,5 +762,23 @@ content-type: application/json
         assert_eq!(sent("run ./b.http"), ["a.http#0"]);
         assert_eq!(sent("run #me\nrun #login"), ["b.http#0", "a.http#0"]);
         assert_eq!(sent("run #nope"), ["a.http#0"]);
+    }
+    #[test]
+    fn a_send_of_a_list_says_which_it_is() {
+        let run = RequestRun {
+            turn: Some(crate::value_lists::Turn { at: 1, of: 3 }),
+            ..answered(vec![])
+        };
+        let value: Value = serde_json::from_str(&json(&run, true)).unwrap();
+        assert_eq!(
+            (&value["iteration"], &value["iterations"]),
+            (&json!(1), &json!(3))
+        );
+        assert_eq!(
+            value["name"],
+            run.name.as_str(),
+            "the name stays the request's own"
+        );
+        assert!(text(&run, true)[0].contains(&format!("{} (2 of 3): ", run.name)));
     }
 }

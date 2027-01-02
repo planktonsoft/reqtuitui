@@ -1,5 +1,6 @@
 use crate::cookies::{CookieJar, StoredCookie};
 use crate::models::{ApiRequest, Collection, Environment};
+use crate::value_lists::Variables;
 use serde::{Deserialize, Serialize};
 use sled::{Db, IVec, Tree};
 use std::{
@@ -55,13 +56,16 @@ struct CookieJarRecord {
 }
 
 const GLOBALS_KEY: &str = "globals";
-const GLOBALS_VERSION: u32 = 1;
+/// The format that holds lists and objects; version 1 held only text, and reads the same.
+const GLOBALS_VERSION: u32 = 2;
+/// Written while every global is text, so an older reqtuitui still reads it.
+const TEXT_GLOBALS_VERSION: u32 = 1;
 
 /// The saved form of the app's globals. `version` lets a later format migrate it.
 #[derive(Serialize, Deserialize)]
 struct GlobalsRecord {
     version: u32,
-    globals: BTreeMap<String, String>,
+    globals: Variables,
 }
 
 /// The error for a record at `key` in a format `version` this build can't read.
@@ -335,7 +339,7 @@ impl StorageManager {
     }
 
     /// The globals the app saved for this project, or none if it saved none.
-    pub fn load_globals(&self) -> Result<BTreeMap<String, String>, StorageError> {
+    pub fn load_globals(&self) -> Result<Variables, StorageError> {
         const OP: &str = "load globals";
         let found = (self.collections_tree.get(GLOBALS_KEY)).map_err(context(OP, GLOBALS_KEY))?;
         let Some(data) = found else {
@@ -344,16 +348,19 @@ impl StorageManager {
         let record: GlobalsRecord =
             serde_json::from_slice(&data).map_err(context(OP, GLOBALS_KEY))?;
         match record.version {
-            GLOBALS_VERSION => Ok(record.globals),
+            TEXT_GLOBALS_VERSION | GLOBALS_VERSION => Ok(record.globals),
             version => Err(unsupported(OP, GLOBALS_KEY, version, GLOBALS_VERSION)),
         }
     }
 
     /// Saves `globals` as this project's, in place of those saved before.
-    pub fn save_globals(&self, globals: &BTreeMap<String, String>) -> Result<(), StorageError> {
+    pub fn save_globals(&self, globals: &Variables) -> Result<(), StorageError> {
         const OP: &str = "save globals";
         let record = GlobalsRecord {
-            version: GLOBALS_VERSION,
+            version: match globals.values().all(serde_json::Value::is_string) {
+                true => TEXT_GLOBALS_VERSION,
+                false => GLOBALS_VERSION,
+            },
             globals: globals.clone(),
         };
         let data = serde_json::to_vec(&record).map_err(context(OP, GLOBALS_KEY))?;
@@ -417,6 +424,7 @@ mod tests {
     fn env(id: &str) -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             accept_invalid_certs: false,
             id: id.to_string(),
@@ -524,6 +532,20 @@ mod tests {
     }
 
     #[test]
+    fn globals_with_a_list_are_saved_as_version_2_and_text_alone_as_1() {
+        let t = temp_storage();
+        let list = serde_json::json!([{"id": 1}]);
+        for (value, version) in [("t-1".into(), 1), (list, 2)] {
+            let globals = BTreeMap::from([("a".into(), "x".into()), ("v".into(), value)]);
+            t.storage.save_globals(&globals).unwrap();
+            assert_eq!(t.storage.load_globals().unwrap(), globals);
+            let data = t.storage.collections_tree.get(GLOBALS_KEY).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&data.unwrap()).unwrap();
+            assert_eq!(saved["version"], version);
+        }
+    }
+
+    #[test]
     fn globals_in_an_unknown_version_or_unreadable_are_an_error() {
         let t = temp_storage();
         let insert = |data: &[u8]| {
@@ -532,10 +554,10 @@ mod tests {
                 .insert(GLOBALS_KEY, data.to_vec()))
             .unwrap();
         };
-        insert(br#"{"version":2,"globals":{}}"#);
+        insert(br#"{"version":3,"globals":{}}"#);
         assert_eq!(
             t.storage.load_globals().unwrap_err().to_string(),
-            "load globals \"globals\": format version 2 is not supported (expected 1)"
+            "load globals \"globals\": format version 3 is not supported (expected 2)"
         );
         insert(b"not json");
         let err = t.storage.load_globals().unwrap_err().to_string();

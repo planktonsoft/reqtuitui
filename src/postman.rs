@@ -907,6 +907,7 @@ pub fn environment(json: &str) -> Result<(Environment, Vec<Note>), String> {
 fn named_environment(name: &str, variables: Vec<EnvVariable>) -> Environment {
     Environment {
         client_certificate: None,
+        structured: Default::default(),
         id: name.to_string(),
         name: name.to_string(),
         variables,
