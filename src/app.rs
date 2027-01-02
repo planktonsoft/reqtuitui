@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::auth;
 use crate::cookies::CookieJar;
-use crate::handler::HandlerOutcome;
+use crate::handler::{HandlerOutcome, Scope};
 use crate::history::HistoryEntry;
 use crate::models::{
     ApiRequest, ApiResponse, Collection, CollectionItem, Environment, Folder, Handler, HttpMethod,
 };
 use crate::prerequest::{Outcome, Seen};
 use crate::response_viewer::ResponseViewer;
+use crate::value_lists::{Sent, Variables};
 use crate::vim::Vim;
 use tui_input::Input;
 use tui_textarea::TextArea;
@@ -134,32 +135,34 @@ pub struct Pending {
     pub request: Box<ApiRequest>,
     pub env: Option<Environment>,
     pub purpose: Purpose,
+    /// Which send of a list this is, from 0; 0 too when it uses none.
+    pub at: usize,
+    /// Whether [`App::block_run`] sends it and waits for it.
+    pub in_block: bool,
+    /// The request as the tree or the editors hold it, before its paths were taken from the
+    /// working directory: what the later sends of a list start from.
+    pub written: Box<ApiRequest>,
 }
 
 /// Messages sent from the TUI to the background HTTP worker
 pub enum WorkMessage {
     /// The jar is a snapshot: the worker only reads it, and the UI thread
     /// stores the response's cookies, so two requests in flight can't lose updates. The
-    /// globals, a snapshot too, are what its handlers watching a stream start from.
-    RunRequest(
-        Box<ApiRequest>,
-        Option<Environment>,
-        CookieJar,
-        BTreeMap<String, String>,
-    ),
-    /// Run the response handlers of request `id` for its `response`, starting from
-    /// `globals`, a snapshot as for the jar.
+    /// scope, a snapshot too, is what its handlers watching a stream run with.
+    RunRequest(Box<ApiRequest>, Option<Environment>, CookieJar, Scope),
+    /// Run the response handlers of request `id` for its `response`, with `scope`, a
+    /// snapshot as for the jar.
     RunHandlers {
         id: String,
         handlers: Vec<Handler>,
         response: Box<ApiResponse>,
-        globals: BTreeMap<String, String>,
+        scope: Scope,
     },
     /// Run `pending`'s pre-request scripts, which see it as `seen`, from `globals`.
     PreRequest {
         pending: Pending,
         seen: Box<Seen>,
-        globals: BTreeMap<String, String>,
+        globals: Variables,
     },
     /// Open the WebSocket `request` asks for under `env` and hold it open, as its send
     /// numbered `serial`; an open socket of the same request closes.
@@ -332,7 +335,7 @@ pub struct App<'a> {
     pub cookie_jar: CookieJar,
     /// Variables scripts and response handlers set with `client.global.set`, saved for the
     /// project after each change and read back at startup, as JetBrains keeps them.
-    pub globals: BTreeMap<String, String>,
+    pub globals: Variables,
     /// The globals popup, when open.
     pub globals_view: Option<crate::globals::GlobalsView>,
     /// The key passphrase popup, when a send waits for one.
@@ -346,6 +349,8 @@ pub struct App<'a> {
     pub pre_request_logs: HashMap<String, Vec<String>>,
     /// Where each request in flight saves its response (its `>>` line, filled in as it
     /// was sent), by request id.
+    /// What each request's latest send was, for its handlers to read.
+    pub sent: HashMap<String, Sent>,
     pub pending_saves: HashMap<String, crate::models::SaveTo>,
     /// The `run` block being sent, one request at a time.
     pub block_run: Option<crate::block_run::BlockRun>,
@@ -447,6 +452,7 @@ impl<'a> App<'a> {
             sign_in: None,
             handler_results: HashMap::new(),
             pre_request_logs: HashMap::new(),
+            sent: HashMap::new(),
             pending_saves: HashMap::new(),
             block_run: None,
 

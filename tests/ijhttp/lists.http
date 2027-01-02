@@ -1,0 +1,59 @@
+# One request sent once per value of a list, as reqtuitui and ijhttp both send it. Lists of
+# different lengths are left out: ijhttp sends the `{{...}}` of the one that ran out, which
+# reqtuitui refuses to.
+
+### users
+< {%
+    request.variables.set("users", [
+        {"name": "ada", "role": "admin", "tags": ["x", 1]},
+        {"name": "bob", "role": "viewer", "tags": []}
+    ]);
+    request.variables.set("ids", [7, 8]);
+%}
+POST http://{{host}}/me?first={{$.users[0].name}}&name={{$.users..name}}
+Content-Type: application/json
+X-Trace: {{$.users..role}}
+
+{"id": {{ids}}, "user": {{$.users[*]}}}
+
+> {%
+    const took = [request.iteration(), request.templateValue(2), request.templateValue(3), request.templateValue(4)];
+    client.test("knows its turn", () => client.assert(took[0] === 0 || took[0] === 1));
+    client.global.set("took", (client.global.get("took") || "") + JSON.stringify(took));
+%}
+
+### what the handlers saw
+POST http://{{host}}/me
+Content-Type: text/plain
+
+{{took}}
+
+### from the environment
+GET http://{{host}}/me?bare={{names}}&path={{$.people..n}}&one={{names[0]}}&field={{people[1].n}}
+
+### from a handler
+GET http://{{host}}/me
+
+> {%
+    client.global.set("found", [{"id": 1}, {"id": 2}, {"id": 3}]);
+%}
+
+### each one found
+GET http://{{host}}/me?id={{$.found..id}}
+
+### a list of one
+< {% request.variables.set("one", ["only"]); %}
+GET http://{{host}}/me?one={{$.one}}
+
+### odd values
+< {%
+    request.variables.set("odd", [null, true, 1.5, "a b&c", {"k": [1, {"n": "v"}]}]);
+%}
+POST http://{{host}}/me
+Content-Type: text/plain
+
+{{$.odd}}
+
+### an object
+< {% request.variables.set("o", {"in": {"x": 1}, "t": "text"}); %}
+GET http://{{host}}/me?x={{o.in.x}}&t={{$.o.t}}

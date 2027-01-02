@@ -1,14 +1,13 @@
 //! `{{...}}` values that come from earlier requests, filled in before a request is sent.
 //!
 //! The rule: in a request's URL, headers and body, `{{name}}` is the global variable
-//! `name` when a response handler set one (`client.global.set`), and
+//! `name` when a response handler set one (`client.global.set`; a list or an object is read
+//! as [`crate::value_lists`] says), and
 //! `{{login.response.body.$.token}}` / `{{login.response.headers.X-Token}}` (REST Client
 //! request variables) is that value from the latest response of the request named `login`
 //! in the same file. Anything else is left for the environment. A request variable that
 //! can't be filled in is an error naming it, as sending `{{login...}}` as text would fail
 //! at the server in a way that hides why.
-
-use std::collections::BTreeMap;
 
 use regex::{Captures, Regex};
 use serde_json::Value;
@@ -16,6 +15,7 @@ use serde_json_path::JsonPath;
 
 use crate::models::{ApiRequest, ApiResponse, Collection, CollectionItem};
 use crate::run::Entry;
+use crate::value_lists::{self, Variables};
 
 /// A REST Client request variable: a value from the latest response of `request`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,11 +181,13 @@ pub fn latest_response<'a>(
         .ok_or_else(|| format!("'{name}' has no response yet; send it first"))
 }
 
-/// `text` with globals and request variables filled in. `response_of` gives the latest
-/// response of a request by name, or why there is none.
+/// `text` with `names` and request variables filled in, as the request's send `at` (from 0)
+/// takes them from their lists. `response_of` gives the latest response of a request by
+/// name, or why there is none.
 pub fn fill(
     text: &str,
-    globals: &BTreeMap<String, String>,
+    names: &Variables,
+    at: usize,
     response_of: &dyn Fn(&str) -> Result<ApiResponse, String>,
 ) -> Result<String, String> {
     let mut failure = None;
@@ -195,7 +197,11 @@ pub fn fill(
             Some(variable) => {
                 Some(variable.and_then(|v| response_of(&v.request).and_then(|r| value(&v, &r))))
             }
-            None => globals.get(inner).cloned().map(Ok),
+            None => value_lists::find(inner, names).map(|found| {
+                found
+                    .and_then(|found| value_lists::taken(found, at))
+                    .map(|value| value_lists::text(&value))
+            }),
         };
         match found {
             Some(Ok(value)) => value,
@@ -212,14 +218,15 @@ pub fn fill(
     }
 }
 
-/// `req` with globals and request variables filled into its URL, header values and body, or
-/// why one can't be. `response_of` gives the latest response of a request by name.
+/// `req` with `names` and request variables filled into its URL, header values and body, as
+/// its send `at` (from 0) takes them from their lists, or why one can't be. `response_of` gives the latest response of a request by name.
 pub fn fill_request(
     mut req: ApiRequest,
-    globals: &BTreeMap<String, String>,
+    names: &Variables,
+    at: usize,
     response_of: &dyn Fn(&str) -> Result<ApiResponse, String>,
 ) -> Result<ApiRequest, String> {
-    let fill = |text: &str| fill(text, globals, response_of);
+    let fill = |text: &str| fill(text, names, at, response_of);
     req.url = crate::sent_url::fill_each(&req.url, fill)?;
     // Names too: the engine fills the environment into header names, so globals go there
     // as well.
@@ -234,6 +241,22 @@ pub fn fill_request(
         save.path = fill(&save.path)?;
     }
     Ok(req)
+}
+
+/// The texts of `request` that may hold `{{...}}`: URL, header names and values, body, and
+/// the path a `>>` line saves its response to.
+pub fn texts(request: &ApiRequest) -> impl Iterator<Item = &str> {
+    let mut headers: Vec<(&String, &String)> = request.headers.iter().collect();
+    // Headers are a map; sorted, so the order things are named in is the same every run.
+    headers.sort();
+    let headers: Vec<&str> = headers
+        .into_iter()
+        .flat_map(|(name, value)| [name.as_str(), value.as_str()])
+        .collect();
+    std::iter::once(request.url.as_str())
+        .chain(headers)
+        .chain(request.body.content.as_deref())
+        .chain(request.save_to.as_ref().map(|save| save.path.as_str()))
 }
 
 /// The names inside every `{{ ... }}` left in `text`, trimmed, in order.
@@ -276,9 +299,9 @@ mod tests {
     fn fill_with(text: &str, globals: &[(&str, &str)]) -> Result<String, String> {
         let globals = globals
             .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(k, v)| (k.to_string(), (*v).into()))
             .collect();
-        fill(text, &globals, &responses)
+        fill(text, &globals, 0, &responses)
     }
 
     #[test]

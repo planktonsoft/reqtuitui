@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::models::{ApiRequest, Environment, Handler};
 use crate::run;
+use crate::value_lists;
 use crate::variables;
 
 pub const USAGE: &str = "\
@@ -134,7 +135,9 @@ pub fn file_entry(file: &str, text: &str) -> FileEntry {
 /// The values of the in-place variables `request` uses, directly or through another one's
 /// value, in the order they are found.
 fn used_in_place_values(request: &ApiRequest) -> Vec<&str> {
-    let mut wanted: Vec<&str> = texts(request).flat_map(variables::placeholders).collect();
+    let mut wanted: Vec<&str> = variables::texts(request)
+        .flat_map(variables::placeholders)
+        .collect();
     let mut values = vec![];
     let mut seen = BTreeSet::new();
     while let Some(name) = wanted.pop() {
@@ -158,7 +161,7 @@ fn entry(request: &ApiRequest, globals: &BTreeSet<String>) -> Entry {
     globals.extend(request.in_place.iter().map(|(name, _)| name.clone()));
     let globals = &globals;
     let in_place = used_in_place_values(request);
-    for inner in texts(request)
+    for inner in variables::texts(request)
         .chain(in_place)
         .flat_map(variables::placeholders)
     {
@@ -167,10 +170,7 @@ fn entry(request: &ApiRequest, globals: &BTreeSet<String>) -> Entry {
                 reads.push(variable.request)
             }
             Some(_) => {}
-            None if is_needed(inner, globals) => {
-                needs.insert(inner.trim().to_string());
-            }
-            None => {}
+            None => needs.extend(needed(inner, globals)),
         }
     }
     Entry::Request {
@@ -183,27 +183,19 @@ fn entry(request: &ApiRequest, globals: &BTreeSet<String>) -> Entry {
     }
 }
 
-/// Whether the placeholder `inner` names a variable an environment must set: not a built-in
-/// (`$...`) and not a global the file's handlers set.
-fn is_needed(inner: &str, globals: &BTreeSet<String>) -> bool {
-    let name = inner.trim();
-    !name.is_empty() && !name.starts_with('$') && !globals.contains(name)
-}
-
-/// The texts of `request` that may hold `{{...}}`: URL, header names and values, body,
-/// and the path a `>>` line saves its response to.
-fn texts(request: &ApiRequest) -> impl Iterator<Item = &str> {
-    let mut headers: Vec<(&String, &String)> = request.headers.iter().collect();
-    // Headers are a map; sorted, so the order things are named in is the same every run.
-    headers.sort();
-    let headers: Vec<&str> = headers
-        .into_iter()
-        .flat_map(|(name, value)| [name.as_str(), value.as_str()])
-        .collect();
-    std::iter::once(request.url.as_str())
-        .chain(headers)
-        .chain(request.body.content.as_deref())
-        .chain(request.save_to.as_ref().map(|save| save.path.as_str()))
+/// The variable an environment must set for the placeholder `inner`: none for a built-in
+/// (`$...`) or a global the file's handlers set. Of a path into a list or object
+/// (`$.users..name`, `users[0]`) it is the name the path starts at; a dotted name may be one
+/// variable or a path, so it is given whole.
+fn needed(inner: &str, globals: &BTreeSet<String>) -> Option<String> {
+    let inner = inner.trim();
+    let root = value_lists::root(inner);
+    let name = match value_lists::is_path(inner) || inner.contains('[') {
+        true => root,
+        false => inner,
+    };
+    let set = globals.contains(name) || globals.contains(root);
+    (!name.is_empty() && !name.starts_with('$') && !set).then(|| name.to_string())
 }
 
 /// The globals the inline handlers and pre-request scripts of `requests` set with
@@ -264,7 +256,9 @@ pub fn env_entry(env: &Environment) -> EnvEntry {
         variables: env
             .variables
             .iter()
+            .filter(|v| !env.structured.contains_key(&v.key))
             .map(|v| (v.key.clone(), v.private))
+            .chain((env.structured.iter()).map(|(name, held)| (name.clone(), held.private)))
             .collect(),
     }
 }
@@ -549,10 +543,10 @@ X-Sig: {{sig}}
         )
         .collect();
         assert_eq!(names, ["a", "b"]);
-        assert!(is_needed(" host ", &BTreeSet::new()));
-        assert!(!is_needed("$uuid", &BTreeSet::new()));
-        assert!(!is_needed("  ", &BTreeSet::new()));
-        assert!(!is_needed("a", &BTreeSet::from(["a".to_string()])));
+        assert_eq!(needed(" host ", &BTreeSet::new()).as_deref(), Some("host"));
+        assert_eq!(needed("$uuid", &BTreeSet::new()), None);
+        assert_eq!(needed("  ", &BTreeSet::new()), None);
+        assert_eq!(needed("a", &BTreeSet::from(["a".to_string()])), None);
     }
 
     #[test]
@@ -752,6 +746,34 @@ GET {{ver}}/b
         assert_eq!(
             value["environments"][1],
             json!({"folder": "broken", "error": "bad"})
+        );
+    }
+
+    #[test]
+    fn a_list_an_environment_must_set_is_needed_by_its_name() {
+        let text = "### a\n< {% request.variables.set('mine', []) %}\n\
+            GET http://h/{{$.mine..id}}/{{mine[0].id}}/{{mine.x}}/{{$.ids}}/{{names[1]}}/{{boss.n}}/{{$..x}}/{{$uuid}}\n";
+        let listed = file_entry("a.http", text);
+        let Entry::Request { needs, .. } = &listed.requests[0] else {
+            panic!("{listed:?}");
+        };
+        assert_eq!(needs, &["boss.n", "ids", "names"]);
+    }
+
+    #[test]
+    fn an_environments_lists_are_listed_with_its_variables() {
+        let shared = r#"{"dev": {"host": "h", "ids": [1], "both": "x"}}"#;
+        let private = r#"{"dev": {"users": [{}], "both": [2]}}"#;
+        let files = crate::env_file::parse(Some(shared), Some(private)).unwrap();
+        assert_eq!(
+            env_entry(&files.environments()[0]).variables,
+            [
+                ("host", false),
+                ("both", true),
+                ("ids", false),
+                ("users", true)
+            ]
+            .map(|(name, private)| (name.to_string(), private))
         );
     }
 

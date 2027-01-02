@@ -17,6 +17,7 @@ use crate::errors;
 use crate::export_cli;
 use crate::load::{self, Command, Loaded, Options, Rate, Sample, Summary};
 use crate::models::{ApiRequest, Environment};
+use crate::run_cli::Refill;
 use crate::shell::{self, Execution};
 
 /// Exit status when the load could not start: bad arguments, an unreadable file, no such
@@ -74,28 +75,18 @@ where
     };
     let name = options.target.name.as_deref().unwrap_or_default();
     let not_ready = |why| format!("{}#{name}: {why}", plan.name);
-    let refill = Arc::new(ready.map_err(not_ready)?);
-    // Filled in once before the load starts, so a request that can't be sent fails at once.
-    let first = refill.ready().await.map_err(not_ready)?;
-    // The engine sends what it is given, a GraphQL request included; this only refuses one
-    // with no single exchange to repeat, a WebSocket conversation.
-    crate::export::over_http(first.clone()).map_err(not_ready)?;
+    let sends = Sends::new(ready.map_err(not_ready)?).await;
+    let sends = Arc::new(sends.map_err(not_ready)?);
     // As written, so the report shows no value it filled in, such as a token.
-    let written = refill.written();
+    let written = sends.refill.written();
     let target = format!("{:?} {}", written.method, written.url.trim());
-    // A request with pre-request scripts is filled in afresh for each send, so each
-    // runs them; any other goes out as filled in once.
-    let scripted = !written.pre_request.is_empty();
     let send = {
         let (execute, env) = (execute.clone(), plan.env.clone());
-        move || -> Execution {
+        move |i: usize| -> Execution {
             let (execute, env, jar) = (execute.clone(), env.clone(), jar.clone());
-            let (refill, first) = (Arc::clone(&refill), first.clone());
+            let sends = Arc::clone(&sends);
             Box::pin(async move {
-                let request = match scripted {
-                    true => refill.ready().await?,
-                    false => first,
-                };
+                let request = sends.request(i).await?;
                 // A stream is read for as long as `run` would read it.
                 let limit = crate::stream::limit(request.directives.timeout);
                 let tap = Tap {
@@ -115,6 +106,50 @@ where
         max_in_flight: options.max_in_flight,
     };
     conclude(options, &loaded, fired, out, err)
+}
+
+/// The requests a load sends, in turn: one for each value of its request's lists, then the
+/// first again.
+struct Sends {
+    refill: Refill,
+    /// How many values its lists hold; 1 when it uses none.
+    values: usize,
+    /// The request for each value, filled in before the load starts; empty when it has
+    /// pre-request scripts, which run afresh for each send.
+    filled: Vec<ApiRequest>,
+}
+
+impl Sends {
+    /// The sends of what `refill` fills in, or why they can't go out: filled in once here,
+    /// so a request that can't be sent fails before the load starts.
+    async fn new(refill: Refill) -> Result<Self, String> {
+        let (first, sends) = refill.ready(0).await?;
+        // The engine sends what it is given, a GraphQL request included; this only refuses
+        // one with no single exchange to repeat, a WebSocket conversation.
+        crate::export::over_http(first.clone())?;
+        let values = sends.unwrap_or(1);
+        let mut filled = vec![];
+        if refill.written().pre_request.is_empty() {
+            filled.push(first);
+            for at in 1..values {
+                filled.push(refill.ready(at).await?.0);
+            }
+        }
+        Ok(Self {
+            refill,
+            values,
+            filled,
+        })
+    }
+
+    /// The request for send `i` of the schedule, from 0.
+    async fn request(&self, i: usize) -> Result<ApiRequest, String> {
+        let at = i % self.values;
+        match self.filled.get(at) {
+            Some(request) => Ok(request.clone()),
+            None => Ok(self.refill.ready(at).await?.0),
+        }
+    }
 }
 
 /// Reports what `fired` came to for `loaded`, checked against `options`' thresholds: 0 when
@@ -186,9 +221,12 @@ struct Fired {
 /// What one sent request came to: its index, its sample and its error, if any.
 type Done = (usize, Sample, Option<String>);
 
-/// What sending with `send` on `schedule` came to, each request timed from when it was due;
+/// What sending with `send`, given each request's place in `schedule`, came to, each request timed from when it was due;
 /// one due while `max_in_flight` are waiting is skipped.
-async fn fire(schedule: Schedule, send: impl Fn() -> Execution) -> Result<Fired, Box<dyn Error>> {
+async fn fire(
+    schedule: Schedule,
+    send: impl Fn(usize) -> Execution,
+) -> Result<Fired, Box<dyn Error>> {
     let count = usize::try_from(load::scheduled(schedule.rate, schedule.duration))?;
     let mut fired = Fired {
         samples: vec![Sample::Skipped; count],
@@ -204,7 +242,7 @@ async fn fire(schedule: Schedule, send: impl Fn() -> Execution) -> Result<Fired,
             fired.record(done?);
         }
         if waiting.len() < schedule.max_in_flight {
-            waiting.spawn(timed(i, due, send()));
+            waiting.spawn(timed(i, due, send(i)));
         }
     }
     fired.elapsed = start.elapsed().max(schedule.duration);
@@ -503,5 +541,44 @@ GET http://h/b
         assert_eq!(main(&words(&[])).await, ExitCode::from(CANNOT_LOAD));
         let missing = ["/no/such/file.http#me", "--rate", "1/s", "--duration", "1s"];
         assert_eq!(main(&words(&missing)).await, ExitCode::from(CANNOT_LOAD));
+    }
+    const LISTS: &str = "### each
+GET http://h/{{$.ids}}
+
+### scripted
+< {% request.variables.set('ids', ['x', 'y']); %}
+GET http://h/{{ids}}/{{$.names}}
+
+### uneven
+GET http://h/{{$.ids}}/{{$.names}}
+";
+
+    #[tokio::test(start_paused = true)]
+    async fn sends_take_a_lists_values_in_turn_from_the_first_again() {
+        let dir = TempDir::new();
+        let file = dir.put("api.http", LISTS);
+        dir.put(
+            "http-client.env.json",
+            r#"{"dev": {"ids": [7, 8, 9], "names": ["a", "b"]}}"#,
+        );
+        let with = |name| {
+            let args = [name, "--env", "dev", "--rate", "4/s", "--duration", "1s"];
+            options(&file, &args)
+        };
+        let (code, sent, _, err) = loaded(&with("each"), Duration::ZERO).await;
+        assert_eq!(code, Ok(0), "{err}");
+        assert_eq!(
+            sent,
+            ["7", "8", "9", "7"].map(|v| format!("http://h/{v} dev"))
+        );
+        let (_, sent, _, _) = loaded(&with("scripted"), Duration::ZERO).await;
+        assert_eq!(
+            sent,
+            ["x/a", "y/b", "x/a", "y/b"].map(|v| format!("http://h/{v} dev"))
+        );
+        let (code, sent, _, _) = loaded(&with("uneven"), Duration::ZERO).await;
+        let why = code.unwrap_err();
+        assert!(why.contains("must be the same length"), "{why}");
+        assert!(sent.is_empty());
     }
 }

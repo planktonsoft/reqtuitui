@@ -1,4 +1,4 @@
-//! A `run` block being sent from the app: one request at a time, each one's response
+//! A `run` block, or a request sent once per value of a list, being sent from the app: one request at a time, each one's response
 //! handlers done before the next goes out, as `reqtuitui run` sends them. A request that
 //! fails doesn't stop those after it.
 
@@ -6,14 +6,16 @@ use std::collections::VecDeque;
 
 use crate::models::ApiRequest;
 use crate::reuse::Step;
+use crate::value_lists::Turn;
 
 /// The one block the app is sending.
 #[derive(Debug, Clone)]
 pub struct BlockRun {
-    /// The id of the `run` block's own entry.
+    /// The id of the `run` block's own entry, or of the request sent over a list.
     pub block: String,
-    name: String,
-    waiting: VecDeque<Step>,
+    pub name: String,
+    /// The steps to come, each with which send of a list it is, from 0.
+    waiting: VecDeque<(Step, usize)>,
     /// The name and request id of the step sent and not finished.
     current: Option<(String, String)>,
     passed: usize,
@@ -27,22 +29,48 @@ impl BlockRun {
         Self {
             block: block.id.clone(),
             name: block.name.clone(),
-            waiting: steps.into(),
+            waiting: steps.into_iter().map(|step| (step, 0)).collect(),
             current: None,
             passed: 0,
             failed: vec![],
         }
     }
 
-    /// The next request to send, now the current one, counting the steps before it that
+    /// `request`, whose first send has just been prepared, sent once for each of the `of`
+    /// values of its lists.
+    pub fn over_list(request: &ApiRequest, of: usize) -> Self {
+        let mut run = Self::new(request, vec![]);
+        run.current = Some((request.name.clone(), request.id.clone()));
+        run.repeat(request, of);
+        run
+    }
+
+    /// Makes the current step the first of `of` sends of `request`, the rest coming next.
+    pub fn repeat(&mut self, request: &ApiRequest, of: usize) {
+        let Some((name, _)) = self.current.as_mut() else {
+            return;
+        };
+        let called = name.clone();
+        let titled = |at| format!("{called} ({})", Turn { at, of });
+        *name = titled(0);
+        for at in (1..of).rev() {
+            let step = Step {
+                name: titled(at),
+                request: Ok(request.clone()),
+            };
+            self.waiting.push_front((step, at));
+        }
+    }
+
+    /// The next request to send, with which send of a list it is (from 0), now the current one, counting the steps before it that
     /// can't be sent as failed; `None` when none is left.
-    pub fn next(&mut self) -> Option<ApiRequest> {
+    pub fn next(&mut self) -> Option<(ApiRequest, usize)> {
         self.current = None;
-        while let Some(step) = self.waiting.pop_front() {
+        while let Some((step, at)) = self.waiting.pop_front() {
             match step.request {
                 Ok(request) => {
                     self.current = Some((step.name, request.id.clone()));
-                    return Some(request);
+                    return Some((request, at));
                 }
                 Err(why) => self.failed.push((step.name, why)),
             }
@@ -106,15 +134,53 @@ mod tests {
         let mut run = BlockRun::new(&request(9), steps);
         assert_eq!(run.block, "9.http#0");
         assert!(!run.waits_for("1.http#0"));
-        assert_eq!(run.next().unwrap().id, "1.http#0");
+        assert_eq!(run.next().unwrap().0.id, "1.http#0");
         assert!(run.waits_for("1.http#0") && !run.waits_for("2.http#0"));
         run.finish(Ok(()));
         run.finish(Ok(()));
         assert!(!run.waits_for("1.http#0"));
-        assert_eq!(run.next().unwrap().id, "2.http#0");
+        assert_eq!(run.next().unwrap().0.id, "2.http#0");
         run.finish(Err("refused".into()));
         assert!(run.next().is_none());
         assert_eq!(run.summary(), "❌ 'go': 1 of 3 passed; go > 0: gone");
+    }
+
+    fn sent(run: &mut BlockRun) -> Option<(String, usize)> {
+        run.next().map(|(request, at)| (request.id, at))
+    }
+
+    #[test]
+    fn a_list_is_sent_value_by_value_and_counted() {
+        let mut run = BlockRun::over_list(&request(3), 3);
+        assert_eq!(
+            (run.block.as_str(), run.waits_for("3.http#0")),
+            ("3.http#0", true)
+        );
+        run.finish(Ok(()));
+        assert_eq!(sent(&mut run), Some(("3.http#0".into(), 1)));
+        run.finish(Err("500".into()));
+        assert_eq!(sent(&mut run), Some(("3.http#0".into(), 2)));
+        run.finish(Ok(()));
+        assert_eq!(sent(&mut run), None);
+        assert_eq!(run.summary(), "❌ 'go': 2 of 3 passed; go (2 of 3): 500");
+    }
+
+    #[test]
+    fn a_list_in_a_block_goes_out_whole_before_the_next_step() {
+        let mut run = BlockRun::new(&request(9), vec![step(1, true), step(2, true)]);
+        run.repeat(&request(7), 5);
+        assert_eq!(
+            sent(&mut run),
+            Some(("1.http#0".into(), 0)),
+            "nothing was current"
+        );
+        run.repeat(&request(1), 2);
+        run.finish(Err("no".into()));
+        assert_eq!(sent(&mut run), Some(("1.http#0".into(), 1)));
+        run.finish(Ok(()));
+        assert_eq!(sent(&mut run), Some(("2.http#0".into(), 0)));
+        run.finish(Ok(()));
+        assert_eq!(run.summary(), "❌ 'go': 2 of 3 passed; go > 1 (1 of 2): no");
     }
 
     proptest! {

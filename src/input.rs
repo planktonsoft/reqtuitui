@@ -25,7 +25,7 @@ use crate::cookies::{CookieError, CookieJar};
 use crate::curl_export;
 use crate::errors;
 use crate::globals;
-use crate::handler::{self, HandlerOutcome};
+use crate::handler::{self, HandlerOutcome, Scope};
 use crate::headers;
 use crate::history::{self, HistoryEntry, HistoryKey};
 use crate::importer;
@@ -46,6 +46,7 @@ use crate::reuse;
 use crate::save_name;
 use crate::save_response::{self, Event as SaveEvent, SaveForm, Stage};
 use crate::sign_in::{News, Prompt};
+use crate::value_lists::{self, Turn, Variables};
 use crate::variables;
 use crate::vim::{self, apply_vim_style};
 
@@ -105,7 +106,7 @@ pub enum Io {
     RunPreRequest {
         pending: Pending,
         seen: Box<Seen>,
-        globals: BTreeMap<String, String>,
+        globals: Variables,
     },
     /// Add a response to a request's history.
     RecordHistory(HistoryKey, Box<HistoryEntry>),
@@ -118,12 +119,12 @@ pub enum Io {
         extension: &'static str,
     },
     /// Hand request `id`'s response handlers to the network worker, to run for `response`
-    /// from a snapshot of `globals`. Failing to do so is fatal, as for `SendRequest`.
+    /// with `scope`, a snapshot. Failing to do so is fatal, as for `SendRequest`.
     RunHandlers {
         id: String,
         handlers: Vec<crate::models::Handler>,
         response: Box<ApiResponse>,
-        globals: BTreeMap<String, String>,
+        scope: Scope,
     },
     /// Write `bytes` to the file at `path` (a leading `~/` is the home folder; a relative
     /// path is from the folder reqtuitui started in). A file already there is replaced only
@@ -1424,6 +1425,7 @@ fn add_new_environment(app: &mut App) -> Vec<Effect> {
     app.new_env_popup_open = false;
     let env = Environment {
         client_certificate: None,
+        structured: Default::default(),
         auth: Default::default(),
         accept_invalid_certs: false,
         id: name.clone(),
@@ -2064,7 +2066,7 @@ fn copy_as_curl(app: &mut App, values: Values) -> Vec<Effect> {
     let Some(req) = editor_request(app, req, "❌ Not copied") else {
         return vec![];
     };
-    let pending = pending(app, req, Purpose::CopyFilled);
+    let pending = pending(app, req, Purpose::CopyFilled, None);
     match values {
         Values::Kept => {
             let insecure = pending
@@ -2220,7 +2222,16 @@ fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
     let req = editor_request(app, req, "❌ Not sent")?;
     match req.method {
         HttpMethod::RUN => send_block(app, &req),
-        _ => scripts_first(app, pending(app, req, Purpose::Send)),
+        // Its list is being sent: two at once would mix up whose turn it is.
+        _ if app
+            .block_run
+            .as_ref()
+            .is_some_and(|run| run.block == req.id) =>
+        {
+            still_sending(app);
+            None
+        }
+        _ => scripts_first(app, pending(app, req, Purpose::Send, None)),
     }
 }
 
@@ -2228,10 +2239,7 @@ fn send_request(app: &mut App, req: ApiRequest) -> Option<Effect> {
 /// one before it is done. One block is sent at a time, so each knows its own responses.
 fn send_block(app: &mut App, block: &ApiRequest) -> Option<Effect> {
     if app.block_run.is_some() {
-        set_status(
-            app,
-            "❗ A run block is still being sent: wait for it to finish.",
-        );
+        still_sending(app);
         return None;
     }
     let files = |path: &str| variables::requests_at(&app.root_collection, path);
@@ -2241,11 +2249,22 @@ fn send_block(app: &mut App, block: &ApiRequest) -> Option<Effect> {
     send_next(app)
 }
 
+/// Says that the block or list being sent has to finish first.
+fn still_sending(app: &mut App) {
+    if let Some(run) = &app.block_run {
+        let status = format!(
+            "❗ '{}' is still being sent: wait for it to finish.",
+            run.name
+        );
+        set_status(app, status);
+    }
+}
+
 /// Sends the next request of the block being sent that can be, or ends the block when none
 /// is left.
 fn send_next(app: &mut App) -> Option<Effect> {
-    while let Some(request) = app.block_run.as_mut()?.next() {
-        let sent = scripts_first(app, pending(app, request, Purpose::Send));
+    while let Some((request, at)) = app.block_run.as_mut()?.next() {
+        let sent = scripts_first(app, pending(app, request, Purpose::Send, Some(at)));
         if sent.is_some() {
             return sent;
         }
@@ -2295,9 +2314,13 @@ fn show_in_block(app: &mut App, id: &str) {
     }
 }
 
-/// `req` waiting to go out under the active environment, for `purpose`.
-fn pending(app: &App, req: ApiRequest, purpose: Purpose) -> Pending {
+/// `req` waiting to go out under the active environment, for `purpose`; `step` is which
+/// send of a list it is (from 0) when the block being sent sends it.
+fn pending(app: &App, req: ApiRequest, purpose: Purpose, step: Option<usize>) -> Pending {
     Pending {
+        at: step.unwrap_or(0),
+        in_block: step.is_some(),
+        written: Box::new(req.clone()),
         request: Box::new(request_paths::rebase_request(req, crate::WORKSPACE_ROOT)),
         env: app.active_env_idx.map(|idx| app.environments[idx].clone()),
         purpose,
@@ -2309,9 +2332,9 @@ fn pending(app: &App, req: ApiRequest, purpose: Purpose) -> Pending {
 fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
     let body = pending.request.body.content.as_deref();
     if pending.request.pre_request.is_empty() && !body.is_some_and(body_files::has_filled) {
-        let none = BTreeMap::new();
-        let names = crate::in_place::names(&app.globals, &pending.request.in_place, &none);
-        return proceed(app, pending, &names);
+        let (env, none) = (pending.env.as_ref(), Variables::new());
+        let names = crate::in_place::names(&app.globals, &pending.request.in_place, &none, env);
+        return proceed(app, pending, &names, none);
     }
     let requests = variables::in_reach(&app.root_collection, &pending.request);
     let requests: Vec<&ApiRequest> = requests.iter().collect();
@@ -2319,9 +2342,11 @@ fn scripts_first(app: &mut App, pending: Pending) -> Option<Effect> {
         variables::latest_response(name, &pending.request, &requests, &app.responses).cloned()
     };
     let env = pending.env.as_ref();
-    let names = crate::in_place::names(&app.globals, &pending.request.in_place, &BTreeMap::new());
-    let substitute = |text: &str| prerequest::substitute(text, &names, &response_of, env);
-    let seen = prerequest::seen(&pending.request, &substitute, env);
+    let none = Variables::new();
+    let names = crate::in_place::names(&app.globals, &pending.request.in_place, &none, env);
+    let at = pending.at;
+    let substitute = |text: &str| prerequest::substitute(text, &names, at, &response_of, env);
+    let seen = prerequest::seen(&pending.request, &substitute, env, at);
     Some(Effect::new(
         Io::RunPreRequest {
             seen: Box::new(seen),
@@ -2346,14 +2371,15 @@ fn pre_request_ran(
             return not_sent(app, &pending, why).into_iter().collect();
         }
     };
-    let names = outcome.names(&app.globals, &pending.request.in_place);
+    let env = pending.env.as_ref();
+    let names = outcome.names(&app.globals, &pending.request.in_place, env);
     handler::apply(&mut app.globals, &outcome.changes);
     let save = save_changed_globals(&outcome.changes);
     if pending.purpose == Purpose::Send && !outcome.logs.is_empty() {
         app.pre_request_logs
             .insert(pending.request.id.clone(), outcome.logs);
     }
-    let sent = proceed(app, pending.clone(), &names).or_else(|| {
+    let sent = proceed(app, pending.clone(), &names, outcome.variables).or_else(|| {
         let why = app.status_message.clone().unwrap_or_default();
         not_sent(app, &pending, why)
     });
@@ -2361,11 +2387,11 @@ fn pre_request_ran(
 }
 
 /// Goes on with the block being sent when `pending`, the request it waits for, was not
-/// sent. One copied as curl meanwhile is no step of the block.
+/// sent. One copied as curl, or sent by itself, meanwhile is no step of the block.
 fn not_sent(app: &mut App, pending: &Pending, why: String) -> Option<Effect> {
-    match pending.purpose {
-        Purpose::Send => step_done(app, &pending.request.id, Err(why)),
-        Purpose::CopyFilled => None,
+    match pending.in_block {
+        true => step_done(app, &pending.request.id, Err(why)),
+        false => None,
     }
 }
 
@@ -2378,17 +2404,15 @@ fn refused(purpose: Purpose) -> &'static str {
 }
 
 /// Sends or copies `pending`'s request with `names` (the request variables its scripts set,
-/// its file's in-place variables and the globals) and request variables filled in, its own cookies in one
-/// `Cookie` header; or says why it can't be.
-fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) -> Option<Effect> {
-    let Pending {
-        request,
-        env,
-        purpose,
-    } = pending;
-    let mut req = with_variables(app, *request, names)
+/// its file's in-place variables, the globals and the environment's lists) and request
+/// variables filled in, its own cookies in one `Cookie` header; or says why it can't be.
+/// The first send of a list starts the rest. `set` is the request variables alone.
+fn proceed(app: &mut App, pending: Pending, names: &Variables, set: Variables) -> Option<Effect> {
+    let purpose = pending.purpose;
+    let (mut req, sends) = filled_in(app, &pending, names, set)
         .map_err(|e| set_status(app, format!("{} {e}", refused(purpose))))
         .ok()?;
+    let env = pending.env;
     req.headers = with_one_cookie_header(req.headers);
     if let (Purpose::Send, Some(save)) = (purpose, &req.save_to) {
         let save = crate::save_to::filled(save, env.as_ref(), &mut crate::dynamic::Live::now())
@@ -2407,27 +2431,75 @@ fn proceed(app: &mut App, pending: Pending, names: &BTreeMap<String, String>) ->
                     env,
                     insecure,
                 },
-                "📋 Copied as curl with values filled in: it may hold secrets.",
+                copied_filled(sends),
                 "Copy failed",
             )
         }
     })
 }
 
+/// `pending`'s request with `names` and request variables filled in, and how many sends its
+/// lists make, if it uses any; or why it can't go out. For a send, what its handlers can
+/// read of it is kept, and a list's first send has the rest wait to follow it.
+fn filled_in(
+    app: &mut App,
+    pending: &Pending,
+    names: &Variables,
+    set: Variables,
+) -> Result<(ApiRequest, Option<usize>), String> {
+    let request = &pending.request;
+    let sends = value_lists::sends(request, names)?;
+    let filled = with_variables(app, ApiRequest::clone(request), names, pending.at)?;
+    if pending.purpose == Purpose::Send {
+        if let (Some(of), 0) = (sends, pending.at) {
+            send_the_rest(app, pending, of)?;
+        }
+        let sent = value_lists::sent(request, sends, names, set, pending.at);
+        app.sent.insert(request.id.clone(), sent);
+    }
+    Ok((filled, sends))
+}
+
+/// Has the sends after `pending`, the first of `of` over a list, wait for it: as steps of the
+/// block it is in, or of its own.
+fn send_the_rest(app: &mut App, pending: &Pending, of: usize) -> Result<(), String> {
+    match app.block_run.as_mut() {
+        Some(run) if pending.in_block => run.repeat(&pending.written, of),
+        Some(run) => {
+            return Err(format!(
+                "it goes out once per value of a list, and '{}' is still being sent",
+                run.name
+            ));
+        }
+        None => app.block_run = Some(BlockRun::over_list(&pending.written, of)),
+    }
+    Ok(())
+}
+
+/// The status line for a request copied with its values, whose lists make `sends` sends.
+fn copied_filled(sends: Option<usize>) -> String {
+    let which = sends.map_or(String::new(), |of| {
+        format!(" for value {}", Turn { at: 0, of })
+    });
+    format!("📋 Copied as curl{which} with values filled in: it may hold secrets.")
+}
+
 /// `req` with `names` and request variables filled into its URL, header values and body,
-/// or why one can't be. Request variables name requests in `req`'s own file, or in one it
+/// as its send `at` (from 0) takes them from their lists, or why one can't be. Request
+/// variables name requests in `req`'s own file, or in one it
 /// imports.
 fn with_variables(
     app: &App,
     req: ApiRequest,
-    names: &BTreeMap<String, String>,
+    names: &Variables,
+    at: usize,
 ) -> Result<ApiRequest, String> {
     let requests = variables::in_reach(&app.root_collection, &req);
     let requests: Vec<&ApiRequest> = requests.iter().collect();
     let asking = req.clone();
     let response_of =
         |name: &str| variables::latest_response(name, &asking, &requests, &app.responses).cloned();
-    variables::fill_request(req, names, &response_of)
+    variables::fill_request(req, names, at, &response_of)
 }
 
 /// `headers` with every spelling of the `Cookie` header (`cookie`, `COOKIE`, ...) folded
@@ -3034,10 +3106,18 @@ fn run_handlers(app: &App, id: &str, response: &ApiResponse) -> Option<Effect> {
             id: id.to_string(),
             handlers,
             response: Box::new(response.clone()),
-            globals: app.globals.clone(),
+            scope: handler_scope(app, id),
         },
         Then::Nothing,
     ))
+}
+
+/// What the handlers of request `id`'s latest send run with.
+pub fn handler_scope(app: &App, id: &str) -> Scope {
+    Scope {
+        globals: app.globals.clone(),
+        sent: app.sent.get(id).cloned().unwrap_or_default(),
+    }
 }
 
 /// The effects of storing a response's cookies, putting any failure, or any cookie the
@@ -3230,6 +3310,7 @@ mod tests {
     fn env(name: &str) -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             accept_invalid_certs: false,
             id: format!("e-{name}"),
@@ -6816,13 +6897,16 @@ mod tests {
             id,
             handlers,
             response: sent,
-            globals,
+            scope,
         } = only(effects).io
         else {
             panic!("expected RunHandlers");
         };
         assert_eq!((id.as_str(), handlers.len()), ("r1", 1));
-        assert_eq!((sent.body.as_str(), globals), ("ok", app.globals.clone()));
+        assert_eq!(
+            (sent.body.as_str(), scope.globals),
+            ("ok", app.globals.clone())
+        );
         assert_eq!(
             app.active_response.as_ref().unwrap().body,
             "ok",
@@ -7618,6 +7702,7 @@ mod tests {
         assert_eq!(pending.request.id, "b.http#2");
         let mut copied = pending.clone();
         copied.purpose = Purpose::CopyFilled;
+        copied.in_block = false;
         on_ui_message(
             &mut app,
             UiMessage::PreRequestRan(copied, Err("no copy".into())),
@@ -7637,6 +7722,124 @@ mod tests {
         assert!(on_ui_message(&mut app, UiMessage::PreRequestRan(pending, ran)).is_empty());
         assert_eq!(status(&app), "❌ 'go': 0 of 4 passed; go > one: refused");
         assert!(app.block_run.is_none() && app.loading_requests.is_empty());
+    }
+
+    /// What the pre-request scripts of the request `effects` sends did, run as the worker
+    /// runs them.
+    fn scripts_ran(app: &mut App, effects: Vec<Effect>) -> Vec<Effect> {
+        let Io::RunPreRequest {
+            pending,
+            seen,
+            globals,
+        } = only(effects).io
+        else {
+            panic!("expected RunPreRequest");
+        };
+        let none = |_: &str| Err(String::new());
+        let ran = prerequest::run_all(&pending.request.pre_request, &none, &seen, &globals);
+        on_ui_message(app, UiMessage::PreRequestRan(pending, Ok(ran)))
+    }
+
+    #[test]
+    fn a_list_goes_out_value_by_value_and_the_status_line_counts() {
+        let a = "### add\n< {%\n request.variables.set('ids', [7, 8, 9]);\n client.global.set('runs', request.iteration());\n%}\nGET http://h/{{ids}}\n";
+        let mut app = app_over(&[("a.http", a)], "a.http#0");
+        let first = send_selected(&mut app).into_iter().collect();
+        let first = without_globals(scripts_ran(&mut app, first));
+        assert_eq!(goes_out(first).0, "http://h/7");
+        let scope = handler_scope(&app, "a.http#0");
+        assert_eq!(scope.sent.iteration, Some(0));
+        assert_eq!(scope.sent.templates, [7]);
+
+        assert!(send_selected(&mut app).is_none(), "one list at a time");
+        assert_eq!(
+            status(&app),
+            "❗ 'add' is still being sent: wait for it to finish."
+        );
+
+        let second = without_history(done(&mut app, "a.http#0", Ok(response("one", &[]))));
+        let second = without_globals(scripts_ran(&mut app, second));
+        assert_eq!(goes_out(second).0, "http://h/8");
+        assert_eq!(app.globals["runs"], "1", "scripts run before each send");
+        assert_eq!(handler_scope(&app, "a.http#0").sent.iteration, Some(1));
+
+        let third = done(&mut app, "a.http#0", Err("refused".into()));
+        let third = without_globals(scripts_ran(&mut app, third));
+        assert_eq!(goes_out(third).0, "http://h/9");
+        assert!(without_history(done(&mut app, "a.http#0", Ok(response("end", &[])))).is_empty());
+        assert_eq!(app.active_response.as_ref().unwrap().body, "end");
+        assert_eq!(
+            status(&app),
+            "❌ 'add': 2 of 3 passed; add (2 of 3): refused"
+        );
+        assert!(app.block_run.is_none() && !app.is_loading && app.loading_requests.is_empty());
+    }
+
+    fn without_globals(effects: Vec<Effect>) -> Vec<Effect> {
+        let other = |effect: &Effect| !matches!(effect.io, Io::SaveGlobals);
+        effects.into_iter().filter(other).collect()
+    }
+
+    #[test]
+    fn a_list_in_a_block_goes_out_whole_and_one_outside_it_waits() {
+        let a = "### go\nrun ./b.http\n\n### alone\nGET http://h/alone/{{ids}}\n\n### plain\nGET http://h/plain\n";
+        let b = "### each\nGET http://h/{{ids}}\n\n### then\nGET http://h/then\n";
+        let mut app = app_over(&[("a.http", a), ("b.http", b)], "a.http#0");
+        app.globals
+            .insert("ids".into(), serde_json::json!(["x", "y"]));
+        let first = send_selected(&mut app).into_iter().collect();
+        assert_eq!(goes_out(first).0, "http://h/x");
+
+        select_by_id(&mut app, "a.http#1");
+        assert!(send_selected(&mut app).is_none());
+        assert_eq!(
+            status(&app),
+            "❌ Not sent: it goes out once per value of a list, and 'go' is still being sent"
+        );
+        select_by_id(&mut app, "a.http#2");
+        assert!(send_selected(&mut app).is_some(), "one send is no list");
+
+        let second = done(&mut app, "b.http#0", Ok(response("one", &[])));
+        assert_eq!(goes_out(second).0, "http://h/y");
+        let then = done(&mut app, "b.http#0", Ok(response("two", &[])));
+        assert_eq!(goes_out(then).0, "http://h/then");
+        let _ = done(&mut app, "b.http#1", Ok(response("end", &[])));
+        assert_eq!(status(&app), "✅ 'go': 3 of 3 passed");
+    }
+
+    #[test]
+    fn lists_that_do_not_pair_up_send_nothing() {
+        let a = "### add\nGET http://h/{{$.a}}/{{$.b}}\n";
+        let mut app = app_over(&[("a.http", a)], "a.http#0");
+        app.globals.insert("a".into(), serde_json::json!([1, 2]));
+        app.globals.insert("b".into(), serde_json::json!([1]));
+        assert!(send_selected(&mut app).is_none());
+        assert_eq!(
+            status(&app),
+            "❌ Not sent: lists used together must be the same length: {{$.a}} has 2 values, {{$.b}} has 1 value"
+        );
+        assert!(app.block_run.is_none() && app.sent.is_empty());
+    }
+
+    #[test]
+    fn a_copy_takes_the_first_value_and_says_so() {
+        let a = "### add\nGET http://h/{{ids}}\n";
+        let mut app = app_over(&[("a.http", a)], "a.http#0");
+        app.globals.insert("ids".into(), serde_json::json!([7, 8]));
+        let copied = only(copy_as_curl(&mut app, Values::Filled));
+        let Io::CopyFilledCurl { request, .. } = copied.io else {
+            panic!("expected CopyFilledCurl");
+        };
+        assert_eq!(crate::sent_url::unmarked(&request.url), "http://h/7");
+        assert!(app.block_run.is_none() && app.sent.is_empty());
+        assert_eq!(
+            copied_filled(Some(2)),
+            "📋 Copied as curl for value 1 of 2 with values filled in: it may hold secrets."
+        );
+        assert_eq!(
+            copied_filled(None),
+            "📋 Copied as curl with values filled in: it may hold secrets."
+        );
     }
 
     #[test]

@@ -736,6 +736,7 @@ mod tests {
                 key: None,
                 passphrase: passphrase.map(Passphrase::new),
             }),
+            structured: Default::default(),
         }
     }
 

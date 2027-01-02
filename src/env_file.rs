@@ -6,13 +6,14 @@
 //! (`$shared`, `$auth`, objects, arrays, null), a value that didn't change keeps its JSON type,
 //! and a file whose environments didn't change prints back as the same value.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::models::{AuthConfigs, EnvVariable, Environment};
+use crate::models::{AuthConfigs, EnvVariable, Environment, Structured};
 
 /// The shared env file, safe to commit.
 pub const SHARED_FILE: &str = "http-client.env.json";
@@ -33,6 +34,9 @@ const CLIENT_CERTIFICATE_PASSPHRASE: &str = "clientCertificatePassphrase";
 /// Where JetBrains keeps an environment's auth configs: `"Security": {"Auth": {id: {...}}}`.
 const SECURITY: &str = "Security";
 const AUTH: &str = "Auth";
+
+/// The objects in an environment that set how it sends, so hold no variable.
+const SETTINGS: [&str; 2] = [SSL, SECURITY];
 
 /// A JSON object: one env file, or one environment in it.
 type Object = Map<String, Value>;
@@ -114,6 +118,7 @@ impl EnvFiles {
                 == Some(false),
             auth: auth_configs([shared, private]),
             client_certificate: client_certificate(private, shared),
+            structured: structured([(shared, false), (private, true)]),
         }
     }
 
@@ -320,6 +325,23 @@ fn variables(env: Option<&Object>, private: bool) -> Vec<EnvVariable> {
         .collect()
 }
 
+/// The lists and objects of one environment in each file, by name: a later file's (the
+/// private one's) value of a name takes the place of an earlier one's, a plain one too.
+fn structured(envs: [(Option<&Object>, bool); 2]) -> BTreeMap<String, Structured> {
+    let mut held = BTreeMap::new();
+    for (env, private) in envs {
+        let named = env.into_iter().flatten();
+        for (key, value) in named.filter(|(key, _)| !SETTINGS.contains(&key.as_str())) {
+            held.remove(key);
+            if value.is_array() || value.is_object() {
+                let value = value.clone();
+                held.insert(key.clone(), Structured { value, private });
+            }
+        }
+    }
+    held
+}
+
 fn scalar_text(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
@@ -425,6 +447,7 @@ mod tests {
     fn env(name: &str, variables: Vec<EnvVariable>) -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             id: name.into(),
             name: name.into(),
@@ -434,7 +457,7 @@ mod tests {
     }
 
     /// A team's files: a shared placeholder for the token, a port as a number, a `$shared`
-    /// block and an `$auth`-style object the app doesn't show.
+    /// block and an object the app doesn't show.
     fn team() -> EnvFiles {
         files(
             json!({
@@ -458,6 +481,11 @@ mod tests {
                 var("token", "s3cret", true),
             ],
         );
+        let auth = Structured {
+            value: json!({"type": "x"}),
+            private: false,
+        };
+        dev.structured = [("auth".to_string(), auth)].into();
         assert_eq!(envs[0], dev);
         dev = env("prod", vec![var("host", "api.example.com", false)]);
         dev.accept_invalid_certs = true;
@@ -702,6 +730,31 @@ mod tests {
                     .collect()
             },
         )
+    }
+
+    #[test]
+    fn a_private_value_replaces_a_shared_list_and_settings_are_no_variables() {
+        let parsed = files(
+            json!({"dev": {
+                "a": [1], "b": [1], "c": [1], "d": "x", "e": null,
+                "SSLConfiguration": {"verifyHostCertificate": true}, "Security": {"Auth": {}}
+            }}),
+            json!({"dev": {"b": {"n": 2}, "c": "plain", "d": [3]}}),
+        );
+        let env = &parsed.environments()[0];
+        let held: Vec<(&str, &Value, bool)> = (env.structured.iter())
+            .map(|(name, held)| (name.as_str(), &held.value, held.private))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                ("a", &json!([1]), false),
+                ("b", &json!({"n": 2}), true),
+                ("d", &json!([3]), true)
+            ]
+        );
+        let saved = parsed.with_environments(&parsed.environments());
+        assert_eq!(saved, parsed, "a save keeps them");
     }
 
     proptest! {

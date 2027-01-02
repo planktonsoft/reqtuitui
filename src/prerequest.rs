@@ -11,7 +11,9 @@
 //! what it set before the error is dropped: a request half-prepared would go out wrong.
 //!
 //! Supported API, the subset that computing and signing a request needs:
-//! - `request.variables.set(name, value)` / `get(name)`; values are kept as strings.
+//! - `request.variables.set(name, value)` / `get(name)`; a list or an object keeps its
+//!   structure (see [`crate::value_lists`]), any other value is kept as a string.
+//! - `request.iteration()`: which send of a list this is, from 0.
 //! - `request.environment.get(name)`: the environment's value, `null` when it has none.
 //! - `request.method`; `request.url.getRaw()` / `tryGetSubstituted()`;
 //!   `request.headers.all()` / `findByName(name)`, each header with `name`,
@@ -33,6 +35,7 @@ use crate::digest::{self, Order};
 use crate::handler::{self, CLIENT, GlobalChange};
 use crate::models::{ApiRequest, ApiResponse, Environment, Handler};
 use crate::parser::TemplateParser;
+use crate::value_lists::Variables;
 use crate::variables;
 
 /// What a pre-request script sees of its request.
@@ -43,7 +46,9 @@ pub struct Seen {
     /// `(name, raw value, substituted value)`, by name.
     headers: Vec<(String, String, String)>,
     body: Option<Text>,
-    environment: BTreeMap<String, String>,
+    environment: Variables,
+    /// Which send of a list this is, from 0.
+    iteration: usize,
 }
 
 /// A part of the request as written and as filled in so far.
@@ -53,11 +58,13 @@ struct Text {
     substituted: String,
 }
 
-/// What `request` shows its scripts, with `substitute` filling in what it can, under `env`.
+/// What `request` shows its scripts before its send `iteration` (from 0), with `substitute`
+/// filling in what it can, under `env`.
 pub fn seen(
     request: &ApiRequest,
     substitute: &dyn Fn(&str) -> String,
     env: Option<&Environment>,
+    iteration: usize,
 ) -> Seen {
     let text = |raw: &str| Text {
         raw: raw.to_string(),
@@ -69,31 +76,33 @@ pub fn seen(
         .map(|(name, value)| (name.clone(), value.clone(), substitute(value)))
         .collect();
     headers.sort();
-    let environment = env
-        .iter()
-        .flat_map(|env| &env.variables)
+    let plain = (env.iter().flat_map(|env| &env.variables))
         .filter(|v| v.enabled)
-        .map(|v| (v.key.clone(), v.value.clone()))
-        .collect();
+        .map(|v| (v.key.clone(), v.value.clone().into()));
+    let structured = (env.iter().flat_map(|env| &env.structured))
+        .map(|(name, held)| (name.clone(), held.value.clone()));
+    let environment = plain.chain(structured).collect();
     Seen {
         method: format!("{:?}", request.method),
         url: text(&request.url),
         headers,
         body: request.body.content.as_deref().map(text),
         environment,
+        iteration,
     }
 }
 
-/// `text` filled in as far as `globals`, request variables of earlier responses
+/// `text` filled in for send `at` as far as `names`, request variables of earlier responses
 /// (`response_of`) and `env` go: what `tryGetSubstituted` gives. A request variable that
 /// can't be read leaves the text as written, as the script may be what makes it readable.
 pub fn substitute(
     text: &str,
-    globals: &BTreeMap<String, String>,
+    names: &Variables,
+    at: usize,
     response_of: &dyn Fn(&str) -> Result<ApiResponse, String>,
     env: Option<&Environment>,
 ) -> String {
-    let filled = variables::fill(text, globals, response_of).unwrap_or_else(|_| text.to_string());
+    let filled = variables::fill(text, names, at, response_of).unwrap_or_else(|_| text.to_string());
     TemplateParser::new().parse_string(&filled, env)
 }
 
@@ -101,7 +110,7 @@ pub fn substitute(
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Outcome {
     /// The request variables set, by name.
-    pub variables: BTreeMap<String, String>,
+    pub variables: Variables,
     /// The changes made to the global variables, in order.
     pub changes: Vec<GlobalChange>,
     pub logs: Vec<String>,
@@ -143,15 +152,16 @@ impl Outcome {
 
     /// The names that fill the request's `{{name}}`s ahead of the environment: the request
     /// variables the scripts set, over its file's `in_place` variables, over `globals` after
-    /// the scripts' changes.
+    /// the scripts' changes, over `env`'s lists and objects.
     pub fn names(
         &self,
-        globals: &BTreeMap<String, String>,
+        globals: &Variables,
         in_place: &crate::in_place::InPlace,
-    ) -> BTreeMap<String, String> {
+        env: Option<&Environment>,
+    ) -> Variables {
         let mut globals = globals.clone();
         handler::apply(&mut globals, &self.changes);
-        crate::in_place::names(&globals, in_place, &self.variables)
+        crate::in_place::names(&globals, in_place, &self.variables, env)
     }
 }
 
@@ -164,6 +174,7 @@ const request = (() => {
   const body = __seen.body;
   return {
     method: __seen.method,
+    iteration() { return __seen.iteration; },
     url: { getRaw() { return __seen.url.raw; }, tryGetSubstituted() { return __seen.url.substituted; } },
     headers: {
       all() { return __seen.headers.map(header); },
@@ -180,7 +191,7 @@ const request = (() => {
       get(name) { const value = __seen.environment[String(name)]; return value === undefined ? null : value; },
     },
     variables: {
-      set(name, value) { __out.variables[String(name)] = String(value); },
+      set(name, value) { __out.variables[String(name)] = __kept(value); },
       get(name) { const value = __out.variables[String(name)]; return value === undefined ? null : value; },
     },
   };
@@ -218,12 +229,7 @@ const crypto = (() => {
 "#;
 
 /// Runs `script` for `seen`, with `variables` and `globals` as they are before it.
-pub fn run(
-    script: &str,
-    seen: &Seen,
-    variables: &BTreeMap<String, String>,
-    globals: &BTreeMap<String, String>,
-) -> Outcome {
+pub fn run(script: &str, seen: &Seen, variables: &Variables, globals: &Variables) -> Outcome {
     // `client.test` belongs to response handlers: here it would report to nobody.
     let setup = format!(
         "const __globals = {};\nconst __seen = {};\n\
@@ -270,7 +276,7 @@ pub fn run_all(
     scripts: &[Handler],
     read: &dyn Fn(&str) -> Result<String, String>,
     seen: &Seen,
-    globals: &BTreeMap<String, String>,
+    globals: &Variables,
 ) -> Outcome {
     let mut all = Outcome::none();
     let mut now = globals.clone();
@@ -325,6 +331,7 @@ mod tests {
     fn env() -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             id: "e".into(),
             name: "dev".into(),
             variables: [
@@ -350,13 +357,14 @@ mod tests {
             request,
             &|text| text.replace("{{base}}", "http://h"),
             Some(&env()),
+            0,
         )
     }
 
-    fn globals(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn globals(pairs: &[(&str, &str)]) -> Variables {
         pairs
             .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(k, v)| (k.to_string(), (*v).into()))
             .collect()
     }
 
@@ -425,6 +433,7 @@ mod tests {
             substitute(
                 "{{base}}/{{n}}/{{login.response.body.$.t}}/{{x}}",
                 &g,
+                0,
                 &response_of,
                 Some(&env())
             ),
@@ -434,6 +443,7 @@ mod tests {
             substitute(
                 "{{base}}/{{n}}/{{other.response.body.*}}",
                 &g,
+                0,
                 &response_of,
                 Some(&env())
             ),
@@ -447,7 +457,7 @@ mod tests {
             logged("client.log(request.environment.get('secret'), request.environment.get('off'))"),
             ["s3 null"]
         );
-        let none = seen(&request(), &|t| t.to_string(), None);
+        let none = seen(&request(), &|t| t.to_string(), None, 0);
         assert!(none.environment.is_empty());
     }
 
@@ -475,13 +485,40 @@ mod tests {
     }
 
     #[test]
+    fn a_script_sets_and_reads_lists_and_knows_which_send_it_is_for() {
+        let mut env = env();
+        let held = crate::models::Structured {
+            value: serde_json::json!(["ada"]),
+            private: false,
+        };
+        env.structured.insert("names".into(), held);
+        let seen = seen(&request(), &|t| t.to_string(), Some(&env), 2);
+        let scripts = [
+            "request.variables.set('ids', [1, {a: 2}]);",
+            "client.log(request.variables.get('ids')[1].a, request.environment.get('names')[0], request.iteration());",
+        ]
+        .map(|script| Handler::Script(script.into()));
+        let none = Variables::new();
+        let outcome = run_all(&scripts, &|_| Err(String::new()), &seen, &none);
+        assert_eq!(outcome.logs, ["2 ada 2"]);
+        let names = outcome.names(&none, &vec![], Some(&env));
+        assert_eq!(names["ids"], serde_json::json!([1, {"a": 2}]));
+        assert_eq!(names["names"], serde_json::json!(["ada"]));
+        assert_eq!(
+            names.len(),
+            2,
+            "plain values are the engine's to fill: {names:?}"
+        );
+    }
+
+    #[test]
     fn request_variables_beat_globals_which_the_scripts_changed() {
         let outcome = ran(
             "request.variables.set('a', 'script'); client.global.set('b', 'set'); client.global.set('a', 'global');",
         );
         let before = globals(&[("a", "old"), ("b", "old"), ("c", "kept")]);
         assert_eq!(
-            outcome.names(&before, &vec![]),
+            outcome.names(&before, &vec![], None),
             globals(&[("a", "script"), ("b", "set"), ("c", "kept")])
         );
     }
@@ -596,8 +633,12 @@ mod tests {
             vars in prop::collection::btree_map("[a-c]", "[a-z]{0,3}", 0..3),
             before in prop::collection::btree_map("[a-e]", "[a-z]{0,3}", 0..5),
         ) {
+            let held = |set: BTreeMap<String, String>| -> Variables {
+                set.into_iter().map(|(n, v)| (n, v.into())).collect()
+            };
+            let (vars, before) = (held(vars), held(before));
             let outcome = Outcome { variables: vars.clone(), ..Outcome::stopped(String::new()) };
-            let names = outcome.names(&before, &vec![]);
+            let names = outcome.names(&before, &vec![], None);
             for (k, v) in &vars {
                 prop_assert_eq!(names.get(k), Some(v));
             }
@@ -612,7 +653,7 @@ mod tests {
         fn any_text_round_trips_through_a_script(value in "\\PC{0,12}") {
             let literal = handler::json(&value);
             let outcome = ran(&format!("request.variables.set('v', {literal}); client.log(request.variables.get('v'))"));
-            prop_assert_eq!(outcome.variables.get("v"), Some(&value));
+            prop_assert_eq!(outcome.variables.get("v"), Some(&value.as_str().into()));
             prop_assert_eq!(outcome.logs, vec![value]);
         }
     }

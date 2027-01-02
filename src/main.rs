@@ -82,6 +82,7 @@ mod theme;
 mod tree_search;
 mod ui;
 mod user_keys;
+mod value_lists;
 mod variables;
 mod vim;
 mod vim_edit;

@@ -4,9 +4,13 @@
 //! The rule: a line sets `name` for every request in its file, above or below it; of two
 //! lines for one name, the later wins. Its value fills `{{name}}` after the request
 //! variables a pre-request script sets, and before the globals and the environment; it may
-//! itself use `{{other}}` names.
+//! itself use `{{other}}` names. A value that is one `{{other}}` and nothing else is that
+//! variable, so it can be a list.
 
-use std::collections::BTreeMap;
+use serde_json::Value;
+
+use crate::models::Environment;
+use crate::value_lists::{self, Found, Variables};
 
 /// A file's in-place variables: each name once, with the value of the last line that sets
 /// it, in the order the names first appear.
@@ -35,32 +39,51 @@ pub fn set<'a>(mut in_force: InPlace, lines: impl IntoIterator<Item = &'a str>) 
 
 /// The names that fill a request's `{{name}}`s ahead of the environment, as JetBrains
 /// orders them: its `request` variables (set by its pre-request scripts), then its file's
-/// `in_place` variables, then the `globals`. Each in-place value is filled first from the
-/// in-place variables before it, then the globals, so `@base = {{host}}/api` takes `host`
+/// `in_place` variables, then the `globals`, then the lists and objects of `env` (its plain
+/// values are filled in last, by the engine). Each in-place value is filled first from the
+/// in-place variables before it, then the globals and lists, so `@base = {{host}}/api` takes `host`
 /// from either; a name neither sets stays for the environment.
 pub fn names(
-    globals: &BTreeMap<String, String>,
+    globals: &Variables,
     in_place: &InPlace,
-    request: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut names = globals.clone();
-    let mut filled: BTreeMap<String, String> = BTreeMap::new();
+    request: &Variables,
+    env: Option<&Environment>,
+) -> Variables {
+    let mut names: Variables = env
+        .iter()
+        .flat_map(|env| &env.structured)
+        .map(|(name, held)| (name.clone(), held.value.clone()))
+        .collect();
+    names.extend(globals.clone());
     for (name, value) in in_place {
-        let known = |inner: &str| filled.get(inner).or_else(|| globals.get(inner)).cloned();
-        let value = fill(value, known);
-        filled.insert(name.clone(), value);
+        names.insert(name.clone(), fill(value, &names));
     }
-    names.extend(filled);
     names.extend(request.clone());
     names
 }
 
-/// `text` with each `{{name}}` that `known` gives a value for filled in.
-fn fill(text: &str, known: impl Fn(&str) -> Option<String>) -> String {
-    let filled = crate::variables::placeholder().replace_all(text, |found: &regex::Captures| {
-        known(found[1].trim()).unwrap_or_else(|| found[0].to_string())
+/// `text` with each `{{name}}` in `names` filled in; a list only where it is all of `text`,
+/// as there is no one text for it.
+fn fill(text: &str, names: &Variables) -> Value {
+    let found = |inner: &str| value_lists::find(inner.trim(), names).and_then(Result::ok);
+    match sole(text).and_then(found) {
+        Some(Found::One(value)) => return value,
+        Some(Found::Each(values)) => return Value::Array(values),
+        None => {}
+    }
+    let filled = crate::variables::placeholder().replace_all(text, |caps: &regex::Captures| {
+        match found(&caps[1]) {
+            Some(Found::One(value)) => value_lists::text(&value),
+            _ => caps[0].to_string(),
+        }
     });
-    filled.into_owned()
+    Value::String(filled.into_owned())
+}
+
+/// The name in `text` when it is one `{{name}}` and nothing else.
+fn sole(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix("{{")?.strip_suffix("}}")?;
+    (!inner.contains("}}")).then_some(inner)
 }
 
 #[cfg(test)]
@@ -75,8 +98,11 @@ mod tests {
             .collect()
     }
 
-    fn map(items: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs(items).into_iter().collect()
+    fn map(items: &[(&str, &str)]) -> Variables {
+        pairs(items)
+            .into_iter()
+            .map(|(n, v)| (n, v.into()))
+            .collect()
     }
 
     #[test]
@@ -125,7 +151,7 @@ mod tests {
         ]);
         let request = map(&[("sig", "script-sig")]);
         assert_eq!(
-            names(&globals, &in_place, &request),
+            names(&globals, &in_place, &request, None),
             map(&[
                 ("host", "file-host"),
                 ("base", "file-host/api"),
@@ -147,15 +173,53 @@ mod tests {
             ("again", "{{host}}"),
         ]);
         let globals = map(&[("host", "global")]);
-        let names = names(&globals, &in_place, &BTreeMap::new());
+        let names = names(&globals, &in_place, &Variables::new(), None);
         assert_eq!(names["base"], "global/{{later}}");
         assert_eq!(names["again"], "file");
     }
 
     #[test]
     fn unclosed_braces_are_left_as_written() {
-        assert_eq!(fill("a {{b}} {{c", |_| Some("B".into())), "a B {{c");
-        assert_eq!(fill("{{ a }}{{b}}", |n| Some(format!("[{n}]"))), "[a][b]");
+        assert_eq!(fill("a {{b}} {{c", &map(&[("b", "B")])), "a B {{c");
+        assert_eq!(fill("{{ a }}{{b}}", &map(&[("a", "A"), ("b", "B")])), "AB");
+    }
+
+    #[test]
+    fn a_value_that_is_one_name_can_be_a_list_and_any_other_is_text() {
+        let list = serde_json::json!([{"n": "ada"}, {"n": "bob"}]);
+        let globals = Variables::from([
+            ("users".into(), list.clone()),
+            ("u".into(), serde_json::json!({"n": 7})),
+        ]);
+        let in_place = pairs(&[
+            ("all", "{{users}}"),
+            ("who", "{{$.users..n}}"),
+            ("one", "{{users[1].n}}"),
+            ("text", "id-{{u.n}}"),
+            ("mixed", "x{{users}}"),
+            ("two", "{{u.n}}{{u.n}}"),
+        ]);
+        let names = names(&globals, &in_place, &Variables::new(), None);
+        assert_eq!(names["all"], list);
+        assert_eq!(names["who"], serde_json::json!(["ada", "bob"]));
+        assert_eq!(names["one"], "bob");
+        assert_eq!(names["text"], "id-7");
+        assert_eq!(names["mixed"], "x{{users}}", "no one text for a list");
+        assert_eq!(names["two"], "77");
+    }
+
+    #[test]
+    fn an_environments_lists_give_way_to_every_other_name() {
+        let text = r#"{"dev": {"a": [1], "b": [2], "host": "h"}}"#;
+        let files = crate::env_file::parse(Some(text), None).unwrap();
+        let env = &files.environments()[0];
+        let none = Variables::new();
+        let got = names(&map(&[("b", "global")]), &vec![], &none, Some(env));
+        let want = [
+            ("a".to_string(), serde_json::json!([1])),
+            ("b".into(), "global".into()),
+        ];
+        assert_eq!(got, want.into());
     }
 
     proptest! {
@@ -169,7 +233,11 @@ mod tests {
         ) {
             let lines: Vec<String> = lines.iter().map(|(n, v)| format!("@{n} = {v}")).collect();
             let in_place = set(vec![], lines.iter().map(String::as_str));
-            let layered = names(&globals, &in_place, &request);
+            let held = |set: std::collections::BTreeMap<String, String>| -> Variables {
+                set.into_iter().map(|(n, v)| (n, v.into())).collect()
+            };
+            let (globals, request) = (held(globals), held(request));
+            let layered = names(&globals, &in_place, &request, None);
             for (name, value) in &request {
                 prop_assert_eq!(&layered[name], value);
             }

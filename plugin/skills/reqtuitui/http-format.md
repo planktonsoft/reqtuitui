@@ -102,7 +102,7 @@ GET {{host}}/me
 Authorization: Bearer {{token}}
 ```
 
-- `client.global.set(name, value)` fills `{{name}}` in later requests of the same run, ahead of the environment. Also `get`, `isEmpty`, `clear`, `clearAll`. Each `run`, `send` and `mcp` call starts with no globals; the ones the app keeps for the project (F8 shows them) are never read or written by them.
+- `client.global.set(name, value)` fills `{{name}}` in later requests of the same run, ahead of the environment. An array or object keeps its structure; any other value is text. Also `get`, `isEmpty`, `clear`, `clearAll`. Each `run`, `send` and `mcp` call starts with no globals; the ones the app keeps for the project (F8 shows them) are never read or written by them.
 - `client.test(name, fn)` passes unless `fn` throws; `client.assert(condition, message)` throws `message`. A failed test fails the request (exit 1).
 - `client.log(...)` lines come back in the output's `logs`.
 - `response.status`, `response.body` (parsed when JSON, else text), `response.headers.valueOf(name)` and `valuesOf(name)`, `response.contentType.mimeType` and `charset`.
@@ -131,6 +131,27 @@ X-Signature: {{sig}}
 - `crypto.md5()`, `sha1()`, `sha256()`, `sha384()`, `sha512()`, and `crypto.hmac.<same>().withTextSecret(s)` (or `withHexSecret`, `withBase64Secret`), then `updateWithText` / `updateWithHex` / `updateWithBase64` and `digest().toHex()` / `toBase64()`.
 - They run on every send, `export` and each send of a `load` included. A script that throws stops its request: it is not sent, and the request fails (exit 1).
 - `list` leaves names a script sets out of `needs`.
+
+## One request for each value of a list
+
+A request that uses a list goes out once per value:
+
+```http http/users.http
+### create users
+< {%
+  request.variables.set("users", [{"name": "ada", "role": "admin"}, {"name": "bob", "role": "viewer"}]);
+%}
+POST {{host}}/users
+Content-Type: application/json
+
+{"name": "{{$.users..name}}", "role": "{{$.users..role}}"}
+```
+
+- Lists come from `request.variables.set`, `client.global.set` or an array in an env file. Arrays and objects keep their structure; other values are text.
+- `{{ids}}` is the next value of a list; `{{users[0].name}}` is one value, the same in every send; `{{$.users..name}}` is a JSONPath over all the variables, and a list when it can match more than once (`..`, `*`, a slice, a filter).
+- Lists used together pair up by position. Different lengths, an empty list or a path that matches nothing stop the request before anything is sent (exit 1).
+- Scripts run before each send. `request.iteration()` (from 0) works in scripts and handlers; `request.templateValue(i)` and `request.variables.get(name)` in handlers.
+- `run` and `send` print each send as `create users (1 of 2)`; `send --json` prints one object each, with `iteration` and `iterations`. `load` takes the values in turn; `export oha` takes the first and says so on stderr.
 
 ## Script files and saved responses
 

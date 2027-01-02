@@ -1,7 +1,7 @@
 //! The shell of `reqtuitui run`: the file, network and terminal side of a headless run.
 //! What to send and whether it passed are decided in [`crate::run`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
@@ -18,12 +18,12 @@ use crate::env_file::{self, PRIVATE_FILE, SHARED_FILE};
 use crate::errors::{self, file_error};
 use crate::handler;
 use crate::models::{ApiRequest, ApiResponse, Environment, HttpMethod};
-use crate::prerequest;
 use crate::request_paths;
 use crate::reuse::{self, Library};
 use crate::run::{self, Answer, Command, Entry, Options, Outcome, RequestRun};
 use crate::save_to;
 use crate::shell::{self, Execution};
+use crate::value_lists::{self, Turn, Variables};
 use crate::variables;
 use crate::workspace_dir;
 
@@ -341,10 +341,18 @@ struct Sent<'a> {
     env: Option<&'a Environment>,
 }
 
+/// One request of a file to send, by the name it is reported under, or the outcome of one
+/// that can't be.
+struct Step<'a> {
+    file: &'a File<'a>,
+    name: String,
+    request: Result<ApiRequest, Outcome>,
+}
+
 /// What one request leaves for the next.
 #[derive(Default)]
 pub struct State {
-    globals: BTreeMap<String, String>,
+    globals: Variables,
     /// A fresh jar per run, so a run does not depend on cookies left from the TUI.
     jar: CookieJar,
 }
@@ -407,36 +415,68 @@ impl State {
         let mut runs = vec![];
         for (at, &i) in chosen.iter().enumerate() {
             for (name, request) in sent_by(&file.planned[i], &file.library) {
-                let outcome = match request {
-                    Err(why) => why,
-                    Ok(request) => {
-                        let sent = Sent {
-                            library: &file.library,
-                            responses,
-                            env: file.env,
-                        };
-                        self.outcome(request, sent, execute).await
-                    }
-                };
-                let run = RequestRun {
-                    file: file.name.to_string(),
+                let step = Step {
+                    file,
                     name,
-                    outcome,
+                    request,
                 };
-                done(at, &run)?;
-                runs.push(run);
+                let mut done = |run: &RequestRun| done(at, run);
+                let sends = self.every_send(step, responses, execute, &mut done);
+                runs.extend(sends.await?);
             }
         }
         Ok(runs)
     }
 
-    /// Fills in `request`, sends it, and runs its handlers: what came of it.
+    /// Sends `step`, once for each value of its lists if it uses any, handing each send to
+    /// `done` as it finishes.
+    async fn every_send(
+        &mut self,
+        step: Step<'_>,
+        responses: &mut HashMap<String, ApiResponse>,
+        execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
+        done: &mut impl FnMut(&RequestRun) -> io::Result<()>,
+    ) -> io::Result<Vec<RequestRun>> {
+        let mut runs = vec![];
+        // The first send tells how many a list makes.
+        let mut turn = Turn { at: 0, of: 1 };
+        while turn.at < turn.of {
+            let (of, outcome) = match &step.request {
+                Err(why) => (None, why.clone()),
+                Ok(request) => {
+                    let sent = Sent {
+                        library: &step.file.library,
+                        responses,
+                        env: step.file.env,
+                    };
+                    self.outcome(request.clone(), turn.at, sent, execute).await
+                }
+            };
+            if turn.at == 0 {
+                turn.of = of.unwrap_or(1);
+            }
+            let run = RequestRun {
+                file: step.file.name.to_string(),
+                name: step.name.clone(),
+                turn: (of.is_some() || turn.at > 0).then_some(turn),
+                outcome,
+            };
+            done(&run)?;
+            runs.push(run);
+            turn.at += 1;
+        }
+        Ok(runs)
+    }
+
+    /// Fills in `request` for its send `at` (from 0), sends it, and runs its handlers: how
+    /// many sends its lists make, if it uses any, and what came of this one.
     async fn outcome(
         &mut self,
         request: ApiRequest,
+        at: usize,
         sent: Sent<'_>,
         execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
-    ) -> Outcome {
+    ) -> (Option<usize>, Outcome) {
         // The URL as written in the file: filled in, it can hold a token from the
         // environment or a capture, and CI logs are often public.
         let target = format!("{:?} {}", request.method, request.url);
@@ -446,33 +486,32 @@ impl State {
         let asking = request.clone();
         let response_of =
             |name: &str| variables::latest_response(name, &asking, &in_reach, responses).cloned();
-        let (ready, scripts) = match prepared(request, &self.globals, &response_of, sent.env).await
-        {
-            Ok(prepared) => prepared,
-            Err(why) => return Outcome::NotSent(why),
+        let prepared = prepared(request, at, &self.globals, &response_of, sent.env).await;
+        let ready = match prepared {
+            Ok(ready) => ready,
+            Err(why) => return (None, Outcome::NotSent(why)),
         };
-        handler::apply(&mut self.globals, &scripts.changes);
-        match self
-            .send(ready, sent.env, execute, sent.responses, scripts.logs)
-            .await
-        {
+        handler::apply(&mut self.globals, &ready.changes);
+        let sends = ready.sends;
+        let outcome = match self.send(ready, sent.env, execute, sent.responses).await {
             Ok(answer) => Outcome::Answered(Box::new(Answer { target, ..answer })),
             Err(why) => Outcome::Failed(why),
-        }
+        };
+        (sends, outcome)
     }
 
-    /// Sends `request` and runs its handlers, keeping the response (by request id) in
+    /// Sends what is `ready` and runs its handlers, keeping the response (by request id) in
     /// `responses`, its cookies in the jar, the handlers' changes in the globals, and its
-    /// body where a `>>` line says; or why it failed. `logs`, its pre-request scripts'
-    /// lines, go before the handlers'. The answer's `target` is left for the caller.
+    /// body where a `>>` line says; or why it failed. Its pre-request scripts' log lines
+    /// go before the handlers'. The answer's `target` is left for the caller.
     async fn send(
         &mut self,
-        request: ApiRequest,
+        ready: Ready,
         env: Option<&Environment>,
         execute: &impl Fn(ApiRequest, Option<Environment>, CookieJar, Tap) -> Execution,
         responses: &mut HashMap<String, ApiResponse>,
-        logs: Vec<String>,
     ) -> Result<Answer, String> {
+        let request = ready.request;
         let (id, handlers) = (request.id.clone(), request.response_handlers.clone());
         let use_jar = !request.directives.no_cookie_jar;
         let directive_notes = directives::notes(&request.directives);
@@ -485,13 +524,13 @@ impl State {
             .map(|save| save_to::filled(save, env, &mut dynamic::Live::now()))
             .transpose()?;
         let limit = crate::stream::limit(request.directives.timeout);
-        let tap = shell::watched(&handlers, self.globals.clone(), Some(limit));
+        let tap = shell::watched(&handlers, self.scope(ready.sent.clone()), Some(limit));
         let response = execute(request, env.cloned(), self.jar.clone(), tap).await?;
         let cookie_notes = match use_jar {
             true => self.store_cookies(&response),
             false => vec![],
         };
-        let handlers = self.handlers_on(handlers, &response).await;
+        let handlers = self.handlers_on(handlers, &response, ready.sent).await;
         let answer = Answer {
             target: String::new(),
             status: response.status_code,
@@ -504,7 +543,7 @@ impl State {
                 true => crate::graphql::errors(&response.body),
                 false => vec![],
             },
-            handlers: handler::after_logs(logs, handlers),
+            handlers: handler::after_logs(ready.logs, handlers),
             saved: save_to.map(|save| shell::save_response(&save, response.bytes())),
             messages: response.messages.clone(),
             stream: response.stream.clone(),
@@ -513,15 +552,24 @@ impl State {
         Ok(answer)
     }
 
-    /// What `handlers` did with `response`; none to run is no result at all.
+    /// What handlers run with for what was `sent`, from the globals as they are now.
+    fn scope(&self, sent: value_lists::Sent) -> handler::Scope {
+        handler::Scope {
+            globals: self.globals.clone(),
+            sent,
+        }
+    }
+
+    /// What `handlers` did with `response` to what was `sent`; none to run is no result at all.
     async fn handlers_on(
         &mut self,
         handlers: Vec<crate::models::Handler>,
         response: &ApiResponse,
+        sent: value_lists::Sent,
     ) -> Option<handler::HandlerOutcome> {
         match handlers.is_empty() {
             true => None,
-            false => Some(self.run_handlers(handlers, response).await),
+            false => Some(self.run_handlers(handlers, response, sent).await),
         }
     }
 
@@ -547,8 +595,10 @@ impl State {
         &mut self,
         handlers: Vec<crate::models::Handler>,
         response: &ApiResponse,
+        sent: value_lists::Sent,
     ) -> handler::HandlerOutcome {
-        let outcome = shell::run_handlers(handlers, response.clone(), self.globals.clone()).await;
+        let scope = self.scope(sent);
+        let outcome = shell::run_handlers(handlers, response.clone(), scope).await;
         handler::apply(&mut self.globals, &outcome.changes);
         outcome
     }
@@ -572,29 +622,47 @@ fn sent_by(
     }
 }
 
-/// `request` ready for the engine to fill in its environment: its pre-request scripts run,
-/// then its `{{name}}`s filled from their request variables, `globals` (with their
-/// changes) and earlier responses (`response_of`), every name left one `env` fills; with
-/// what the scripts did, whose global changes are the caller's to keep. Else why it
-/// can't be sent.
+/// One send of a request, ready for the engine to fill in its environment.
+pub(crate) struct Ready {
+    pub(crate) request: ApiRequest,
+    /// How many sends its lists make; `None` when it uses none.
+    pub(crate) sends: Option<usize>,
+    /// What its handlers can read of it.
+    sent: value_lists::Sent,
+    /// What its pre-request scripts did to the globals, which is the caller's to keep.
+    changes: Vec<handler::GlobalChange>,
+    logs: Vec<String>,
+}
+
+/// `request` ready for its send `at` (from 0): its pre-request scripts run, then its
+/// `{{name}}`s filled from their request variables, `globals` (with their changes), `env`'s
+/// lists and earlier responses (`response_of`), every name left one `env` fills. Else why
+/// it can't be sent.
 pub(crate) async fn prepared(
     request: ApiRequest,
-    globals: &BTreeMap<String, String>,
+    at: usize,
+    globals: &Variables,
     response_of: &(dyn Fn(&str) -> Result<ApiResponse, String> + Sync),
     env: Option<&Environment>,
-) -> Result<(ApiRequest, prerequest::Outcome), String> {
+) -> Result<Ready, String> {
     // Relative to its own file's folder; `run` and the commands built on it name files
     // from the working directory.
     let request = request_paths::rebase_request(request, "");
     // Files are read first, so a missing one stops the request before any script runs;
     // the scripts still see the body as written, `<@` lines included, as in the app.
     let inlined = shell::inline_body_files(&request)?;
-    let scripts = shell::run_pre_request(&request, globals, response_of, env)
+    let scripts = shell::run_pre_request(&request, at, globals, response_of, env)
         .await
         .checked()?;
-    let names = scripts.names(globals, &inlined.in_place);
-    let ready = run::prepare(inlined, &names, response_of, env)?;
-    Ok((ready, scripts))
+    let names = scripts.names(globals, &inlined.in_place, env);
+    let sends = value_lists::sends(&inlined, &names)?;
+    Ok(Ready {
+        sent: value_lists::sent(&inlined, sends, &names, scripts.variables, at),
+        request: run::prepare(inlined, &names, at, response_of, env)?,
+        sends,
+        changes: scripts.changes,
+        logs: scripts.logs,
+    })
 }
 
 /// A request not yet filled in, with what filling it in takes: the requests it may read and
@@ -603,7 +671,7 @@ pub(crate) async fn prepared(
 #[derive(Debug, Clone)]
 pub struct Refill {
     request: ApiRequest,
-    globals: BTreeMap<String, String>,
+    globals: Variables,
     in_reach: Vec<ApiRequest>,
     responses: HashMap<String, ApiResponse>,
     env: Option<Environment>,
@@ -615,16 +683,18 @@ impl Refill {
         &self.request
     }
 
-    /// The request filled in, as [`prepared`] fills it, or why it can't be sent. What its
-    /// scripts do to the globals is dropped: nothing after it reads them.
-    pub async fn ready(&self) -> Result<ApiRequest, String> {
+    /// The request filled in for its send `at`, as [`prepared`] fills it, with how many sends
+    /// its lists make, if it uses any; or why it can't be sent. What its scripts do to the
+    /// globals is dropped: nothing after it reads them.
+    pub async fn ready(&self, at: usize) -> Result<(ApiRequest, Option<usize>), String> {
         let in_reach: Vec<&ApiRequest> = self.in_reach.iter().collect();
         let response_of = |name: &str| {
             variables::latest_response(name, &self.request, &in_reach, &self.responses).cloned()
         };
         let env = self.env.as_ref();
-        let (ready, _) = prepared(self.request.clone(), &self.globals, &response_of, env).await?;
-        Ok(ready)
+        let request = self.request.clone();
+        let ready = prepared(request, at, &self.globals, &response_of, env).await?;
+        Ok((ready.request, ready.sends))
     }
 }
 
@@ -818,6 +888,7 @@ GET {{host}}/{{who}}
         )];
         let env = Environment {
             client_certificate: None,
+            structured: Default::default(),
             id: "e".into(),
             name: "ci".into(),
             variables: ["host", "only_env"]
@@ -1108,7 +1179,7 @@ GET http://h/{{g}}
     async fn a_run_neither_reads_nor_writes_the_globals_the_app_saved() {
         let dir = TempDir::new();
         let db = dir.0.join(crate::DB_PATH);
-        let saved = BTreeMap::from([("t".into(), "saved".into())]);
+        let saved = Variables::from([("t".into(), "saved".into())]);
         {
             let storage = crate::storage::StorageManager::new(db.to_str().unwrap()).unwrap();
             storage.save_globals(&saved).unwrap();
@@ -1487,5 +1558,90 @@ GET http://h/{{g}}
         ] {
             assert!(printed.contains(part), "{part} in {printed}");
         }
+    }
+    /// The URLs sent, and the lines printed, running `text` under `env`.
+    async fn ran(text: &str, env: Option<&str>) -> (Vec<String>, String, Vec<RequestRun>) {
+        let sent = Sent::default();
+        let files = [("a.http".to_string(), text.to_string())];
+        let parsed = env_file::parse(env, None).unwrap().environments();
+        let mut out = vec![];
+        let runs = run_files(&files, parsed.first(), &fake(sent.clone()), &mut out)
+            .await
+            .unwrap();
+        let sent = sent.lock().unwrap();
+        let urls = sent.iter().map(|(url, _)| url.clone()).collect();
+        (urls, String::from_utf8(out).unwrap(), runs)
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_out_once_per_value_of_its_lists() {
+        let text = r#"### add
+< {%
+  client.global.set("runs", (client.global.get("runs") || "") + request.iteration());
+  request.variables.set("users", [{"n": "ada"}, {"n": "bob"}, {"n": "fail"}]);
+%}
+GET http://h/{{$.users..n}}/{{ids}}
+
+> {%
+  client.test("took " + request.templateValue(0), () => client.assert(request.iteration() === 0));
+  client.global.set("seen", (client.global.get("seen") || "") + request.templateValue(1));
+%}
+
+### after
+GET http://h/{{runs}}/{{seen}}/{{add.response.body.$.token}}
+"#;
+        let env = r#"{"dev": {"ids": [7, 8, 9]}}"#;
+        let (urls, out, runs) = ran(text, Some(env)).await;
+        assert_eq!(
+            urls,
+            [
+                "http://h/ada/7",
+                "http://h/bob/8",
+                "http://h/fail/9",
+                "http://h/012/78/t-1"
+            ],
+            "a failed test or send doesn't stop the rest"
+        );
+        assert!(out.contains("  ok   add (1 of 3): "), "{out}");
+        assert!(out.contains("    ok   took ada"), "{out}");
+        assert!(out.contains("  FAIL add (2 of 3): "), "{out}");
+        assert!(out.contains("  FAIL add (3 of 3): request failed"), "{out}");
+        assert!(out.contains("  ok   after: "), "{out}");
+        assert_eq!(run::exit_code(&runs), 1);
+    }
+
+    #[tokio::test]
+    async fn lists_that_do_not_pair_up_send_nothing_and_the_rest_goes_on() {
+        let text = "### add\nGET http://h/{{$.a}}/{{$.b}}\n\n### none\nGET http://h/{{$.none}}\n\n\
+            ### lost\nGET http://h/{{$.a[9:]}}\n\n### after\nGET http://h/{{one}}\n";
+        let env = r#"{"dev": {"a": [1, 2], "b": [1, 2, 3], "none": [], "one": ["x"]}}"#;
+        let (urls, out, runs) = ran(text, Some(env)).await;
+        assert_eq!(urls, ["http://h/x"]);
+        for line in [
+            "  FAIL add: not sent: lists used together must be the same length: {{$.a}} has 2 values, {{$.b}} has 3 values",
+            "  FAIL none: not sent: {{$.none}}: the list is empty",
+            "  FAIL lost: not sent: {{$.a[9:]}}: matches nothing in the variables that are set",
+            "  ok   after (1 of 1): ",
+        ] {
+            assert!(out.contains(line), "{line}\n{out}");
+        }
+        assert_eq!(runs.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_shrinks_on_the_way_fails_only_the_sends_it_leaves_short() {
+        let text = r#"### first
+< {% if (request.iteration() === 0) client.global.set("ids", [1, 2, 3]); %}
+GET http://h/{{ids}}
+
+> {% client.global.set("ids", [1, 2]); %}
+"#;
+        let (urls, out, runs) = ran(text, None).await;
+        assert_eq!(urls, ["http://h/1", "http://h/2"]);
+        assert!(
+            out.contains("  FAIL first (3 of 3): not sent: {{ids}}: the list has 2 values, so none for send 3"),
+            "{out}"
+        );
+        assert_eq!(runs.len(), 3);
     }
 }

@@ -10,7 +10,6 @@
 //! nothing fills stops that request, where the TUI would send it as text: in CI nobody would
 //! see it go out.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::dynamic;
@@ -19,6 +18,7 @@ use crate::http_file;
 use crate::models::{ApiRequest, ApiResponse, BodyType, Environment};
 use crate::oauth;
 use crate::parser::TemplateParser;
+use crate::value_lists::{self, Turn, Variables};
 use crate::variables;
 use crate::workspace;
 
@@ -215,15 +215,16 @@ pub fn requests(file: &str, text: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// `request` ready to send: globals and request variables filled in, with every `{{name}}`
-/// left one that `env` fills; else why it can't be sent.
+/// `request` ready for its send `at` (from 0): `names` and request variables filled in, with
+/// every `{{name}}` left one that `env` fills; else why it can't be sent.
 pub fn prepare(
     request: ApiRequest,
-    globals: &BTreeMap<String, String>,
+    names: &Variables,
+    at: usize,
     response_of: &dyn Fn(&str) -> Result<ApiResponse, String>,
     env: Option<&Environment>,
 ) -> Result<ApiRequest, String> {
-    let request = variables::fill_request(request, globals, response_of)?;
+    let request = variables::fill_request(request, names, at, response_of)?;
     match undefined(&request, env) {
         Some(name) => Err(undefined_message(&name, env)),
         None => Ok(request),
@@ -262,6 +263,12 @@ fn is_drawn(name: &str) -> bool {
 }
 
 fn undefined_message(name: &str, env: Option<&Environment>) -> String {
+    if value_lists::is_path(name) {
+        return format!(
+            "{{{{{name}}}}}: a list can't be part of an in-place variable's text; \
+             write it in the request itself"
+        );
+    }
     if name.starts_with('$') {
         return match dynamic::parse(name) {
             Some(Err(why)) => format!("{{{{{name}}}}}: {why}"),
@@ -286,6 +293,8 @@ fn undefined_message(name: &str, env: Option<&Environment>) -> String {
 pub struct RequestRun {
     pub file: String,
     pub name: String,
+    /// Which send of a list it is; none for a request that uses no list.
+    pub turn: Option<Turn>,
     pub outcome: Outcome,
 }
 
@@ -329,6 +338,14 @@ pub struct Answer {
 }
 
 impl RequestRun {
+    /// The request's name, and which send of its list this is: "create user (2 of 3)".
+    pub(crate) fn title(&self) -> String {
+        match self.turn {
+            Some(turn) => format!("{} ({turn})", self.name),
+            None => self.name.clone(),
+        }
+    }
+
     pub fn passed(&self) -> bool {
         self.problem().is_none() && self.tests().iter().all(|t| t.passed)
     }
@@ -388,12 +405,12 @@ pub fn request_lines(run: &RequestRun) -> Vec<String> {
         (Outcome::Answered(answer), _) => format!(
             "  {} {}: {} -> {} ({} ms)",
             mark(run.passed()),
-            run.name,
+            run.title(),
             answer.target,
             answer.status,
             answer.duration_ms
         ),
-        (_, problem) => format!("  FAIL {}: {}", run.name, problem.unwrap_or_default()),
+        (_, problem) => format!("  FAIL {}: {}", run.title(), problem.unwrap_or_default()),
     };
     let Outcome::Answered(answer) = &run.outcome else {
         return vec![head];
@@ -483,13 +500,13 @@ fn cases(run: &RequestRun) -> Vec<Case> {
     };
     let request = Case {
         file: run.file.clone(),
-        name: run.name.clone(),
+        name: run.title(),
         failure: run.problem(),
         seconds,
     };
     let tests = run.tests().iter().map(|t| Case {
         file: run.file.clone(),
-        name: format!("{} > {}", run.name, t.name),
+        name: format!("{} > {}", run.title(), t.name),
         failure: (!t.passed).then(|| t.message.clone().unwrap_or("failed".into())),
         seconds: 0.0,
     });
@@ -681,6 +698,7 @@ mod tests {
     fn env(vars: &[(&str, &str)]) -> Environment {
         Environment {
             client_certificate: None,
+            structured: Default::default(),
             auth: Default::default(),
             id: "dev".into(),
             name: "dev".into(),
@@ -711,11 +729,12 @@ mod tests {
 
     #[test]
     fn a_request_is_sent_only_once_every_placeholder_is_filled() {
-        let globals = BTreeMap::from([("token".to_string(), "t".to_string())]);
+        let globals = Variables::from([("token".to_string(), "t".into())]);
         let dev = env(&[("host", "http://h")]);
         let ready = prepare(
             request("{{host}}/a", "{{token}}", Some("{}")),
             &globals,
+            0,
             &no_response,
             Some(&dev),
         )
@@ -773,7 +792,7 @@ mod tests {
         ];
         for (req, env, why) in cases {
             assert_eq!(
-                prepare(req, &globals, &no_response, env).err(),
+                prepare(req, &globals, 0, &no_response, env).err(),
                 Some(why.to_string())
             );
         }
@@ -782,7 +801,7 @@ mod tests {
     #[test]
     fn a_dynamic_variable_is_left_to_be_drawn_as_the_request_goes_out() {
         let req = request("http://h/{{$uuid}}", "{{ $random.integer(1, 7) }}", None);
-        let ready = prepare(req, &BTreeMap::new(), &no_response, None).unwrap();
+        let ready = prepare(req, &Variables::new(), 0, &no_response, None).unwrap();
         assert_eq!(ready.url, "http://h/{{$uuid}}");
         assert_eq!(ready.headers["X-A"], "{{ $random.integer(1, 7) }}");
     }
@@ -791,7 +810,7 @@ mod tests {
     fn an_auth_token_placeholder_is_left_for_the_engine() {
         let dev = env(&[]);
         let req = request("http://h", "Bearer {{ $auth.token(\"api\") }}", None);
-        let ready = prepare(req, &BTreeMap::new(), &no_response, Some(&dev)).unwrap();
+        let ready = prepare(req, &Variables::new(), 0, &no_response, Some(&dev)).unwrap();
         assert_eq!(ready.headers["X-A"], "Bearer {{ $auth.token(\"api\") }}");
     }
 
@@ -799,7 +818,7 @@ mod tests {
     fn a_body_that_is_not_sent_is_not_checked() {
         let mut req = request("http://h", "1", Some("{{unused}}"));
         req.body.body_type = BodyType::None;
-        assert!(prepare(req, &BTreeMap::new(), &no_response, None).is_ok());
+        assert!(prepare(req, &Variables::new(), 0, &no_response, None).is_ok());
     }
 
     fn test(name: &str, passed: bool, message: Option<&str>) -> TestResult {
@@ -814,6 +833,7 @@ mod tests {
         RequestRun {
             file: "api.http".into(),
             name: name.into(),
+            turn: None,
             outcome: Outcome::Answered(Box::new(Answer {
                 saved: None,
                 messages: None,
@@ -840,6 +860,7 @@ mod tests {
         RequestRun {
             file: "b.http".into(),
             name: name.into(),
+            turn: None,
             outcome,
         }
     }
@@ -1006,6 +1027,51 @@ mod tests {
              not ok 3 - api.http > me > path\n  ---\n  message: \"was /me\"\n  ...\n\
              ok 4 - api.http > \\#1\n\
              not ok 5 - api.http > \\#1 > t\n  ---\n  message: \"failed\"\n  ...\n"
+        );
+    }
+    #[test]
+    fn a_send_of_a_list_is_named_by_its_turn_in_every_report() {
+        let failing = TestResult {
+            name: "t".into(),
+            passed: false,
+            message: None,
+        };
+        let run = RequestRun {
+            turn: Some(Turn { at: 1, of: 3 }),
+            ..answered("add", vec![failing], None)
+        };
+        assert_eq!(
+            request_lines(&run)[0],
+            "  FAIL add (2 of 3): GET http://h/x -> 200 (12 ms)"
+        );
+        let tap = report(Format::Tap, std::slice::from_ref(&run));
+        assert!(tap.contains("ok 1 - api.http > add (2 of 3)\n"), "{tap}");
+        assert!(
+            tap.contains("not ok 2 - api.http > add (2 of 3) > t\n"),
+            "{tap}"
+        );
+        let unsent = RequestRun {
+            outcome: Outcome::NotSent("no".into()),
+            ..run
+        };
+        assert_eq!(
+            request_lines(&unsent),
+            ["  FAIL add (2 of 3): not sent: no"]
+        );
+    }
+
+    #[test]
+    fn a_list_inside_an_in_place_variables_text_is_refused_as_that() {
+        let why = prepare(
+            request("http://h/{{$.ids}}", "x", None),
+            &Variables::from([("ids".into(), "{{$.other}}".into())]),
+            0,
+            &no_response,
+            None,
+        );
+        assert_eq!(
+            why.unwrap_err(),
+            "{{$.other}}: a list can't be part of an in-place variable's text; write it in the request itself"
         );
     }
 }
