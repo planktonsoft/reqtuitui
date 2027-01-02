@@ -69,7 +69,7 @@ pub fn text(value: &Value) -> String {
 /// [`text`], for a value inside `depth` objects.
 fn laid_out(value: &Value, depth: usize) -> String {
     match value {
-        Value::String(text) if depth == 0 => text.clone(),
+        Value::String(text) => text.clone(),
         Value::Array(items) if items.is_empty() => "[ ]".into(),
         Value::Array(items) => {
             let items: Vec<String> = items.iter().map(|item| nested(item, depth)).collect();

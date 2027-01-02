@@ -439,8 +439,8 @@ impl State {
     ) -> io::Result<Vec<RequestRun>> {
         let mut runs = vec![];
         // The first send tells how many a list makes.
-        let mut turn = Turn { at: 0, of: 1 };
-        while turn.at < turn.of {
+        let mut sends = 1;
+        for at in 0.. {
             let (of, outcome) = match &step.request {
                 Err(why) => (None, why.clone()),
                 Ok(request) => {
@@ -449,21 +449,23 @@ impl State {
                         responses,
                         env: step.file.env,
                     };
-                    self.outcome(request.clone(), turn.at, sent, execute).await
+                    self.outcome(request.clone(), at, sent, execute).await
                 }
             };
-            if turn.at == 0 {
-                turn.of = of.unwrap_or(1);
+            if at == 0 {
+                sends = of.unwrap_or(1);
             }
             let run = RequestRun {
                 file: step.file.name.to_string(),
                 name: step.name.clone(),
-                turn: (of.is_some() || turn.at > 0).then_some(turn),
+                turn: (of.is_some() || at > 0).then_some(Turn { at, of: sends }),
                 outcome,
             };
             done(&run)?;
             runs.push(run);
-            turn.at += 1;
+            if at + 1 == sends {
+                break;
+            }
         }
         Ok(runs)
     }
