@@ -1,0 +1,5 @@
+### one-item list beside two
+< {%
+  request.variables.set("u",[{"n":"ada","r":"adm"},{"n":"bob","r":"vw"}]); request.variables.set("k",[7,8]); request.variables.set("s",["only"]); request.variables.set("t","text");
+%}
+GET http://{{host}}/me?s={{$.s}}&n={{$.u..n}}&t={{$.t}}

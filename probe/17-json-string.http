@@ -1,5 +1,0 @@
-### json text
-< {%
-  request.variables.set("t", JSON.stringify([1,2])); request.variables.set("o", "[{\"n\":1},{\"n\":2}]");
-%}
-GET http://{{host}}/me?v={{$.t}}&o={{$.o..n}}

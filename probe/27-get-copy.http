@@ -1,0 +1,11 @@
+### a
+< {%
+  const a=[1]; request.variables.set("a",a); a.push(2); client.global.set("g",{"x":1}); const g=client.global.get("g"); g.x=2; client.global.set("seen", JSON.stringify([request.variables.get("a"), client.global.get("g"), typeof client.global.get("g")])); client.global.set("n",5); client.global.set("ty", typeof client.global.get("n"));
+%}
+GET http://{{host}}/me?a={{$.a}}&g={{g.x}}&ty={{ty}}
+
+### report
+POST http://{{host}}/report
+Content-Type: text/plain
+
+{{seen}}

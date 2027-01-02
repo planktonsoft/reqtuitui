@@ -1,0 +1,20 @@
+### a
+< {%
+  request.variables.set("u",[{"n":"ada","r":"adm"},{"n":"bob","r":"vw"}]); request.variables.set("k",[7,8]);
+%}
+POST http://{{host}}/me?q={{$.u..r}}
+Content-Type: application/json
+X-Trace: {{$.u..n}}
+
+{"k":{{$.k}}}
+
+> {%
+  let o=[]; for (let i=0;i<8;i++) { try { o.push(request.templateValue(i)); } catch(e) { o.push("E "+e); } }
+  client.global.set("seen", (client.global.get("seen") || "") + " | " + request.iteration() + JSON.stringify(o));
+%}
+
+### report
+POST http://{{host}}/report
+Content-Type: text/plain
+
+{{seen}}

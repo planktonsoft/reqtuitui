@@ -1,8 +1,0 @@
-# @name looped
-< {%
-  request.variables.set("t",[1,2]);
-%}
-GET http://{{host}}/me?v={{$.t}}
-
-### reads
-GET http://{{host}}/me?got={{looped.response.body.$.path}}
